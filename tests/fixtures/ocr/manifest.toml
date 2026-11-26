@@ -1,0 +1,63 @@
+version = 1
+description = "OCR fixtures for Japanese and English game subtitles, plus a blank frame."
+
+# Each fixture names the cropped image used by OCR, the full frame it came
+# from, the crop rectangle, the text we expect after normalization, and the
+# provenance. `language = "none"` marks the blank fixture.
+
+[[fixtures]]
+id = "ja_p5r_morgana"
+language = "ja"
+image = "ja/p5r_morgana_region.png"
+full_image = "ja/p5r_morgana_full.jpg"
+full_image_size = [1920, 1080]
+region = [480, 820, 960, 260]
+expected_text = "このワガハイを描こうってのか？ちゃんと素材の良さを引き出せよ？"
+source = "Persona 5 Royal (Atlus), Japanese in-game dialogue, Morgana"
+source_url = "https://rpgamer.com/2019/08/more-japanese-screenshots-released-for-persona-5-royal/"
+notes = "Speech bubble in the lower half. Two lines; normalized output removes the line break and keeps the question marks. Original image persona-5-royal_2019-08-15_001.jpg from RPGamer/Gematsu."
+
+[[fixtures]]
+id = "ja_p5r_jose"
+language = "ja"
+image = "ja/p5r_jose_region.png"
+full_image = "ja/p5r_jose_full.jpg"
+full_image_size = [1920, 1080]
+region = [480, 820, 960, 260]
+expected_text = "ボクは人間を勉強しなきゃいけなくて、あの花をいっぱい集めたいんだ。"
+source = "Persona 5 Royal (Atlus), Japanese in-game dialogue, Jose"
+source_url = "https://rpgamer.com/2019/08/more-japanese-screenshots-released-for-persona-5-royal/"
+notes = "Speech bubble in the lower half. Two lines with a comma and a full stop; normalized output removes the line break. Original image persona-5-royal_2019-08-15_030.jpg from RPGamer/Gematsu."
+
+[[fixtures]]
+id = "en_p5r_yongen_jaya"
+language = "en"
+image = "en/p5r_yongen_jaya_region.png"
+full_image = "en/p5r_yongen_jaya_full.jpg"
+full_image_size = [1920, 1080]
+region = [1520, 930, 380, 130]
+expected_text = "Yongen-Jaya Backstreets"
+source = "Persona 5 Royal (Atlus), English location label"
+source_url = "https://www.rpgfan.com/gallery/persona-5-royal-screenshots/"
+notes = "Lower-right location banner, white text on black with a white outline. Original image Persona-5-Royal-Screenshot-139.jpg from RPGFan."
+
+[[fixtures]]
+id = "en_p5r_shibuya_central"
+language = "en"
+image = "en/p5r_shibuya_central_region.png"
+full_image = "en/p5r_shibuya_central_full.jpg"
+full_image_size = [1920, 1080]
+region = [1380, 920, 540, 160]
+expected_text = "Shibuya Central Street"
+source = "Persona 5 Royal (Atlus), English location label"
+source_url = "https://www.rpgfan.com/gallery/persona-5-royal-screenshots/"
+notes = "Lower-right location banner. A small store sign sits above the banner and may produce filtered noise. Original image Persona-5-Royal-Screenshot-140.jpg from RPGFan."
+
+[[fixtures]]
+id = "blank_p5r_closeup"
+language = "none"
+image = "blank/p5r_closeup.jpg"
+expected_text = ""
+source = "Persona 5 Royal (Atlus), English cutscene close-up"
+source_url = "https://www.rpgfan.com/gallery/persona-5-royal-screenshots/"
+notes = "Real game frame with no readable text. OCR must report the explicit no-text outcome and must not synthesize text. Original image Persona-5-Royal-Screenshot-138.jpg from RPGFan."

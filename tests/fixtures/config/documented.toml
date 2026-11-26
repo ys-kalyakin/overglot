@@ -1,0 +1,61 @@
+version = 1
+
+[general]
+source_language = "auto"
+target_language = "ru"
+game_notes = ""
+
+[capture]
+backend = "auto"
+fps = 4
+
+[region]
+x = 0.15
+y = 0.78
+w = 0.70
+h = 0.16
+
+[setup]
+region_confirmed = false
+languages_confirmed = false
+
+[ocr]
+engine = "ppocr-v6"
+confidence = 0.5
+min_chars = 2
+threads = 2
+
+[pipeline]
+settle_ms = 500
+similarity = 0.85
+linger_ms = 2500
+min_text_chars = 15
+
+[dialogue]
+advance_mode = "auto"
+min_visible_ms = 1000
+max_pending_lines = 12
+
+[overlay]
+backend = "auto"
+placement = "below"
+gap_px = 24
+font_size = 28
+max_width_px = 900
+history_slots = 2
+slot_lines = 2
+previous_alpha = 0.5
+placeholder = "source"
+padding = 12
+corner_radius = 8
+text_color = "#FFFFFFFF"
+background = "#000000B0"
+
+[translation]
+max_in_flight = 3
+
+[translation.deepseek]
+model = "deepseek-flash"
+context_lines = 3
+min_context_chars = 20
+timeout_ms = 5000

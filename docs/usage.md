@@ -1,0 +1,258 @@
+# Usage
+
+## Install
+
+Build and install into the user prefix:
+
+```sh
+cargo build --release
+packaging/install.sh
+```
+
+This installs `overglot` to `~/.local/bin`, a desktop entry, and an icon. Make
+sure `~/.local/bin` is on `PATH`. See [../packaging/README.md](../packaging/README.md)
+for the install layout and [capture.md](capture.md) for the PipeWire/GStreamer
+runtime packages.
+
+## First run
+
+Run `overglot` (or launch it from the application menu). Because setup is
+incomplete, the settings window opens on the **Setup** page:
+
+1. **Capture permission** — press **Запросить захват**. KDE shows its monitor
+   capture dialog once. Select the monitor that shows the game and confirm.
+   Overglot stores the portal restore token; later launches normally do not
+   show the dialog. The action stays available, so capture can be restarted if
+   the stream ends.
+2. **Subtitle region** — on the Capture page choose the game monitor, then
+   press **Выбрать на экране…**. The fullscreen picker dims the game; drag the
+   subtitle rectangle over the live game and press Enter or double-click. Esc
+   or a right-click keeps the previous region. Capture permission is not
+   required for this step. The region is stored as fractions of the monitor,
+   so it survives resolution and scale changes. See
+   [region-picker.md](region-picker.md).
+3. **Language pair** — on the Translation page choose the source mode
+   (`auto`, `ja`, `en`) and target language (default `ru`), add any
+   game-specific names or glossary text, and press **Подтвердить языковую
+   пару**.
+4. **Translation credential** — set `DEEPSEEK_API_KEY` before launching, or
+   enter a key on the Translation page. The key is stored in the owner-only
+   config and shown only masked.
+5. **OCR models** — press **Скачать / восстановить** on the Capture page. The
+   app downloads the pinned PP-OCRv6 detection and recognition files, verifies
+   their SHA-256 hashes, and enables OCR. Models can be removed later to free
+   disk space.
+
+When every item is complete the Setup entry disappears, Overview reports that
+setup is complete, and the pipeline starts automatically. There is no separate
+"start" button. If a required item becomes unavailable later, the Setup entry
+reappears and the pipeline returns to idle.
+
+## Playing
+
+- The overlay is a click-through dialogue panel placed next to the OCR region,
+  above the game. It never overlaps the captured region. Its width and anchor
+  stay fixed while its height grows with the populated history slots and their
+  rendered lines, up to `history_slots + 1`. Empty history slots, unused
+  per-slot line capacity, and trailing gaps are not shown.
+- The newest line is in the bottom slot; older lines dim above it. A line whose
+  translation is still pending shows its source text (or an ellipsis, depending
+  on `overlay.placeholder`) in its reserved slot.
+- Duplicate OCR detections are collapsed, and a line must survive the settle
+  time before it is translated. A one-frame OCR false positive is discarded
+  instead of entering the dialogue history. Truncated OCR suffixes are jitter,
+  and adjacent rows that would render the same translation are shown once.
+- Recognized text shorter than `pipeline.min_text_chars` (default 15) is treated
+  as noise and never reaches translation or the panel. Lower it to 0 on the
+  Advanced page when a game has legitimate short interjections.
+- Pause/resume, settings, region selection, and quit are available from the
+  tray icon.
+- `overglot settings` opens the same settings window; if the app is already
+  running, the request is forwarded to that instance.
+- `overglot capture` asks the running instance to start or reconnect capture.
+- `overglot pick-region` asks the running instance to open the on-screen
+  region picker. With no running instance it opens the picker directly and
+  saves a confirmed region. See [region-picker.md](region-picker.md).
+- The overlay appearance (placement, gap, font size, width, history slots,
+  lines per slot, dimming, placeholder, colors, padding, corner radius) applies
+  without restarting. Tune it on the Overlay page: the live preview updates
+  immediately, presets and per-group resets are available, and the real overlay
+  follows after the 500 ms auto-save. Appearance changes recreate the overlay
+  once; line updates resize the existing surface only when the populated slot
+  count changes.
+- Changing languages, context, game notes, the provider, or the model clears
+  the translation cache and applies to the next subtitle. Other settings, such
+  as advance mode, overlay layout, or concurrency, keep cached translations.
+- Translations persist across restarts in
+  `$XDG_CACHE_HOME/overglot/translations.jsonl` (fallback
+  `~/.cache/overglot/translations.jsonl`). The hot layer keeps 1,024 entries;
+  the journal is bounded to 20,000 entries and 32 MiB. A repeated line with the
+  same exact context is shown without a DeepSeek request. To reset the cache,
+  stop the app and delete the journal; it is recreated on the next run.
+- Changing capture FPS reopens the capture session; the stored token normally
+  keeps the dialog hidden.
+
+## Dialogue modes and backlog
+
+Set **Advance mode** to match the game:
+
+- **Manual** — the game waits for the player. The panel scrolls only when the
+  source line changes, pending placeholders may stay as long as needed, and no
+  minimum display time is forced. Use this for turn-based dialogue, visual
+  novels, and any game that waits for a confirm button.
+- **Auto** (default) — the game advances on its own. Each translation stays
+  visible for at least `min_visible_ms` (default 1 s), and lines that arrive
+  faster than translation wait in a queue. The panel may lag behind the game;
+  it does not silently drop recognized lines.
+
+The mode is never inferred from subtitle timing. If speech advances faster than
+DeepSeek (p50 roughly 0.75 s, p95 roughly 1.3 s), several requests run at once
+(`translation.max_in_flight`, default 3) and pending lines show placeholders in
+recognition order. If the queue reaches `max_pending_lines`, the oldest line
+that has not been displayed yet is dropped with an error in the tray/log and a
+`display_drops` diagnostic. Raise the concurrency or reduce capture FPS if this
+happens often.
+
+A late translation is not thrown away: it fills the slot reserved for its line,
+even if newer lines already appeared. After the source disappears, the panel
+lingers for `pipeline.linger_ms` so the last lines remain readable.
+
+## Configuration
+
+The config is `$XDG_CONFIG_HOME/overglot/config.toml`. The full schema and
+defaults are listed in the repository README. The settings window is the
+supported editor; it validates the whole file before saving. Settings are
+grouped into Overview, Overlay, Translation, Capture, and Advanced pages, with
+a Setup page while onboarding is incomplete. Valid edits auto-save after 500 ms
+and show `Сохранено`, `Сохранение…`, or an inline error; there is no separate
+Apply button.
+
+Key paths:
+
+| Path | Content |
+|---|---|
+| `$XDG_CONFIG_HOME/overglot/config.toml` | Config, mode `0600` |
+| `$XDG_DATA_HOME/overglot/models/ppocrv6` | OCR models |
+| `$XDG_RUNTIME_DIR/overglot/control.sock` | Single-instance socket |
+
+## Troubleshooting
+
+### The KDE capture dialog keeps appearing
+
+- The restore token is a grant, not a permanent permission. KDE rejects it
+  after a revocation, a portal/compositor update, or when the application
+  identity changes. Overglot clears a rejected token and asks once; it never
+  retries in a loop.
+- Never use the portal's screen-area mode with this app. Overglot requests a
+  monitor and selects the subtitle region with the on-screen picker exactly so
+  the region dialog does not reappear.
+- Open the Capture page in settings and press **Запросить захват** only when
+  you are ready to accept the system dialog.
+- If the dialog is dismissed, capture stays stopped; press the action again
+  when convenient.
+- If the capture action seems to do nothing, check the monitor first:
+
+  ```sh
+  cat /sys/class/drm/card1-DP-1/status
+  kscreen-doctor -o
+  ```
+
+  `disconnected` (or a connector that keeps flipping) means KWin cannot
+  screencast it; fix the cable/port or move the game to a stable monitor. The
+  on-screen picker still lets you choose the subtitle region meanwhile; it does
+  not need a capture stream.
+
+### No tray icon
+
+The desktop needs a StatusNotifierItem host. On KDE it is part of Plasma's
+system tray; check that the applet is enabled. If no host exists, Overglot logs
+a warning and keeps running; use `overglot settings` for controls.
+
+### OCR is disabled
+
+Open the OCR models card on the Capture page. `Missing`, `Partial`, or
+`Corrupt` means the model files must be downloaded or repaired. A network
+failure is reported; retry later. **Удалить модели** frees about 31 MB and
+disables OCR until reinstalled.
+
+### OCR shows garbage or the same line twice
+
+Overglot filters control/symbol noise, wrong-script text, degenerate repetition,
+and duplicate detection boxes before translation. A newly recognized line is
+provisional until the settle time expires; if OCR reports no text or a different
+line first, the provisional line is discarded. A repeated line that flickers
+around a still-provisional line is collapsed back to the original. A truncated
+suffix of the current line is treated as OCR jitter, not a second subtitle.
+
+The pipeline also ignores recognized source text shorter than
+`pipeline.min_text_chars` (default 15) before creating a line or requesting a
+translation. Lower the value to 0 from the settings window when a game has
+legitimate short interjections; raising it filters more OCR garbage.
+
+If garbage still appears, tighten the subtitle region so it contains only the
+dialogue box, and check the diagnostics counters `transient_lines_dropped`,
+`duplicate_lines_suppressed`, `short_text_ignored`, and
+`truncated_variants_suppressed`. Raising `ocr.confidence` can remove weak
+fragments, but may also drop valid short interjections. Text that looks like
+real words but is not a subtitle (for example a HUD label) cannot be
+distinguished by the filter; move the region away from it.
+
+
+
+- `DEEPSEEK_API_KEY` overrides the config key. A key set in the environment
+  makes the config key irrelevant.
+- Timeout, rate-limit (429), and 5xx errors are surfaced in the tray and logs.
+  The pipeline hides the old translation rather than showing a blank box.
+- Check `RUST_LOG=debug overglot` for the pipeline stage that failed. Secrets
+  are redacted from log output.
+
+### The overlay is not visible
+
+- Confirm the session is KDE Wayland with `zwlr_layer_shell_v1`; X11 and GNOME
+  are unsupported.
+- A calibration error means the portal stream could not be matched to an
+  output. Capture stays available for diagnostics; the overlay is deliberately
+  hidden rather than drawn misaligned.
+- If the configured gap/region leaves no valid position above or below the
+  subtitle area for the maximum panel height, placement fails and the overlay
+  stays hidden. On the Overlay page, reduce the font size or width, reduce the
+  number of previous lines, move the region, or change the placement. History
+  slots still determine the maximum height the panel can reach; the live
+  preview reports the same placement error.
+- On a single-monitor 100% setup the default region and style work. Fractional
+  150/200% alignment is covered by unit tests but the manual KDE check is
+  pending; treat it as unverified.
+
+### High CPU during a game
+
+- Lower `capture.fps` (for example from 4 to 2).
+- Keep OCR threads at 2 if the game is CPU-bound; 4 threads lower OCR latency
+  at the same total CPU but compete more with the game.
+- OCR runs only when the frame gate sees a change; a static subtitle area
+  should be cheap.
+
+### Single instance / settings will not open
+
+If `overglot settings` says another instance is running but no window appears,
+check the tray; the request may have arrived while the previous settings window
+was still closing. Wait a moment and try again. A stale socket is removed
+automatically on the next launch.
+
+## Privacy
+
+Frames stay on the machine and are processed by the local OCR engine. Only the
+recognized text, the target language, the limited previous-line context, and
+the configured game notes are sent to DeepSeek. Model downloads are the only
+other network traffic. Images are never uploaded.
+
+## Current limitations
+
+- KDE Plasma 6.7+ on Wayland only; one monitor and one subtitle region.
+- Fractional scale alignment has unit coverage but the manual 150/200% check
+  is pending.
+- Multi-monitor selection is matched from the portal stream; a manual
+  dual-monitor check is pending.
+- Live DeepSeek latency and the full end-to-end run require a real API key and
+  one portal grant; see `docs/performance.md`.
+- Duplicate/noise filtering has unit and fixture coverage; a live game-session
+  check of both blank and active subtitle regions remains pending.

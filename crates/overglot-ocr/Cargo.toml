@@ -1,0 +1,21 @@
+[package]
+name = "overglot-ocr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+overglot-core.workspace = true
+image = "0.25"
+pure-onnx-ocr = "0.3.2"
+reqwest = { version = "0.13", features = ["blocking"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.9"
+tracing = "0.1"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

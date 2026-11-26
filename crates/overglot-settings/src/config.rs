@@ -1,0 +1,1095 @@
+use std::{
+    fmt::Display,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use overglot_core::{
+    AdvanceMode, GeometryError, OverlayPlacement, OverlayStyle, PlaceholderMode, Region, Rgba,
+    SecretString, SourceLanguage,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const CONFIG_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureBackendKind {
+    #[default]
+    Auto,
+    Portal,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverlayBackendKind {
+    #[default]
+    Auto,
+    LayerShell,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OcrEngineKind {
+    #[default]
+    #[serde(rename = "ppocr-v6")]
+    PpocrV6,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Config {
+    pub version: u32,
+    pub general: GeneralConfig,
+    pub capture: CaptureConfig,
+    pub region: Region,
+    pub setup: SetupConfig,
+    pub ocr: OcrConfig,
+    pub pipeline: PipelineConfig,
+    pub dialogue: DialogueConfig,
+    pub overlay: OverlayConfig,
+    pub translation: TranslationConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GeneralConfig {
+    pub source_language: SourceLanguage,
+    pub target_language: String,
+    pub game_notes: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CaptureConfig {
+    pub backend: CaptureBackendKind,
+    pub fps: u8,
+    /// Connector name of the monitor that shows the game. It disambiguates
+    /// same-sized outputs and selects the target for the on-screen picker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_token: Option<SecretString>,
+}
+
+/// First-run progress. A default region or language pair does not count as
+/// confirmed until the user has seen and accepted it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct SetupConfig {
+    pub region_confirmed: bool,
+    pub languages_confirmed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OcrConfig {
+    pub engine: OcrEngineKind,
+    pub confidence: f32,
+    pub min_chars: usize,
+    pub threads: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PipelineConfig {
+    pub settle_ms: u64,
+    pub similarity: f32,
+    pub linger_ms: u64,
+    /// Minimum recognized source length before a line may be displayed.
+    /// Zero disables the filter.
+    pub min_text_chars: usize,
+}
+
+/// Pacing policy and bounds for the dialogue panel.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DialogueConfig {
+    pub advance_mode: AdvanceMode,
+    /// Minimum time a ready translation stays visible in auto mode.
+    pub min_visible_ms: u64,
+    /// Bound on lines waiting to enter the visible history.
+    pub max_pending_lines: usize,
+}
+
+impl Default for DialogueConfig {
+    fn default() -> Self {
+        Self {
+            advance_mode: AdvanceMode::Auto,
+            min_visible_ms: 1000,
+            max_pending_lines: 12,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OverlayConfig {
+    pub backend: OverlayBackendKind,
+    #[serde(flatten)]
+    pub style: OverlayStyle,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TranslationConfig {
+    /// Maximum number of concurrent provider requests.
+    pub max_in_flight: usize,
+    pub deepseek: DeepSeekConfig,
+}
+
+impl Default for TranslationConfig {
+    fn default() -> Self {
+        Self {
+            max_in_flight: 3,
+            deepseek: DeepSeekConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DeepSeekConfig {
+    pub model: String,
+    pub context_lines: usize,
+    pub min_context_chars: usize,
+    pub timeout_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<SecretString>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            general: GeneralConfig::default(),
+            capture: CaptureConfig::default(),
+            region: Region::default(),
+            setup: SetupConfig::default(),
+            ocr: OcrConfig::default(),
+            pipeline: PipelineConfig::default(),
+            dialogue: DialogueConfig::default(),
+            overlay: OverlayConfig::default(),
+            translation: TranslationConfig::default(),
+        }
+    }
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            source_language: SourceLanguage::Auto,
+            target_language: "ru".to_owned(),
+            game_notes: String::new(),
+        }
+    }
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            backend: CaptureBackendKind::Auto,
+            fps: 4,
+            output: None,
+            restore_token: None,
+        }
+    }
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            engine: OcrEngineKind::PpocrV6,
+            confidence: 0.5,
+            min_chars: 2,
+            threads: 2,
+        }
+    }
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            settle_ms: 500,
+            similarity: 0.85,
+            linger_ms: 2500,
+            min_text_chars: 15,
+        }
+    }
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            backend: OverlayBackendKind::Auto,
+            style: OverlayStyle::default(),
+        }
+    }
+}
+
+impl Default for DeepSeekConfig {
+    fn default() -> Self {
+        Self {
+            model: "deepseek-flash".to_owned(),
+            context_lines: 3,
+            min_context_chars: 20,
+            timeout_ms: 5000,
+            api_key: None,
+        }
+    }
+}
+
+impl Config {
+    /// Parses a TOML document. Malformed type-level TOML is an error; values
+    /// outside their supported range are replaced by defaults and reported in
+    /// the returned warnings.
+    pub fn parse_str(input: &str) -> Result<(Self, Vec<String>), ConfigError> {
+        let raw: RawConfig =
+            toml::from_str(input).map_err(|error| ConfigError::Parse(error.to_string()))?;
+        if raw.version != CONFIG_VERSION {
+            return Ok((
+                Self::default(),
+                vec![format!(
+                    "version: unsupported version {}; using defaults (supported: {CONFIG_VERSION})",
+                    raw.version
+                )],
+            ));
+        }
+        Ok(Self::from_raw(raw))
+    }
+
+    fn from_raw(raw: RawConfig) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let default = Self::default();
+
+        let source_language = raw.general.source_language.parse().unwrap_or_else(|_| {
+            warn(
+                &mut warnings,
+                "source_language",
+                &raw.general.source_language,
+            );
+            default.general.source_language
+        });
+        let target_language = non_empty(&raw.general.target_language).unwrap_or_else(|| {
+            warn(
+                &mut warnings,
+                "target_language",
+                &raw.general.target_language,
+            );
+            default.general.target_language.clone()
+        });
+
+        let backend = match raw.capture.backend.as_str() {
+            "auto" => CaptureBackendKind::Auto,
+            "portal" => CaptureBackendKind::Portal,
+            _ => {
+                warn(&mut warnings, "capture.backend", &raw.capture.backend);
+                default.capture.backend
+            }
+        };
+        let fps = if (1..=10).contains(&raw.capture.fps) {
+            raw.capture.fps
+        } else {
+            warn(&mut warnings, "capture.fps", raw.capture.fps);
+            default.capture.fps
+        };
+        let output = raw.capture.output.and_then(|name| non_empty(&name));
+        let restore_token = raw
+            .capture
+            .restore_token
+            .and_then(|token| non_empty(&token))
+            .map(SecretString::new);
+
+        let region = Region::new(raw.region.x, raw.region.y, raw.region.w, raw.region.h)
+            .unwrap_or_else(|error| {
+                warn_region(&mut warnings, &raw.region, error);
+                default.region
+            });
+
+        let engine = match raw.ocr.engine.as_str() {
+            "ppocr-v6" => OcrEngineKind::PpocrV6,
+            _ => {
+                warn(&mut warnings, "ocr.engine", &raw.ocr.engine);
+                default.ocr.engine
+            }
+        };
+        let confidence = finite_unit(raw.ocr.confidence).unwrap_or_else(|| {
+            warn(&mut warnings, "ocr.confidence", raw.ocr.confidence);
+            default.ocr.confidence
+        });
+        let min_chars = if (1..=100).contains(&raw.ocr.min_chars) {
+            raw.ocr.min_chars
+        } else {
+            warn(&mut warnings, "ocr.min_chars", raw.ocr.min_chars);
+            default.ocr.min_chars
+        };
+        let threads = if (1..=16).contains(&raw.ocr.threads) {
+            raw.ocr.threads
+        } else {
+            warn(&mut warnings, "ocr.threads", raw.ocr.threads);
+            default.ocr.threads
+        };
+
+        let settle_ms = if raw.pipeline.settle_ms <= 10_000 {
+            raw.pipeline.settle_ms
+        } else {
+            warn(&mut warnings, "pipeline.settle_ms", raw.pipeline.settle_ms);
+            default.pipeline.settle_ms
+        };
+        let similarity = finite_unit(raw.pipeline.similarity).unwrap_or_else(|| {
+            warn(
+                &mut warnings,
+                "pipeline.similarity",
+                raw.pipeline.similarity,
+            );
+            default.pipeline.similarity
+        });
+        let linger_ms = if raw.pipeline.linger_ms <= 60_000 {
+            raw.pipeline.linger_ms
+        } else {
+            warn(&mut warnings, "pipeline.linger_ms", raw.pipeline.linger_ms);
+            default.pipeline.linger_ms
+        };
+        let min_text_chars = if raw.pipeline.min_text_chars <= 100 {
+            raw.pipeline.min_text_chars
+        } else {
+            warn(
+                &mut warnings,
+                "pipeline.min_text_chars",
+                raw.pipeline.min_text_chars,
+            );
+            default.pipeline.min_text_chars
+        };
+
+        let advance_mode = match raw.dialogue.advance_mode.as_str() {
+            "auto" => AdvanceMode::Auto,
+            "manual" => AdvanceMode::Manual,
+            _ => {
+                warn(
+                    &mut warnings,
+                    "dialogue.advance_mode",
+                    &raw.dialogue.advance_mode,
+                );
+                default.dialogue.advance_mode
+            }
+        };
+        let min_visible_ms = if raw.dialogue.min_visible_ms <= 10_000 {
+            raw.dialogue.min_visible_ms
+        } else {
+            warn(
+                &mut warnings,
+                "dialogue.min_visible_ms",
+                raw.dialogue.min_visible_ms,
+            );
+            default.dialogue.min_visible_ms
+        };
+        let max_pending_lines = if (1..=64).contains(&raw.dialogue.max_pending_lines) {
+            raw.dialogue.max_pending_lines
+        } else {
+            warn(
+                &mut warnings,
+                "dialogue.max_pending_lines",
+                raw.dialogue.max_pending_lines,
+            );
+            default.dialogue.max_pending_lines
+        };
+
+        let overlay_backend = match raw.overlay.backend.as_str() {
+            "auto" => OverlayBackendKind::Auto,
+            "layer-shell" => OverlayBackendKind::LayerShell,
+            _ => {
+                warn(&mut warnings, "overlay.backend", &raw.overlay.backend);
+                default.overlay.backend
+            }
+        };
+        let placement = match raw.overlay.placement.as_str() {
+            "below" => OverlayPlacement::Below,
+            "above" => OverlayPlacement::Above,
+            _ => {
+                warn(&mut warnings, "overlay.placement", &raw.overlay.placement);
+                default.overlay.style.placement
+            }
+        };
+        let mut style = default.overlay.style.clone();
+        style.placement = placement;
+        style.gap_px = if (0..=1000).contains(&raw.overlay.gap_px) {
+            raw.overlay.gap_px
+        } else {
+            warn(&mut warnings, "overlay.gap_px", raw.overlay.gap_px);
+            style.gap_px
+        };
+        style.font_size = if raw.overlay.font_size.is_finite()
+            && (6.0..=200.0).contains(&raw.overlay.font_size)
+        {
+            raw.overlay.font_size
+        } else {
+            warn(&mut warnings, "overlay.font_size", raw.overlay.font_size);
+            style.font_size
+        };
+        style.max_width_px = if (100..=10_000).contains(&raw.overlay.max_width_px) {
+            raw.overlay.max_width_px
+        } else {
+            warn(
+                &mut warnings,
+                "overlay.max_width_px",
+                raw.overlay.max_width_px,
+            );
+            style.max_width_px
+        };
+        if let Some(max_lines) = raw.overlay.max_lines {
+            warnings.push(format!(
+                "overlay.max_lines: deprecated and ignored (`{max_lines}`); use overlay.slot_lines"
+            ));
+        }
+        style.history_slots = if raw.overlay.history_slots <= 4 {
+            raw.overlay.history_slots
+        } else {
+            warn(
+                &mut warnings,
+                "overlay.history_slots",
+                raw.overlay.history_slots,
+            );
+            style.history_slots
+        };
+        style.slot_lines = if (1..=4).contains(&raw.overlay.slot_lines) {
+            raw.overlay.slot_lines
+        } else {
+            warn(&mut warnings, "overlay.slot_lines", raw.overlay.slot_lines);
+            style.slot_lines
+        };
+        style.previous_alpha = finite_unit(raw.overlay.previous_alpha).unwrap_or_else(|| {
+            warn(
+                &mut warnings,
+                "overlay.previous_alpha",
+                raw.overlay.previous_alpha,
+            );
+            style.previous_alpha
+        });
+        style.placeholder = match raw.overlay.placeholder.as_str() {
+            "source" => PlaceholderMode::Source,
+            "dots" => PlaceholderMode::Dots,
+            "none" => PlaceholderMode::None,
+            _ => {
+                warn(
+                    &mut warnings,
+                    "overlay.placeholder",
+                    &raw.overlay.placeholder,
+                );
+                style.placeholder
+            }
+        };
+        style.padding =
+            if raw.overlay.padding.is_finite() && (0.0..=100.0).contains(&raw.overlay.padding) {
+                raw.overlay.padding
+            } else {
+                warn(&mut warnings, "overlay.padding", raw.overlay.padding);
+                style.padding
+            };
+        style.corner_radius = if raw.overlay.corner_radius.is_finite()
+            && (0.0..=100.0).contains(&raw.overlay.corner_radius)
+        {
+            raw.overlay.corner_radius
+        } else {
+            warn(
+                &mut warnings,
+                "overlay.corner_radius",
+                raw.overlay.corner_radius,
+            );
+            style.corner_radius
+        };
+        style.text_color = Rgba::from_hex(&raw.overlay.text_color).unwrap_or_else(|_| {
+            warn(&mut warnings, "overlay.text_color", &raw.overlay.text_color);
+            style.text_color
+        });
+        style.background = Rgba::from_hex(&raw.overlay.background).unwrap_or_else(|_| {
+            warn(&mut warnings, "overlay.background", &raw.overlay.background);
+            style.background
+        });
+
+        let max_in_flight = if (1..=5).contains(&raw.translation.max_in_flight) {
+            raw.translation.max_in_flight
+        } else {
+            warn(
+                &mut warnings,
+                "translation.max_in_flight",
+                raw.translation.max_in_flight,
+            );
+            default.translation.max_in_flight
+        };
+        let model = non_empty(&raw.translation.deepseek.model).unwrap_or_else(|| {
+            warn(
+                &mut warnings,
+                "translation.deepseek.model",
+                &raw.translation.deepseek.model,
+            );
+            default.translation.deepseek.model.clone()
+        });
+        let context_lines = if raw.translation.deepseek.context_lines <= 10 {
+            raw.translation.deepseek.context_lines
+        } else {
+            warn(
+                &mut warnings,
+                "translation.deepseek.context_lines",
+                raw.translation.deepseek.context_lines,
+            );
+            default.translation.deepseek.context_lines
+        };
+        let min_context_chars = if raw.translation.deepseek.min_context_chars <= 1000 {
+            raw.translation.deepseek.min_context_chars
+        } else {
+            warn(
+                &mut warnings,
+                "translation.deepseek.min_context_chars",
+                raw.translation.deepseek.min_context_chars,
+            );
+            default.translation.deepseek.min_context_chars
+        };
+        let timeout_ms = if (500..=60_000).contains(&raw.translation.deepseek.timeout_ms) {
+            raw.translation.deepseek.timeout_ms
+        } else {
+            warn(
+                &mut warnings,
+                "translation.deepseek.timeout_ms",
+                raw.translation.deepseek.timeout_ms,
+            );
+            default.translation.deepseek.timeout_ms
+        };
+        let api_key = raw
+            .translation
+            .deepseek
+            .api_key
+            .and_then(|key| non_empty(&key))
+            .map(SecretString::new);
+
+        let config = Self {
+            version: CONFIG_VERSION,
+            general: GeneralConfig {
+                source_language,
+                target_language,
+                game_notes: raw.general.game_notes.trim().to_owned(),
+            },
+            capture: CaptureConfig {
+                backend,
+                fps,
+                output,
+                restore_token,
+            },
+            region,
+            setup: SetupConfig {
+                region_confirmed: raw.setup.region_confirmed,
+                languages_confirmed: raw.setup.languages_confirmed,
+            },
+            ocr: OcrConfig {
+                engine,
+                confidence,
+                min_chars,
+                threads,
+            },
+            pipeline: PipelineConfig {
+                settle_ms,
+                similarity,
+                linger_ms,
+                min_text_chars,
+            },
+            dialogue: DialogueConfig {
+                advance_mode,
+                min_visible_ms,
+                max_pending_lines,
+            },
+            overlay: OverlayConfig {
+                backend: overlay_backend,
+                style,
+            },
+            translation: TranslationConfig {
+                max_in_flight,
+                deepseek: DeepSeekConfig {
+                    model,
+                    context_lines,
+                    min_context_chars,
+                    timeout_ms,
+                    api_key,
+                },
+            },
+        };
+        (config, warnings)
+    }
+
+    /// Rejects a programmatically modified config that would not be valid on
+    /// disk. `load` already sanitizes user input, but `save` must not write
+    /// invalid values.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.version != CONFIG_VERSION {
+            return Err(invalid(
+                "version",
+                format!("unsupported version {}", self.version),
+            ));
+        }
+        if self.general.target_language.trim().is_empty() {
+            return Err(invalid("target_language", "must not be empty"));
+        }
+        if !(1..=10).contains(&self.capture.fps) {
+            return Err(invalid(
+                "capture.fps",
+                format!("{} is outside 1..=10", self.capture.fps),
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.ocr.confidence) || !self.ocr.confidence.is_finite() {
+            return Err(invalid(
+                "ocr.confidence",
+                format!("{} is outside 0..=1", self.ocr.confidence),
+            ));
+        }
+        if !(1..=100).contains(&self.ocr.min_chars) {
+            return Err(invalid(
+                "ocr.min_chars",
+                format!("{} is outside 1..=100", self.ocr.min_chars),
+            ));
+        }
+        if !(1..=16).contains(&self.ocr.threads) {
+            return Err(invalid(
+                "ocr.threads",
+                format!("{} is outside 1..=16", self.ocr.threads),
+            ));
+        }
+        if self.pipeline.settle_ms > 10_000 {
+            return Err(invalid("pipeline.settle_ms", "must be <= 10000"));
+        }
+        if !(0.0..=1.0).contains(&self.pipeline.similarity) || !self.pipeline.similarity.is_finite()
+        {
+            return Err(invalid(
+                "pipeline.similarity",
+                format!("{} is outside 0..=1", self.pipeline.similarity),
+            ));
+        }
+        if self.pipeline.linger_ms > 60_000 {
+            return Err(invalid("pipeline.linger_ms", "must be <= 60000"));
+        }
+        if self.pipeline.min_text_chars > 100 {
+            return Err(invalid("pipeline.min_text_chars", "must be <= 100"));
+        }
+        if self.dialogue.min_visible_ms > 10_000 {
+            return Err(invalid("dialogue.min_visible_ms", "must be <= 10000"));
+        }
+        if !(1..=64).contains(&self.dialogue.max_pending_lines) {
+            return Err(invalid(
+                "dialogue.max_pending_lines",
+                format!("{} is outside 1..=64", self.dialogue.max_pending_lines),
+            ));
+        }
+        self.overlay
+            .style
+            .validate()
+            .map_err(|error| invalid("overlay.style", error.to_string()))?;
+        if !(1..=5).contains(&self.translation.max_in_flight) {
+            return Err(invalid(
+                "translation.max_in_flight",
+                format!("{} is outside 1..=5", self.translation.max_in_flight),
+            ));
+        }
+        if self.translation.deepseek.model.trim().is_empty() {
+            return Err(invalid("translation.deepseek.model", "must not be empty"));
+        }
+        if self.translation.deepseek.context_lines > 10 {
+            return Err(invalid(
+                "translation.deepseek.context_lines",
+                "must be <= 10",
+            ));
+        }
+        if self.translation.deepseek.min_context_chars > 1000 {
+            return Err(invalid(
+                "translation.deepseek.min_context_chars",
+                "must be <= 1000",
+            ));
+        }
+        if !(500..=60_000).contains(&self.translation.deepseek.timeout_ms) {
+            return Err(invalid(
+                "translation.deepseek.timeout_ms",
+                "must be in 500..=60000",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        self.validate()?;
+        toml::to_string_pretty(self).map_err(|error| ConfigError::Serialize(error.to_string()))
+    }
+
+    /// Atomically writes the config with owner-only permissions. The temp file
+    /// lives in the same directory, so `rename` is atomic on the same
+    /// filesystem.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        let text = self.to_toml_string()?;
+        let path = path.as_ref();
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        create_config_dir(parent)?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.toml");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let temp_path = parent.join(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
+
+        let result = (|| -> Result<(), ConfigError> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp_path).map_err(ConfigError::Io)?;
+            use std::io::Write;
+            file.write_all(text.as_bytes()).map_err(ConfigError::Io)?;
+            file.sync_all().map_err(ConfigError::Io)?;
+            drop(file);
+            fs::rename(&temp_path, path).map_err(ConfigError::Io)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                    .map_err(ConfigError::Io)?;
+            }
+            Ok(())
+        })();
+
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        result
+    }
+
+    /// Loads a config, falling back to defaults on read/parse errors. The
+    /// malformed file is never overwritten by this call.
+    pub fn load(path: impl AsRef<Path>) -> LoadedConfig {
+        let path = path.as_ref().to_path_buf();
+        match fs::read_to_string(&path) {
+            Ok(text) => match Self::parse_str(&text) {
+                Ok((config, warnings)) => LoadedConfig {
+                    config,
+                    warnings,
+                    path,
+                },
+                Err(error) => LoadedConfig {
+                    config: Self::default(),
+                    warnings: vec![format!("{}: {error}", path.display())],
+                    path,
+                },
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadedConfig {
+                config: Self::default(),
+                warnings: Vec::new(),
+                path,
+            },
+            Err(error) => LoadedConfig {
+                config: Self::default(),
+                warnings: vec![format!(
+                    "{}: could not read config: {error}",
+                    path.display()
+                )],
+                path,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub warnings: Vec<String>,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("could not parse config: {0}")]
+    Parse(String),
+    #[error("could not serialize config: {0}")]
+    Serialize(String),
+    #[error("could not write config: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid config value for {field}: {message}")]
+    InvalidValue {
+        field: &'static str,
+        message: String,
+    },
+}
+
+fn invalid(field: &'static str, message: impl Display) -> ConfigError {
+    ConfigError::InvalidValue {
+        field,
+        message: message.to_string(),
+    }
+}
+
+fn warn(warnings: &mut Vec<String>, field: &str, value: impl Display) {
+    warnings.push(format!("{field}: invalid value `{value}`; using default"));
+}
+
+fn warn_region(warnings: &mut Vec<String>, region: &RawRegion, error: GeometryError) {
+    warnings.push(format!(
+        "region: invalid value x={} y={} w={} h={}: {error}; using default",
+        region.x, region.y, region.w, region.h
+    ));
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn finite_unit(value: f32) -> Option<f32> {
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn create_config_dir(path: &Path) -> Result<(), ConfigError> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(path).map_err(ConfigError::Io)
+}
+
+#[cfg(not(unix))]
+fn create_config_dir(path: &Path) -> Result<(), ConfigError> {
+    fs::create_dir_all(path).map_err(ConfigError::Io)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawConfig {
+    version: u32,
+    general: RawGeneral,
+    capture: RawCapture,
+    region: RawRegion,
+    setup: RawSetup,
+    ocr: RawOcr,
+    pipeline: RawPipeline,
+    dialogue: RawDialogue,
+    overlay: RawOverlay,
+    translation: RawTranslation,
+}
+
+impl Default for RawConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            general: RawGeneral::default(),
+            capture: RawCapture::default(),
+            region: RawRegion::default(),
+            setup: RawSetup::default(),
+            ocr: RawOcr::default(),
+            pipeline: RawPipeline::default(),
+            dialogue: RawDialogue::default(),
+            overlay: RawOverlay::default(),
+            translation: RawTranslation::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawGeneral {
+    source_language: String,
+    target_language: String,
+    game_notes: String,
+}
+
+impl Default for RawGeneral {
+    fn default() -> Self {
+        Self {
+            source_language: "auto".into(),
+            target_language: "ru".into(),
+            game_notes: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawCapture {
+    backend: String,
+    fps: u8,
+    output: Option<String>,
+    restore_token: Option<String>,
+}
+
+impl Default for RawCapture {
+    fn default() -> Self {
+        Self {
+            backend: "auto".into(),
+            fps: 4,
+            output: None,
+            restore_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawRegion {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Default for RawRegion {
+    fn default() -> Self {
+        Self {
+            x: 0.15,
+            y: 0.78,
+            w: 0.70,
+            h: 0.16,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawSetup {
+    region_confirmed: bool,
+    languages_confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawOcr {
+    engine: String,
+    confidence: f32,
+    min_chars: usize,
+    threads: usize,
+}
+
+impl Default for RawOcr {
+    fn default() -> Self {
+        Self {
+            engine: "ppocr-v6".into(),
+            confidence: 0.5,
+            min_chars: 2,
+            threads: 2,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawPipeline {
+    settle_ms: u64,
+    similarity: f32,
+    linger_ms: u64,
+    min_text_chars: usize,
+}
+
+impl Default for RawPipeline {
+    fn default() -> Self {
+        let pipeline = PipelineConfig::default();
+        Self {
+            settle_ms: pipeline.settle_ms,
+            similarity: pipeline.similarity,
+            linger_ms: pipeline.linger_ms,
+            min_text_chars: pipeline.min_text_chars,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawDialogue {
+    advance_mode: String,
+    min_visible_ms: u64,
+    max_pending_lines: usize,
+}
+
+impl Default for RawDialogue {
+    fn default() -> Self {
+        let dialogue = DialogueConfig::default();
+        Self {
+            advance_mode: dialogue.advance_mode.as_str().into(),
+            min_visible_ms: dialogue.min_visible_ms,
+            max_pending_lines: dialogue.max_pending_lines,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawOverlay {
+    backend: String,
+    placement: String,
+    gap_px: i32,
+    font_size: f32,
+    max_width_px: u32,
+    /// Deprecated: replaced by `slot_lines`.
+    max_lines: Option<u32>,
+    history_slots: u32,
+    slot_lines: u32,
+    previous_alpha: f32,
+    placeholder: String,
+    padding: f32,
+    corner_radius: f32,
+    text_color: String,
+    background: String,
+}
+
+impl Default for RawOverlay {
+    fn default() -> Self {
+        let style = OverlayStyle::default();
+        Self {
+            backend: "auto".into(),
+            placement: "below".into(),
+            gap_px: style.gap_px,
+            font_size: style.font_size,
+            max_width_px: style.max_width_px,
+            max_lines: None,
+            history_slots: style.history_slots,
+            slot_lines: style.slot_lines,
+            previous_alpha: style.previous_alpha,
+            placeholder: style.placeholder.as_str().into(),
+            padding: style.padding,
+            corner_radius: style.corner_radius,
+            text_color: style.text_color.to_hex(),
+            background: style.background.to_hex(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawTranslation {
+    max_in_flight: usize,
+    deepseek: RawDeepSeek,
+}
+
+impl Default for RawTranslation {
+    fn default() -> Self {
+        Self {
+            max_in_flight: TranslationConfig::default().max_in_flight,
+            deepseek: RawDeepSeek::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawDeepSeek {
+    model: String,
+    context_lines: usize,
+    min_context_chars: usize,
+    timeout_ms: u64,
+    api_key: Option<String>,
+}
+
+impl Default for RawDeepSeek {
+    fn default() -> Self {
+        Self {
+            model: "deepseek-flash".into(),
+            context_lines: 3,
+            min_context_chars: 20,
+            timeout_ms: 5000,
+            api_key: None,
+        }
+    }
+}

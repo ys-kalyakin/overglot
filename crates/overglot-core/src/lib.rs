@@ -1,0 +1,37 @@
+//! Domain types and backend contracts shared by every overglot crate.
+//!
+//! This crate deliberately has no dependency on a compositor, OCR engine, or
+//! translation provider. Capture, OCR, translation, and overlay crates
+//! implement the traits defined here; the pipeline in `overglot-app` only sees
+//! frames, text, and overlay commands.
+#![forbid(unsafe_code)]
+
+mod capture;
+mod color;
+mod frame;
+mod geometry;
+mod language;
+mod ocr;
+mod overlay;
+mod secret;
+mod status;
+mod translation;
+
+pub use capture::{CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, FrameSource};
+pub use color::{ColorError, Rgba};
+pub use frame::{Frame, FrameError};
+pub use geometry::{GeometryError, MIN_REGION_HEIGHT_PX, MIN_REGION_WIDTH_PX, PixelRect, Region};
+pub use language::{Language, SourceLanguage, SourceLanguageError};
+pub use ocr::{OcrEngine, OcrError, OcrOutcome};
+pub use overlay::{
+    AdvanceMode, OutputInfo, OverlayBackend, OverlayError, OverlayHandle, OverlayPlacement,
+    OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind, PlaceholderMode,
+};
+pub use secret::{RedactingWriter, RedactionRegistry, SecretString};
+pub use status::{Stage, StatusEvent};
+pub use translation::{
+    ContextLine, TranslationContext, TranslationError, TranslationRequest, Translator,
+};
+
+/// The version reported by the application and its crates.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

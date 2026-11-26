@@ -1,0 +1,869 @@
+//! Overview, Translation, Capture, Advanced, and Setup pages.
+
+use std::sync::atomic::Ordering;
+
+use eframe::egui::{self, Align, Button, Layout, RichText, Sense, TextEdit, Vec2};
+use overglot_core::SourceLanguage;
+use overglot_settings::{
+    CaptureBackendKind, DEEPSEEK_API_KEY_ENV, OcrEngineKind, OverlayBackendKind, SetupItem,
+    mask_secret, resolve_credential,
+};
+
+use super::{SettingsApp, SettingsPage, theme};
+
+impl SettingsApp {
+    pub(super) fn overview_page(&mut self, ui: &mut egui::Ui) {
+        let (status, color) = self.status_badge();
+        let runtime = self.runtime_status_text();
+        let facts = self.setup_facts();
+        let remaining = facts.remaining();
+        let total = SetupItem::ALL.len();
+        let done = total - remaining.len();
+
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::status_chip(ui, &status, color);
+                if !runtime.trim().is_empty() && !runtime.trim().eq_ignore_ascii_case("idle") {
+                    ui.label(RichText::new(runtime.trim()).small().color(theme::MUTED));
+                }
+            });
+            ui.add_space(10.0);
+            if remaining.is_empty() {
+                ui.horizontal(|ui| {
+                    theme::status_chip(ui, "Настройка завершена", theme::SUCCESS);
+                    ui.label(
+                        RichText::new("Перевод запускается автоматически.")
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Настройка: {done} из {total}"))
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::primary_button(ui, "Продолжить настройку").clicked()
+                        {
+                            self.page = SettingsPage::Setup;
+                        }
+                    });
+                });
+                ui.add(
+                    egui::ProgressBar::new(done as f32 / total as f32)
+                        .desired_width(f32::INFINITY)
+                        .show_percentage(),
+                );
+                ui.add_space(4.0);
+                let next: Vec<&str> = remaining.iter().map(|item| setup_label(*item)).collect();
+                theme::help_text(ui, &format!("Осталось: {}", next.join(", ")));
+            }
+        });
+
+        ui.add_space(12.0);
+        theme::card(ui, |ui| {
+            theme::section_title(ui, "Быстрые действия", None);
+            ui.horizontal_wrapped(|ui| {
+                let paused = self.paused.load(Ordering::SeqCst);
+                let controls = self.controls_enabled;
+                ui.add_enabled_ui(controls, |ui| {
+                    if theme::secondary_button(
+                        ui,
+                        if paused {
+                            "Продолжить"
+                        } else {
+                            "Пауза"
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.send(if paused {
+                            super::UiCommand::Resume
+                        } else {
+                            super::UiCommand::Pause
+                        });
+                    }
+                    if theme::secondary_button(ui, "Переподключить захват").clicked()
+                    {
+                        self.send(super::UiCommand::RequestCapture);
+                    }
+                });
+                if theme::secondary_button(ui, "Выбрать область").clicked() {
+                    self.begin_region_selection();
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        let config = self.draft.config();
+        let monitor = config
+            .capture
+            .output
+            .as_deref()
+            .unwrap_or("Авто")
+            .to_owned();
+        let region = format!(
+            "x {:.2}, y {:.2}, {:.2}×{:.2}",
+            config.region.x(),
+            config.region.y(),
+            config.region.width(),
+            config.region.height()
+        );
+        let languages = format!(
+            "{} → {}",
+            config.general.source_language.as_str(),
+            config.general.target_language
+        );
+        let models = self.model.state().label().to_owned();
+        let credential = credential_summary(config);
+        theme::card(ui, |ui| {
+            theme::section_title(ui, "Текущая конфигурация", None);
+            theme::value_row(ui, "Игровой монитор", monitor);
+            theme::value_row(ui, "Область субтитров", region);
+            theme::value_row(ui, "Языки", languages);
+            theme::value_row(ui, "OCR-модели", models);
+            theme::value_row(ui, "DeepSeek", credential);
+        });
+
+        if !self.controller.warnings().is_empty() {
+            ui.add_space(12.0);
+            theme::card(ui, |ui| {
+                theme::section_title(ui, "Предупреждения конфигурации", None);
+                for warning in self.controller.warnings() {
+                    ui.label(RichText::new(warning).small().color(theme::WARNING));
+                }
+            });
+        }
+    }
+
+    pub(super) fn translation_page(&mut self, ui: &mut egui::Ui) {
+        let mut source = self.draft.config().general.source_language;
+        let mut target = self.draft.config().general.target_language.clone();
+        let target_error = if self.draft.last_error_field() == Some("target_language") {
+            self.draft.last_error_message()
+        } else {
+            None
+        };
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Языки",
+                Some("Исходный язык можно определить автоматически."),
+            );
+            if theme::segmented(
+                ui,
+                &mut source,
+                &[
+                    (SourceLanguage::Auto, "Авто"),
+                    (SourceLanguage::Ja, "Японский"),
+                    (SourceLanguage::En, "Английский"),
+                ],
+            ) {
+                self.draft
+                    .edit(|config| config.general.source_language = source);
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("Целевой язык").color(theme::MUTED));
+            if ui
+                .add(
+                    TextEdit::singleline(&mut target)
+                        .desired_width(220.0)
+                        .hint_text("ru"),
+                )
+                .changed()
+            {
+                self.draft.edit(|config| {
+                    config.general.target_language = target.trim().to_owned();
+                });
+            }
+            if let Some(error) = &target_error {
+                ui.label(RichText::new(error).small().color(theme::ERROR));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if theme::secondary_button(ui, "Подтвердить языковую пару").clicked()
+                {
+                    self.confirm_languages();
+                }
+                if !self.draft.config().setup.languages_confirmed {
+                    theme::status_chip(ui, "Не подтверждено", theme::WARNING);
+                } else {
+                    theme::status_chip(ui, "Подтверждено", theme::SUCCESS);
+                }
+            });
+            ui.add_space(10.0);
+            self.draft.edit_if_changed(|config| {
+                let mut changed = false;
+                changed |= theme::slider_row(
+                    ui,
+                    "Предыдущих строк контекста",
+                    &mut config.translation.deepseek.context_lines,
+                    0..=10,
+                    "",
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    "Минимум символов контекста",
+                    &mut config.translation.deepseek.min_context_chars,
+                    0..=1000,
+                    "",
+                );
+                changed
+            });
+        });
+
+        ui.add_space(12.0);
+        self.draft.edit_if_changed(|config| {
+            let mut changed = false;
+            theme::section_title(
+                ui,
+                "Информация об игре",
+                Some("Имена персонажей, термины и глоссарий. Передаётся в каждом запросе."),
+            );
+            changed |= ui
+                .add(
+                    TextEdit::multiline(&mut config.general.game_notes)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Имена, термины, особенности перевода…"),
+                )
+                .changed();
+            changed
+        });
+
+        ui.add_space(12.0);
+        let mut model = self.draft.config().translation.deepseek.model.clone();
+        let model_error = if self.draft.last_error_field() == Some("translation.deepseek.model") {
+            self.draft.last_error_message()
+        } else {
+            None
+        };
+        let environment = std::env::var(DEEPSEEK_API_KEY_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let resolved =
+            resolve_credential(self.draft.config().translation.deepseek.api_key.as_ref());
+        let stored = resolved.as_ref().map(|resolved| {
+            format!(
+                "Сохранённый ключ: {} ({})",
+                resolved.masked(),
+                resolved.source().label()
+            )
+        });
+        let environment = environment.map(|value| mask_secret(value.trim()).to_owned());
+        theme::card(ui, |ui| {
+            theme::section_title(ui, "Провайдер перевода", None);
+            ui.label(RichText::new("Модель DeepSeek").color(theme::MUTED));
+            if ui
+                .add(
+                    TextEdit::singleline(&mut model)
+                        .desired_width(220.0)
+                        .hint_text("deepseek-flash"),
+                )
+                .changed()
+            {
+                self.draft.edit(|config| {
+                    config.translation.deepseek.model = model.trim().to_owned();
+                });
+            }
+            if let Some(error) = &model_error {
+                ui.label(RichText::new(error).small().color(theme::ERROR));
+            }
+            ui.add_space(12.0);
+            theme::section_title(
+                ui,
+                "Ключ DeepSeek",
+                Some(
+                    "Ключ хранится только в конфиге с правами владельца и никогда не показывается целиком.",
+                ),
+            );
+            if let Some(value) = &environment {
+                ui.label(
+                    RichText::new(format!("Переменная окружения: {value} (имеет приоритет)"))
+                        .small()
+                        .color(theme::SUCCESS),
+                );
+            } else if let Some(stored) = &stored {
+                ui.label(RichText::new(stored).small().color(theme::SUCCESS));
+            } else {
+                ui.label(RichText::new("Ключ не задан").small().color(theme::WARNING));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.api_key_input)
+                        .password(true)
+                        .hint_text("sk-…")
+                        .desired_width(300.0),
+                );
+                let can_save = !self.api_key_input.trim().is_empty();
+                if ui
+                    .add_enabled(can_save, Button::new("Сохранить ключ"))
+                    .clicked()
+                {
+                    let key = self.api_key_input.trim().to_owned();
+                    self.draft
+                        .edit(|config| config.translation.deepseek.api_key = Some(key.into()));
+                    if self.draft.save(&mut self.controller) {
+                        self.api_key_input.clear();
+                        self.send(super::UiCommand::SettingsChanged);
+                        self.status = Some("Ключ сохранён".into());
+                    }
+                }
+                if ui.button("Удалить сохранённый ключ").clicked() {
+                    self.draft
+                        .edit(|config| config.translation.deepseek.api_key = None);
+                    if self.draft.save(&mut self.controller) {
+                        self.api_key_input.clear();
+                        self.send(super::UiCommand::SettingsChanged);
+                        self.status = Some("Сохранённый ключ удалён".into());
+                    }
+                }
+            });
+            theme::help_text(
+                ui,
+                "Полный ключ никогда не отображается, не пишется в лог и не попадает в диагностику.",
+            );
+        });
+    }
+
+    pub(super) fn capture_page(&mut self, ui: &mut egui::Ui) {
+        let granted = self.capture_granted.load(Ordering::SeqCst)
+            || self.draft.config().capture.restore_token.is_some();
+        let runtime = self.runtime_status_text();
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Разрешение на захват",
+                Some("KDE показывает системный диалог один раз; токен восстановления сохраняется."),
+            );
+            if granted {
+                theme::status_chip(ui, "Разрешение получено", theme::SUCCESS);
+            } else {
+                theme::status_chip(ui, "Разрешение не получено", theme::WARNING);
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(self.controls_enabled, |ui| {
+                    if theme::secondary_button(
+                        ui,
+                        if runtime.starts_with("Error") {
+                            "Переподключить захват"
+                        } else {
+                            "Запросить захват"
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.send(super::UiCommand::RequestCapture);
+                        self.status = Some("Ожидаю системный диалог захвата…".into());
+                    }
+                });
+                if runtime.starts_with("Error") {
+                    ui.label(RichText::new(runtime).small().color(theme::ERROR));
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        let saved = self.draft.config().region;
+        let confirmed = self.draft.config().setup.region_confirmed;
+        let mut selected_output = self.draft.config().capture.output.clone();
+        let output_names: Vec<String> = self
+            .outputs
+            .iter()
+            .map(|output| output.name().to_owned())
+            .collect();
+        let picker_active = self.picker_active();
+        let picker_status = self.picker_status();
+        let picker_error = self.picker_message_is_error();
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Область субтитров",
+                Some("Область хранится в долях монитора и переживает смену разрешения."),
+            );
+            theme::value_row(
+                ui,
+                "Сохранённая область",
+                format!(
+                    "x {:.3}, y {:.3}, {:.3}×{:.3}",
+                    saved.x(),
+                    saved.y(),
+                    saved.width(),
+                    saved.height()
+                ),
+            );
+            if confirmed {
+                theme::status_chip(ui, "Область подтверждена", theme::SUCCESS);
+            } else {
+                theme::status_chip(ui, "Область не подтверждена", theme::WARNING);
+            }
+            ui.add_space(8.0);
+            if !output_names.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Игровой монитор").color(theme::MUTED));
+                    egui::ComboBox::from_id_salt("capture_output")
+                        .selected_text(selected_output.as_deref().unwrap_or("Авто"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut selected_output, None, "Авто");
+                            for name in &output_names {
+                                ui.selectable_value(&mut selected_output, Some(name.clone()), name);
+                            }
+                        });
+                });
+                if selected_output != self.draft.config().capture.output {
+                    self.draft
+                        .edit(|config| config.capture.output = selected_output.clone());
+                    if self.draft.save(&mut self.controller) {
+                        self.send(super::UiCommand::SettingsChanged);
+                        self.status = Some("Игровой монитор сохранён".into());
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            let label = if picker_active {
+                "Идёт выбор на экране…"
+            } else {
+                "Выбрать на экране…"
+            };
+            if ui.add_enabled(!picker_active, Button::new(label)).clicked() {
+                self.begin_region_selection();
+            }
+            if let Some(message) = picker_status {
+                let color = if picker_error {
+                    theme::ERROR
+                } else if picker_active {
+                    theme::WARNING
+                } else {
+                    theme::MUTED
+                };
+                ui.label(RichText::new(message).small().color(color));
+            }
+            theme::help_text(
+                ui,
+                "Enter или двойной клик подтверждает; Esc или правый клик отменяет. Захват для выбора не обязателен.",
+            );
+        });
+
+        ui.add_space(12.0);
+        self.draft.edit_if_changed(|config| {
+            let mut changed = false;
+            theme::section_title(ui, "Частота захвата", None);
+            changed |=
+                theme::slider_row(ui, "Кадров в секунду", &mut config.capture.fps, 1..=10, "");
+            changed
+        });
+
+        self.inline_error(ui, "capture.");
+        ui.add_space(12.0);
+        let model_label = self.model.state().label().to_owned();
+        let model_progress = self.model.state().progress();
+        let location = self
+            .manager
+            .as_ref()
+            .map(|manager| manager.root().display().to_string());
+        let model_error = self.model_error.clone();
+        let busy = self.model.is_busy();
+        let can_download = self.manager.is_some() && self.model.can_download() && !busy;
+        let can_remove = self.model.can_remove() && !busy;
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "OCR-модели",
+                Some("PP-OCRv6 распознаёт японский и английский текст локально."),
+            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(model_label).color(theme::TEXT));
+                if let Some(progress) = model_progress {
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(160.0)
+                            .show_percentage(),
+                    );
+                }
+            });
+            if let Some(error) = &model_error {
+                ui.label(RichText::new(error).small().color(theme::ERROR));
+            }
+            if let Some(location) = &location {
+                theme::value_row(ui, "Расположение", location);
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(can_download, Button::new("Скачать / восстановить"))
+                    .clicked()
+                {
+                    self.start_download();
+                }
+                if ui
+                    .add_enabled(can_remove, Button::new("Удалить модели"))
+                    .clicked()
+                {
+                    self.remove_models();
+                }
+                if ui.button("Обновить").clicked() {
+                    self.refresh_models();
+                }
+            });
+        });
+    }
+
+    pub(super) fn advanced_page(&mut self, ui: &mut egui::Ui) {
+        let mut capture_backend = self.draft.config().capture.backend;
+        let mut overlay_backend = self.draft.config().overlay.backend;
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Бэкенды",
+                Some("Оставьте «auto», если нет причины выбирать вручную."),
+            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Захват").color(theme::MUTED));
+                egui::ComboBox::from_id_salt("capture_backend")
+                    .selected_text(match capture_backend {
+                        CaptureBackendKind::Auto => "auto",
+                        CaptureBackendKind::Portal => "portal",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut capture_backend, CaptureBackendKind::Auto, "auto");
+                        ui.selectable_value(
+                            &mut capture_backend,
+                            CaptureBackendKind::Portal,
+                            "portal",
+                        );
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Оверлей").color(theme::MUTED));
+                egui::ComboBox::from_id_salt("overlay_backend")
+                    .selected_text(match overlay_backend {
+                        OverlayBackendKind::Auto => "auto",
+                        OverlayBackendKind::LayerShell => "layer-shell",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut overlay_backend, OverlayBackendKind::Auto, "auto");
+                        ui.selectable_value(
+                            &mut overlay_backend,
+                            OverlayBackendKind::LayerShell,
+                            "layer-shell",
+                        );
+                    });
+            });
+            if capture_backend != self.draft.config().capture.backend {
+                self.draft
+                    .edit(|config| config.capture.backend = capture_backend);
+            }
+            if overlay_backend != self.draft.config().overlay.backend {
+                self.draft
+                    .edit(|config| config.overlay.backend = overlay_backend);
+            }
+        });
+
+        self.inline_error(ui, "capture.backend");
+        self.inline_error(ui, "overlay.backend");
+        ui.add_space(12.0);
+        self.draft.edit_if_changed(|config| {
+            let mut changed = false;
+            theme::section_title(ui, "Пайплайн", None);
+            changed |= theme::slider_row(
+                ui,
+                "Settle, мс",
+                &mut config.pipeline.settle_ms,
+                0..=10_000,
+                "",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Схожесть строк",
+                &mut config.pipeline.similarity,
+                0.0..=1.0,
+                "",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Linger, мс",
+                &mut config.pipeline.linger_ms,
+                0..=60_000,
+                "",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Минимум символов распознанного текста",
+                &mut config.pipeline.min_text_chars,
+                0..=100,
+                "",
+            );
+            theme::help_text(
+                ui,
+                "Большие значения фильтруют шум OCR, но могут скрыть короткие реплики.",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Максимум ожидающих строк",
+                &mut config.dialogue.max_pending_lines,
+                1..=64,
+                "",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Одновременных запросов",
+                &mut config.translation.max_in_flight,
+                1..=5,
+                "",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Таймаут перевода, мс",
+                &mut config.translation.deepseek.timeout_ms,
+                500..=60_000,
+                "",
+            );
+            changed
+        });
+
+        self.inline_error(ui, "pipeline.");
+        self.inline_error(ui, "dialogue.");
+        self.inline_error(ui, "translation.");
+        ui.add_space(12.0);
+        self.draft.edit_if_changed(|config| {
+            let mut changed = false;
+            theme::section_title(ui, "OCR", None);
+            theme::value_row(
+                ui,
+                "Движок",
+                match config.ocr.engine {
+                    OcrEngineKind::PpocrV6 => "PP-OCRv6",
+                },
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Порог уверенности",
+                &mut config.ocr.confidence,
+                0.0..=1.0,
+                "",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Минимум символов в OCR",
+                &mut config.ocr.min_chars,
+                1..=100,
+                "",
+            );
+            changed |= theme::slider_row(ui, "Потоки OCR", &mut config.ocr.threads, 1..=16, "");
+            changed
+        });
+
+        self.inline_error(ui, "ocr.");
+        ui.add_space(12.0);
+        let path = self.controller.path().display().to_string();
+        let warnings = self.controller.warnings().to_vec();
+        let runtime = self.runtime_status_text();
+        theme::card(ui, |ui| {
+            theme::section_title(ui, "Диагностика", None);
+            theme::value_row(ui, "Файл конфигурации", path);
+            if theme::ghost_button(ui, "Открыть папку конфигурации").clicked()
+                && let Some(dir) = self.controller.path().parent()
+            {
+                let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+            }
+            if !warnings.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Предупреждения")
+                        .strong()
+                        .color(theme::WARNING),
+                );
+                for warning in warnings {
+                    ui.label(RichText::new(warning).small().color(theme::WARNING));
+                }
+            }
+            if runtime.starts_with("Error") {
+                ui.add_space(8.0);
+                ui.label(RichText::new(runtime).small().color(theme::ERROR));
+            }
+        });
+    }
+
+    pub(super) fn setup_page(&mut self, ui: &mut egui::Ui) {
+        let facts = self.setup_facts();
+        let remaining = facts.remaining();
+        let total = SetupItem::ALL.len();
+        let done = total - remaining.len();
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Выполнено {done} из {total}"))
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                if remaining.is_empty() {
+                    theme::status_chip(ui, "Готово", theme::SUCCESS);
+                }
+            });
+            ui.add(
+                egui::ProgressBar::new(done as f32 / total as f32)
+                    .desired_width(f32::INFINITY)
+                    .show_percentage(),
+            );
+            theme::help_text(
+                ui,
+                "Перевод запустится автоматически, когда все шаги будут выполнены.",
+            );
+        });
+
+        ui.add_space(12.0);
+        for item in SetupItem::ALL {
+            let complete = !remaining.contains(&item);
+            theme::card(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    setup_status_mark(ui, complete);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(setup_label(item)).strong().color(theme::TEXT));
+                        theme::help_text(ui, setup_help(item));
+                        ui.add_space(6.0);
+                        self.setup_action(ui, item, complete);
+                    });
+                });
+                if item == SetupItem::Region
+                    && let Some(message) = self.picker_status()
+                {
+                    let color = if self.picker_message_is_error() {
+                        theme::ERROR
+                    } else if self.picker_active() {
+                        theme::WARNING
+                    } else {
+                        theme::MUTED
+                    };
+                    ui.label(RichText::new(message).small().color(color));
+                }
+                if item == SetupItem::Models
+                    && let Some(progress) = self.model.state().progress()
+                {
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(f32::INFINITY)
+                            .show_percentage(),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+        }
+    }
+
+    fn setup_action(&mut self, ui: &mut egui::Ui, item: SetupItem, complete: bool) {
+        match item {
+            SetupItem::CapturePermission => {
+                let runtime = self.runtime_status_text();
+                let label = if runtime.starts_with("Error") {
+                    "Переподключить"
+                } else if complete {
+                    "Запросить снова"
+                } else {
+                    "Запросить захват"
+                };
+                if ui
+                    .add_enabled(self.controls_enabled, Button::new(label))
+                    .clicked()
+                {
+                    self.send(super::UiCommand::RequestCapture);
+                    self.status = Some("Ожидаю системный диалог захвата…".into());
+                }
+            }
+            SetupItem::Region => {
+                let active = self.picker_active();
+                let label = if active {
+                    "Идёт выбор…"
+                } else {
+                    "Выбрать на экране…"
+                };
+                if ui.add_enabled(!active, Button::new(label)).clicked() {
+                    self.begin_region_selection();
+                }
+            }
+            SetupItem::Languages => {
+                if ui.button("Подтвердить языки").clicked() {
+                    self.confirm_languages();
+                }
+                if ui.button("Открыть перевод").clicked() {
+                    self.page = SettingsPage::Translation;
+                }
+            }
+            SetupItem::Credential => {
+                if ui.button("Открыть перевод").clicked() {
+                    self.page = SettingsPage::Translation;
+                }
+            }
+            SetupItem::Models => {
+                let busy = self.model.is_busy();
+                let can_download = self.manager.is_some() && self.model.can_download() && !busy;
+                if ui
+                    .add_enabled(can_download, Button::new("Скачать модели"))
+                    .clicked()
+                {
+                    self.start_download();
+                }
+                if complete {
+                    theme::status_chip(ui, "Готово", theme::SUCCESS);
+                }
+            }
+        }
+    }
+}
+
+fn setup_status_mark(ui: &mut egui::Ui, complete: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    if complete {
+        painter.circle_filled(center, 9.0, theme::SUCCESS);
+        painter.line_segment(
+            [center + Vec2::new(-4.0, 0.0), center + Vec2::new(-1.0, 3.0)],
+            egui::Stroke::new(2.0, theme::ACCENT_INK),
+        );
+        painter.line_segment(
+            [center + Vec2::new(-1.0, 3.0), center + Vec2::new(5.0, -4.0)],
+            egui::Stroke::new(2.0, theme::ACCENT_INK),
+        );
+    } else {
+        painter.circle_stroke(center, 8.0, egui::Stroke::new(1.5, theme::BORDER));
+    }
+}
+
+fn setup_label(item: SetupItem) -> &'static str {
+    match item {
+        SetupItem::CapturePermission => "Разрешение на захват",
+        SetupItem::Region => "Область субтитров",
+        SetupItem::Languages => "Языковая пара",
+        SetupItem::Credential => "Ключ DeepSeek",
+        SetupItem::Models => "OCR-модели",
+    }
+}
+
+fn setup_help(item: SetupItem) -> &'static str {
+    match item {
+        SetupItem::CapturePermission => {
+            "Один раз разрешите захват монитора в системном диалоге KDE."
+        }
+        SetupItem::Region => "Выделите область субтитров на игровом экране и подтвердите.",
+        SetupItem::Languages => "Выберите исходный язык и язык перевода.",
+        SetupItem::Credential => {
+            "Задайте DEEPSEEK_API_KEY или сохраните ключ на странице «Перевод»."
+        }
+        SetupItem::Models => "Скачайте и проверьте модели PP-OCRv6.",
+    }
+}
+
+fn credential_summary(config: &overglot_settings::Config) -> String {
+    if std::env::var(DEEPSEEK_API_KEY_ENV)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return "ключ из окружения".into();
+    }
+    match resolve_credential(config.translation.deepseek.api_key.as_ref()) {
+        Some(credential) => format!("{} ({})", credential.masked(), credential.source().label()),
+        None => "не задан".into(),
+    }
+}

@@ -1,0 +1,947 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use eframe::egui::{
+    self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense,
+    Stroke, Vec2,
+};
+use overglot_core::OutputInfo;
+use overglot_ocr::models::{HttpDownloader, ModelError, ModelManager, ModelManifest};
+use overglot_overlay::{
+    output::query_outputs,
+    picker::{PickerOutcome, PickerSession},
+};
+use overglot_settings::{SettingsController, SettingsDraft, SetupFacts, resolve_credential};
+
+use crate::{
+    models::ModelUi,
+    region_picker::{PickerUiState, SharedPickerUiState, picker_request},
+};
+
+mod overlay;
+mod pages;
+mod presets;
+mod preview;
+mod theme;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiCommand {
+    SettingsChanged,
+    RequestCapture,
+    Pause,
+    Resume,
+    PickRegion,
+    Quit,
+}
+
+enum ModelEvent {
+    Progress {
+        file: String,
+        done: u64,
+        total: Option<u64>,
+    },
+    Finished(Result<(), ModelError>),
+}
+
+/// Shared handles the settings window observes and uses to steer the runtime.
+pub struct SettingsHandles {
+    pub picker: SharedPickerUiState,
+    pub commands: Sender<UiCommand>,
+    pub capture_granted: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+    pub controls_enabled: bool,
+    pub runtime_status: Arc<Mutex<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsPage {
+    Overview,
+    Overlay,
+    Translation,
+    Capture,
+    Advanced,
+    Setup,
+}
+
+impl SettingsPage {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Обзор",
+            Self::Overlay => "Оверлей",
+            Self::Translation => "Перевод",
+            Self::Capture => "Захват",
+            Self::Advanced => "Дополнительно",
+            Self::Setup => "Настройка",
+        }
+    }
+
+    pub(crate) fn subtitle(self) -> &'static str {
+        match self {
+            Self::Overview => "Состояние приложения и быстрые действия",
+            Self::Overlay => "Внешний вид и поведение панели перевода",
+            Self::Translation => "Языки, контекст и доступ к DeepSeek",
+            Self::Capture => "Монитор, регион субтитров и OCR-модели",
+            Self::Advanced => "Технические настройки и диагностика",
+            Self::Setup => "Шаги, которые нужно пройти до запуска перевода",
+        }
+    }
+}
+
+pub(crate) fn available_pages(setup_incomplete: bool) -> Vec<SettingsPage> {
+    let mut pages = Vec::with_capacity(6);
+    if setup_incomplete {
+        pages.push(SettingsPage::Setup);
+    }
+    pages.extend([
+        SettingsPage::Overview,
+        SettingsPage::Overlay,
+        SettingsPage::Translation,
+        SettingsPage::Capture,
+        SettingsPage::Advanced,
+    ]);
+    pages
+}
+
+pub(crate) fn initial_page(setup_incomplete: bool) -> SettingsPage {
+    if setup_incomplete {
+        SettingsPage::Setup
+    } else {
+        SettingsPage::Overview
+    }
+}
+
+pub(crate) fn page_for_field(field: &str) -> Option<SettingsPage> {
+    if field == "overlay.style"
+        || field.starts_with("overlay.style.")
+        || field == "dialogue.advance_mode"
+        || field == "dialogue.min_visible_ms"
+    {
+        Some(SettingsPage::Overlay)
+    } else if field == "general.source_language"
+        || field == "target_language"
+        || field == "general.game_notes"
+        || field == "translation.deepseek.model"
+        || field == "translation.deepseek.api_key"
+        || field == "translation.deepseek.context_lines"
+        || field == "translation.deepseek.min_context_chars"
+    {
+        Some(SettingsPage::Translation)
+    } else if field.starts_with("capture.") || field == "region" {
+        Some(SettingsPage::Capture)
+    } else if field.starts_with("pipeline.")
+        || field.starts_with("ocr.")
+        || field.starts_with("translation.")
+        || field.starts_with("dialogue.")
+        || field.starts_with("overlay.")
+    {
+        Some(SettingsPage::Advanced)
+    } else if field.starts_with("setup.") {
+        Some(SettingsPage::Setup)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SaveState {
+    Saved,
+    Saving,
+    Error(String),
+}
+
+pub(crate) fn save_state(draft: &SettingsDraft) -> SaveState {
+    if let Some(error) = draft.last_error_message() {
+        SaveState::Error(error)
+    } else if draft.is_dirty() {
+        SaveState::Saving
+    } else {
+        SaveState::Saved
+    }
+}
+
+/// Opens the settings window on the calling thread. The runtime must keep the
+/// capture session and pipeline on their own threads; the UI observes picker
+/// status and sends commands through a channel.
+pub fn run_settings(
+    controller: SettingsController,
+    handles: SettingsHandles,
+) -> eframe::Result<()> {
+    let mut options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1120.0, 800.0])
+            .with_min_inner_size([760.0, 540.0])
+            .with_title("Overglot settings"),
+        ..Default::default()
+    };
+    // The runtime owns the main thread. Winit can run its event loop on the
+    // settings thread on Linux once this hazard flag is disabled.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use winit::platform::{wayland::EventLoopBuilderExtWayland, x11::EventLoopBuilderExtX11};
+        options.event_loop_builder = Some(Box::new(|builder| {
+            EventLoopBuilderExtWayland::with_any_thread(builder, true);
+            EventLoopBuilderExtX11::with_any_thread(builder, true);
+        }));
+    }
+    eframe::run_native(
+        "Overglot settings",
+        options,
+        Box::new(move |cc| Ok(Box::new(SettingsApp::new(cc, controller, handles)))),
+    )
+}
+
+struct SettingsApp {
+    controller: SettingsController,
+    draft: SettingsDraft,
+    page: SettingsPage,
+    preview: preview::OverlayPreview,
+    outputs: Vec<OutputInfo>,
+    picker: SharedPickerUiState,
+    picker_revision: u64,
+    picker_message: Option<String>,
+    standalone_picker: Option<PickerSession>,
+    commands: Sender<UiCommand>,
+    capture_granted: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    controls_enabled: bool,
+    runtime_status: Arc<Mutex<String>>,
+    api_key_input: String,
+    model: ModelUi,
+    manager: Option<Arc<ModelManager>>,
+    model_events: Option<Receiver<ModelEvent>>,
+    models_ready: bool,
+    model_error: Option<String>,
+    status: Option<String>,
+}
+
+impl SettingsApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        controller: SettingsController,
+        handles: SettingsHandles,
+    ) -> Self {
+        theme::configure(&cc.egui_ctx);
+        let (manager, model_error) = match ModelManifest::bundled() {
+            Ok(manifest) => (
+                Some(Arc::new(ModelManager::new(
+                    overglot_ocr::models::default_models_root(),
+                    manifest,
+                ))),
+                None,
+            ),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let mut app = Self {
+            draft: SettingsDraft::new(controller.config()),
+            page: SettingsPage::Overview,
+            preview: preview::OverlayPreview::new(),
+            outputs: query_outputs().unwrap_or_default(),
+            picker: handles.picker,
+            picker_revision: 0,
+            picker_message: None,
+            standalone_picker: None,
+            controller,
+            commands: handles.commands,
+            capture_granted: handles.capture_granted,
+            paused: handles.paused,
+            controls_enabled: handles.controls_enabled,
+            runtime_status: handles.runtime_status,
+            api_key_input: String::new(),
+            model: ModelUi::new(),
+            manager,
+            model_events: None,
+            models_ready: false,
+            model_error,
+            status: None,
+        };
+        app.refresh_models();
+        app.page = initial_page(!app.setup_facts().is_complete());
+        app
+    }
+
+    fn send(&self, command: UiCommand) {
+        let _ = self.commands.send(command);
+    }
+
+    fn runtime_status_text(&self) -> String {
+        self.runtime_status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn setup_facts(&self) -> SetupFacts {
+        let config = self.draft.config();
+        SetupFacts {
+            capture_granted: self.capture_granted.load(Ordering::SeqCst)
+                || config.capture.restore_token.is_some(),
+            region_confirmed: config.setup.region_confirmed,
+            languages_confirmed: config.setup.languages_confirmed,
+            credential_present: !self.api_key_input.trim().is_empty()
+                || resolve_credential(config.translation.deepseek.api_key.as_ref()).is_some(),
+            models_ready: self.models_ready,
+        }
+    }
+
+    fn setup_incomplete(&self) -> bool {
+        !self.setup_facts().is_complete()
+    }
+
+    fn save_state(&self) -> SaveState {
+        save_state(&self.draft)
+    }
+
+    fn refresh_models(&mut self) {
+        let Some(manager) = &self.manager else {
+            return;
+        };
+        let status = manager.status();
+        self.models_ready = manager.verify().is_ok();
+        if status == overglot_ocr::models::ModelStatus::Ready && !self.models_ready {
+            self.model.set_error("model checksum verification failed");
+        } else {
+            self.model.refresh(&status);
+        }
+    }
+
+    fn start_download(&mut self) {
+        if !self.model.begin_download() {
+            return;
+        }
+        let Some(manager) = self.manager.clone() else {
+            self.model.set_error(
+                self.model_error
+                    .clone()
+                    .unwrap_or_else(|| "no manifest".into()),
+            );
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.model_events = Some(receiver);
+        thread::spawn(move || {
+            let result = manager.install_with_progress(
+                &HttpDownloader::new(),
+                true,
+                &mut |file, done, total| {
+                    let _ = sender.send(ModelEvent::Progress {
+                        file: file.to_owned(),
+                        done,
+                        total,
+                    });
+                },
+            );
+            let _ = sender.send(ModelEvent::Finished(result));
+        });
+    }
+
+    fn remove_models(&mut self) {
+        if !self.model.begin_remove() {
+            return;
+        }
+        let Some(manager) = &self.manager else {
+            self.model.set_error("no manifest");
+            return;
+        };
+        let result = manager.remove();
+        self.model.remove_finished(&result);
+        self.refresh_models();
+        self.send(UiCommand::SettingsChanged);
+    }
+
+    fn poll_models(&mut self) {
+        let mut finished = None;
+        let mut disconnected = false;
+        if let Some(receiver) = &self.model_events {
+            loop {
+                match receiver.try_recv() {
+                    Ok(ModelEvent::Progress { file, done, total }) => {
+                        self.model.progress(file, done, total);
+                    }
+                    Ok(ModelEvent::Finished(result)) => {
+                        finished = Some(result);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = finished {
+            self.model_events = None;
+            self.model.download_finished(&result);
+            if result.is_ok() {
+                self.refresh_models();
+                self.send(UiCommand::SettingsChanged);
+                self.status = Some("OCR-модели готовы".into());
+            }
+            return;
+        }
+        if disconnected && self.model.is_busy() {
+            self.model_events = None;
+            self.model
+                .set_error("процесс загрузки моделей неожиданно завершился");
+        }
+    }
+
+    fn picker_snapshot(&self) -> PickerUiState {
+        self.picker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn picker_active(&self) -> bool {
+        self.standalone_picker.is_some() || (self.controls_enabled && self.picker_snapshot().active)
+    }
+
+    fn picker_status(&self) -> Option<String> {
+        if self.standalone_picker.is_some() {
+            return self
+                .picker_message
+                .clone()
+                .or_else(|| Some("Выделите область субтитров на игровом экране".into()));
+        }
+        if self.controls_enabled {
+            let snapshot = self.picker_snapshot();
+            snapshot.status.or_else(|| self.picker_message.clone())
+        } else {
+            self.picker_message.clone()
+        }
+    }
+
+    fn picker_message_is_error(&self) -> bool {
+        self.picker_status()
+            .is_some_and(|message| picker_error_message(&message))
+    }
+
+    fn poll_picker(&mut self, ctx: &egui::Context) {
+        if let Some(session) = self.standalone_picker.as_mut() {
+            if let Some(result) = session.try_result() {
+                self.standalone_picker = None;
+                match result {
+                    Ok(PickerOutcome::Confirmed(region)) => {
+                        match self.controller.set_region(region) {
+                            Ok(()) => {
+                                self.draft.apply_saved_region(region);
+                                self.picker_message = Some("Область субтитров сохранена".into());
+                                self.status = Some("Область субтитров сохранена".into());
+                            }
+                            Err(error) => {
+                                self.picker_message =
+                                    Some(format!("Не удалось сохранить область: {error}"));
+                            }
+                        }
+                    }
+                    Ok(PickerOutcome::Cancelled) => {
+                        self.picker_message = Some("Выбор области отменён".into());
+                        self.status = Some("Область не изменена".into());
+                    }
+                    Err(error) => {
+                        self.picker_message = Some(error.to_string());
+                    }
+                }
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+        }
+
+        if !self.controls_enabled {
+            return;
+        }
+        let snapshot = self.picker_snapshot();
+        if snapshot.revision != self.picker_revision {
+            self.picker_revision = snapshot.revision;
+            self.controller.reload();
+            self.draft
+                .apply_saved_region(self.controller.config().region);
+            self.status = snapshot.status.clone();
+        }
+        if snapshot.status.is_some() {
+            self.picker_message = snapshot.status;
+        }
+        if snapshot.active {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn begin_region_selection(&mut self) {
+        if self.picker_active() {
+            return;
+        }
+        let was_dirty = self.draft.is_dirty();
+        if !self.draft.save(&mut self.controller) {
+            self.picker_message =
+                Some("Исправьте некорректные настройки перед выбором области".into());
+            return;
+        }
+        if was_dirty {
+            self.send(UiCommand::SettingsChanged);
+        }
+        if self.controls_enabled {
+            self.send(UiCommand::PickRegion);
+            self.picker_message = Some("Открываю выбор области на игровом экране…".into());
+            return;
+        }
+
+        let outputs = match query_outputs() {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                self.picker_message = Some(format!("Выбор области на экране недоступен: {error}"));
+                return;
+            }
+        };
+        self.outputs = outputs.clone();
+        let config = self.draft.config().clone();
+        match picker_request(
+            &outputs,
+            config.capture.output.as_deref(),
+            None,
+            None,
+            config.region,
+        )
+        .and_then(PickerSession::start)
+        {
+            Ok(session) => {
+                self.standalone_picker = Some(session);
+                self.picker_message = Some("Выделите область субтитров на игровом экране".into());
+            }
+            Err(error) => {
+                self.picker_message = Some(error.to_string());
+            }
+        }
+    }
+
+    fn confirm_languages(&mut self) {
+        self.draft
+            .edit(|config| config.setup.languages_confirmed = true);
+        if self.draft.save(&mut self.controller) {
+            self.send(UiCommand::SettingsChanged);
+            self.status = Some("Языковая пара подтверждена".into());
+        }
+    }
+
+    fn status_badge(&self) -> (String, Color32) {
+        if self.paused.load(Ordering::SeqCst) {
+            return ("Пауза".into(), theme::WARNING);
+        }
+        let runtime = self.runtime_status_text();
+        let runtime = runtime.trim();
+        let normalized = runtime.to_ascii_lowercase();
+        if normalized.starts_with("error") {
+            return (runtime.to_owned(), theme::ERROR);
+        }
+        let label = if normalized.is_empty() || normalized == "idle" {
+            "Ожидание"
+        } else if normalized == "capturing" {
+            "Захват"
+        } else if normalized == "translating" {
+            "Перевод"
+        } else if normalized == "showing translation" {
+            "Показ перевода"
+        } else if normalized == "paused" {
+            "Пауза"
+        } else {
+            runtime
+        };
+        let color = if normalized.is_empty() || normalized == "idle" {
+            theme::MUTED
+        } else {
+            theme::SUCCESS
+        };
+        (label.to_owned(), color)
+    }
+
+    fn page_header(&mut self, ui: &mut egui::Ui, title: &str, subtitle: &str) {
+        let state = self.save_state();
+        let status = self.status.clone();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                theme::page_header(ui, title, subtitle);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                match &state {
+                    SaveState::Saved => theme::status_chip(ui, "Сохранено", theme::SUCCESS),
+                    SaveState::Saving => theme::status_chip(ui, "Сохранение…", theme::WARNING),
+                    SaveState::Error(_) => theme::status_chip(ui, "Ошибка", theme::ERROR),
+                }
+                if let Some(status) = status {
+                    ui.label(RichText::new(status).small().color(theme::MUTED));
+                }
+            });
+        });
+        ui.add_space(12.0);
+    }
+
+    fn global_banner(&mut self, ui: &mut egui::Ui) -> bool {
+        if let Some(error) = self.draft.last_error_message() {
+            let target = self.draft.last_error_field().and_then(page_for_field);
+            let mut go_to = false;
+            Frame::new()
+                .fill(theme::ERROR.gamma_multiply(0.12))
+                .stroke(Stroke::new(1.0, theme::ERROR.gamma_multiply(0.45)))
+                .corner_radius(CornerRadius::same(theme::CONTROL_RADIUS))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&error).color(theme::ERROR)).wrap());
+                        if let Some(target) = target
+                            && target != self.page
+                            && ui.button("Открыть раздел").clicked()
+                        {
+                            go_to = true;
+                        }
+                    });
+                });
+            if go_to && let Some(target) = target {
+                self.page = target;
+            }
+            return true;
+        }
+        let runtime = self.runtime_status_text();
+        if runtime.starts_with("Error") {
+            theme::banner(ui, &runtime, theme::ERROR);
+            return true;
+        }
+        if !self.controller.warnings().is_empty() {
+            let text = format!(
+                "В конфигурации есть предупреждения: {}",
+                self.controller.warnings().len()
+            );
+            theme::banner(ui, &text, theme::WARNING);
+            return true;
+        }
+        false
+    }
+
+    fn inline_error(&self, ui: &mut egui::Ui, prefix: &str) {
+        let matches = self
+            .draft
+            .last_error_field()
+            .is_some_and(|field| field == prefix || field.starts_with(prefix));
+        if matches && let Some(message) = self.draft.last_error_message() {
+            ui.label(RichText::new(message).small().color(theme::ERROR));
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let (label, color) = self.status_badge();
+            theme::status_chip(ui, &label, color);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button(RichText::new("Ещё").color(theme::MUTED), |ui| {
+                    if ui.button("Открыть папку конфига").clicked() {
+                        if let Some(dir) = self.controller.path().parent() {
+                            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Выход").clicked() {
+                        self.send(UiCommand::Quit);
+                        ui.close();
+                    }
+                });
+                let paused = self.paused.load(Ordering::SeqCst);
+                let enabled = self.controls_enabled;
+                ui.add_enabled_ui(enabled, |ui| {
+                    if theme::secondary_button(
+                        ui,
+                        if paused {
+                            "Продолжить"
+                        } else {
+                            "Пауза"
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.send(if paused {
+                            UiCommand::Resume
+                        } else {
+                            UiCommand::Pause
+                        });
+                    }
+                });
+            });
+        });
+        let rect = ui.max_rect();
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom() + 8.0,
+            Stroke::new(1.0, theme::BORDER),
+        );
+    }
+
+    fn navigation(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                self.app_mark(ui);
+                ui.add_space(8.0);
+                ui.label(RichText::new("Overglot").strong().color(theme::TEXT));
+            });
+            ui.add_space(20.0);
+            for page in available_pages(self.setup_incomplete()) {
+                let selected = self.page == page;
+                let response = ui.add_sized(
+                    [ui.available_width(), 34.0],
+                    Button::new(RichText::new(page.label()).color(if selected {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    }))
+                    .fill(if selected {
+                        Color32::from_rgb(0x22, 0x2B, 0x3A)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6)),
+                );
+                if selected {
+                    let rect = response.rect;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            rect.left_top() + Vec2::new(0.0, 7.0),
+                            Vec2::new(3.0, rect.height() - 14.0),
+                        ),
+                        CornerRadius::same(2),
+                        theme::ACCENT,
+                    );
+                }
+                if response.clicked() {
+                    self.page = page;
+                    self.status = None;
+                }
+            }
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.label(
+                    RichText::new(format!("v{}", overglot_core::VERSION))
+                        .small()
+                        .color(theme::MUTED),
+                );
+                if self.setup_incomplete() {
+                    ui.label(
+                        RichText::new("Настройка не завершена")
+                            .small()
+                            .color(theme::WARNING),
+                    );
+                }
+            });
+        });
+    }
+
+    fn app_mark(&self, ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(7), theme::SURFACE);
+        let left = rect.left() + 6.0;
+        let right = rect.right() - 6.0;
+        painter.line_segment(
+            [
+                egui::pos2(left, rect.top() + 8.0),
+                egui::pos2(right, rect.top() + 8.0),
+            ],
+            Stroke::new(2.0, theme::TEXT),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(left, rect.top() + 13.0),
+                egui::pos2(left + 10.0, rect.top() + 13.0),
+            ],
+            Stroke::new(2.0, theme::TEXT),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(left, rect.top() + 18.0),
+                egui::pos2(right - 2.0, rect.top() + 18.0),
+            ],
+            Stroke::new(2.0, theme::ACCENT),
+        );
+    }
+
+    fn page_content(&mut self, ui: &mut egui::Ui) {
+        if self.page == SettingsPage::Setup && !self.setup_incomplete() {
+            self.page = SettingsPage::Overview;
+        }
+        let page = self.page;
+        ui.add_space(16.0);
+        self.page_header(ui, page.label(), page.subtitle());
+        if self.global_banner(ui) {
+            ui.add_space(8.0);
+        }
+        match page {
+            SettingsPage::Overlay => self.overlay_page(ui),
+            _ => {
+                ScrollArea::vertical()
+                    .id_salt(page.label())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match page {
+                        SettingsPage::Overview => self.overview_page(ui),
+                        SettingsPage::Translation => self.translation_page(ui),
+                        SettingsPage::Capture => self.capture_page(ui),
+                        SettingsPage::Advanced => self.advanced_page(ui),
+                        SettingsPage::Setup => self.setup_page(ui),
+                        SettingsPage::Overlay => {}
+                    });
+            }
+        }
+    }
+}
+
+impl eframe::App for SettingsApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_models();
+        self.poll_picker(&ctx);
+        if self.draft.auto_save(&mut self.controller, Instant::now()) {
+            self.send(UiCommand::SettingsChanged);
+        }
+
+        if ctx.input(|input| input.viewport().close_requested()) && self.draft.is_dirty() {
+            if self.draft.save(&mut self.controller) {
+                self.send(UiCommand::SettingsChanged);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.status = Some("Исправьте некорректные настройки перед закрытием".into());
+            }
+        }
+
+        egui::Panel::top("toolbar")
+            .frame(
+                Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(20, 10)),
+            )
+            .show(ui, |ui| self.toolbar(ui));
+        egui::Panel::left("navigation")
+            .exact_size(theme::SIDEBAR_WIDTH)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(theme::SIDEBAR)
+                    .inner_margin(Margin::symmetric(12, 16)),
+            )
+            .show(ui, |ui| {
+                self.navigation(ui);
+                let rect = ui.max_rect();
+                ui.painter().vline(
+                    rect.right() + 12.0,
+                    rect.y_range(),
+                    Stroke::new(1.0, theme::BORDER),
+                );
+            });
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(theme::PAGE_PADDING as i8, 12)),
+            )
+            .show(ui, |ui| self.page_content(ui));
+
+        if self.model.is_busy() || self.draft.is_dirty() || self.picker_active() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+}
+
+fn picker_error_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "unavailable",
+        "could not",
+        "failed",
+        "not connected",
+        "no output",
+        "several outputs",
+        "choose the game monitor",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_messages_classify_unavailable_selection_as_an_error() {
+        assert!(picker_error_message(
+            "On-screen region selection is unavailable: no layer shell"
+        ));
+        assert!(picker_error_message(
+            "several outputs are connected; choose the game monitor in settings"
+        ));
+        assert!(!picker_error_message("Subtitle region saved"));
+        assert!(!picker_error_message(
+            "Opening the picker on the game screen…"
+        ));
+    }
+
+    #[test]
+    fn settings_pages_include_setup_only_while_incomplete() {
+        let incomplete = available_pages(true);
+        assert_eq!(incomplete.first(), Some(&SettingsPage::Setup));
+        assert_eq!(incomplete.len(), 6);
+
+        let complete = available_pages(false);
+        assert!(!complete.contains(&SettingsPage::Setup));
+        assert_eq!(complete.len(), 5);
+    }
+
+    #[test]
+    fn default_page_is_setup_while_incomplete() {
+        assert_eq!(initial_page(true), SettingsPage::Setup);
+        assert_eq!(initial_page(false), SettingsPage::Overview);
+    }
+
+    #[test]
+    fn invalid_fields_map_to_their_pages() {
+        assert_eq!(
+            page_for_field("overlay.style.font_size"),
+            Some(SettingsPage::Overlay)
+        );
+        assert_eq!(
+            page_for_field("target_language"),
+            Some(SettingsPage::Translation)
+        );
+        assert_eq!(page_for_field("capture.fps"), Some(SettingsPage::Capture));
+        assert_eq!(
+            page_for_field("pipeline.settle_ms"),
+            Some(SettingsPage::Advanced)
+        );
+        assert_eq!(page_for_field("ocr.threads"), Some(SettingsPage::Advanced));
+        assert_eq!(
+            page_for_field("setup.languages_confirmed"),
+            Some(SettingsPage::Setup)
+        );
+        assert_eq!(page_for_field("version"), None);
+    }
+
+    #[test]
+    fn save_state_reports_saved_saving_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overglot").join("config.toml");
+        let mut controller = SettingsController::load(path);
+        let mut draft = SettingsDraft::new(controller.config());
+
+        assert_eq!(save_state(&draft), SaveState::Saved);
+
+        draft.edit(|config| config.overlay.style.font_size = 32.0);
+        assert_eq!(save_state(&draft), SaveState::Saving);
+
+        draft.edit(|config| config.general.target_language.clear());
+        assert!(!draft.save(&mut controller));
+        assert!(matches!(save_state(&draft), SaveState::Error(_)));
+    }
+}

@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+PREFIX=${PREFIX:-"$HOME/.local"}
+BINDIR=${BINDIR:-"$PREFIX/bin"}
+DATADIR=${DATADIR:-"$PREFIX/share"}
+BINARY=${BINARY:-"$ROOT/target/release/overglot"}
+
+if [ ! -x "$BINARY" ]; then
+    echo "error: $BINARY not found; run 'cargo build --release' first" >&2
+    exit 1
+fi
+
+install -Dm755 "$BINARY" "$BINDIR/overglot"
+install -Dm644 "$ROOT/packaging/overglot.desktop" "$DATADIR/applications/overglot.desktop"
+install -Dm644 "$ROOT/packaging/icons/hicolor/scalable/apps/overglot.svg" \
+    "$DATADIR/icons/hicolor/scalable/apps/overglot.svg"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$DATADIR/applications" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q "$DATADIR/icons/hicolor" >/dev/null 2>&1 || true
+fi
+
+cat <<MSG
+Installed overglot to $BINDIR/overglot
+Desktop entry: $DATADIR/applications/overglot.desktop
+Icon: $DATADIR/icons/hicolor/scalable/apps/overglot.svg
+
+Runtime data:
+  config: \${XDG_CONFIG_HOME:-$HOME/.config}/overglot/config.toml
+  models: \${XDG_DATA_HOME:-$HOME/.local/share}/overglot/models
+MSG

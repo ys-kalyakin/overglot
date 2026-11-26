@@ -1,0 +1,263 @@
+//! Studio settings theme and reusable widgets.
+
+use std::ops::RangeInclusive;
+
+use eframe::egui::{
+    self, Align, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Response, RichText,
+    Stroke, TextStyle, Ui, Vec2,
+};
+
+pub const BG: Color32 = Color32::from_rgb(0x0F, 0x13, 0x1A);
+pub const SIDEBAR: Color32 = Color32::from_rgb(0x14, 0x19, 0x24);
+pub const SURFACE: Color32 = Color32::from_rgb(0x1B, 0x1F, 0x2A);
+pub const SURFACE_ALT: Color32 = Color32::from_rgb(0x12, 0x17, 0x22);
+pub const INPUT: Color32 = Color32::from_rgb(0x12, 0x17, 0x22);
+pub const BORDER: Color32 = Color32::from_rgb(0x2A, 0x31, 0x40);
+pub const TEXT: Color32 = Color32::from_rgb(0xF4, 0xF6, 0xFB);
+pub const MUTED: Color32 = Color32::from_rgb(0xA7, 0xB0, 0xC2);
+pub const ACCENT: Color32 = Color32::from_rgb(0x6E, 0xC7, 0xFF);
+pub const ACCENT_INK: Color32 = Color32::from_rgb(0x0B, 0x12, 0x1A);
+pub const SUCCESS: Color32 = Color32::from_rgb(0x6E, 0xE7, 0xB7);
+pub const WARNING: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
+pub const ERROR: Color32 = Color32::from_rgb(0xFB, 0x71, 0x85);
+
+pub const CARD_RADIUS: u8 = 10;
+pub const CONTROL_RADIUS: u8 = 6;
+pub const SIDEBAR_WIDTH: f32 = 176.0;
+pub const PAGE_PADDING: f32 = 24.0;
+
+pub fn configure(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    let mut visuals = egui::Visuals::dark();
+
+    visuals.panel_fill = BG;
+    visuals.window_fill = SURFACE;
+    visuals.extreme_bg_color = INPUT;
+    visuals.text_edit_bg_color = Some(INPUT);
+    visuals.faint_bg_color = SURFACE_ALT;
+    visuals.code_bg_color = SURFACE_ALT;
+    visuals.window_corner_radius = CornerRadius::same(CARD_RADIUS);
+    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.window_stroke = Stroke::new(1.0, BORDER);
+    visuals.hyperlink_color = ACCENT;
+    visuals.warn_fg_color = WARNING;
+    visuals.error_fg_color = ERROR;
+    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.32);
+    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    visuals.button_frame = true;
+    visuals.striped = false;
+    visuals.slider_trailing_fill = true;
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+
+    visuals.widgets.noninteractive.bg_fill = SURFACE;
+    visuals.widgets.noninteractive.weak_bg_fill = SURFACE;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    visuals.widgets.inactive.bg_fill = SURFACE_ALT;
+    visuals.widgets.inactive.weak_bg_fill = SURFACE_ALT;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x23, 0x2A, 0x38);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x23, 0x2A, 0x38);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT.gamma_multiply(0.55));
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    visuals.widgets.active.bg_fill = Color32::from_rgb(0x2B, 0x34, 0x45);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x2B, 0x34, 0x45);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.active.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    visuals.widgets.open.bg_fill = SURFACE_ALT;
+    visuals.widgets.open.weak_bg_fill = SURFACE_ALT;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.open.corner_radius = CornerRadius::same(CONTROL_RADIUS);
+
+    style.visuals = visuals;
+    style.animation_time = 0.12;
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 7.0);
+    style.spacing.interact_size = Vec2::new(32.0, 28.0);
+    style.spacing.slider_width = 180.0;
+    style.spacing.combo_width = 140.0;
+    style.spacing.text_edit_width = 260.0;
+    style.spacing.indent = 16.0;
+    style.spacing.scroll.bar_width = 8.0;
+    style.spacing.scroll.handle_min_length = 24.0;
+    style.spacing.scroll.floating = true;
+    style.text_styles = [
+        (TextStyle::Heading, FontId::proportional(22.0)),
+        (TextStyle::Body, FontId::proportional(13.5)),
+        (TextStyle::Button, FontId::proportional(13.5)),
+        (TextStyle::Small, FontId::proportional(11.5)),
+        (TextStyle::Monospace, FontId::monospace(12.0)),
+    ]
+    .into();
+
+    ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+pub fn card_frame() -> Frame {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::same(16))
+}
+
+pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    card_frame().show(ui, add).inner
+}
+
+pub fn section_title(ui: &mut Ui, title: &str, help: Option<&str>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().color(TEXT));
+        if let Some(help) = help {
+            ui.label(RichText::new("?").small().color(ACCENT))
+                .on_hover_text(help);
+        }
+    });
+    ui.add_space(2.0);
+}
+
+pub fn help_text(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).small().color(MUTED)).wrap());
+}
+
+pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
+    ui.label(RichText::new(title).size(22.0).strong().color(TEXT));
+    ui.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(MUTED)).wrap());
+}
+
+pub fn primary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.add(
+        Button::new(RichText::new(text.into()).color(ACCENT_INK))
+            .fill(ACCENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS)),
+    )
+}
+
+pub fn secondary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.add(
+        Button::new(RichText::new(text.into()).color(TEXT))
+            .fill(SURFACE_ALT)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS)),
+    )
+}
+
+pub fn ghost_button(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.add(
+        Button::new(RichText::new(text.into()).color(MUTED))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS)),
+    )
+}
+
+pub fn status_chip(ui: &mut Ui, text: &str, color: Color32) {
+    Frame::new()
+        .fill(color.gamma_multiply(0.14))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
+        .corner_radius(CornerRadius::same(u8::MAX))
+        .inner_margin(Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small().color(color));
+        });
+}
+
+pub fn banner(ui: &mut Ui, text: &str, color: Color32) {
+    Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.45)))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+        });
+}
+
+pub fn segmented<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    options: &[(T, &'static str)],
+) -> bool {
+    let mut changed = false;
+    Frame::new()
+        .fill(SURFACE_ALT)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (option, label) in options {
+                    let selected = *value == *option;
+                    let text =
+                        RichText::new(*label).color(if selected { ACCENT_INK } else { MUTED });
+                    let button = Button::new(text)
+                        .fill(if selected {
+                            ACCENT
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(Vec2::new(40.0, 24.0));
+                    if ui.add(button).clicked() {
+                        *value = *option;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+pub fn slider_row<T>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    range: RangeInclusive<T>,
+    suffix: &str,
+) -> bool
+where
+    T: egui::emath::Numeric + std::fmt::Display,
+{
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(label).color(MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{value}{suffix}"))
+                        .monospace()
+                        .color(TEXT),
+                );
+            });
+        });
+        ui.add(
+            egui::Slider::new(value, range)
+                .show_value(false)
+                .trailing_fill(true),
+        )
+        .changed()
+    })
+    .inner
+}
+
+pub fn value_row(ui: &mut Ui, label: &str, value: impl Into<String>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(value.into()).monospace().color(TEXT));
+        });
+    });
+}

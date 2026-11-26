@@ -1,0 +1,221 @@
+# subtitle-overlay Specification
+
+## Purpose
+
+Displays translations in a non-interactive strip above game windows without stealing input and without overlapping the captured subtitle region.
+
+## Requirements
+
+### Requirement: Overlay above normal windows
+On a supported compositor the overlay SHALL render above normal and fullscreen game windows and SHALL remain visible until hidden by the application. If the compositor refuses the overlay, the system SHALL report the failure and SHALL NOT silently fall back to a normal window.
+
+#### Scenario: Fullscreen game
+- **WHEN** a game is fullscreen and a translation is shown
+- **THEN** the overlay strip is visible above the game
+
+#### Scenario: Overlay refused
+- **WHEN** the compositor rejects the overlay surface
+- **THEN** the system reports that the overlay is unavailable and does not present a normal window as a working overlay
+
+### Requirement: Non-interactive overlay
+The overlay SHALL NOT accept pointer, touch, or keyboard input, and all input SHALL pass to the window beneath it.
+
+#### Scenario: Click through
+- **WHEN** the user clicks or drags over the overlay strip
+- **THEN** the game receives the input and the overlay does not take focus
+
+#### Scenario: Keyboard
+- **WHEN** the overlay is visible
+- **THEN** it never takes keyboard focus from the game
+
+### Requirement: Non-overlapping placement
+The overlay SHALL be placed outside the OCR region. The side SHALL be chosen from the panel's maximum dimensions so it cannot switch while the history grows. While the height changes, the region-facing edge SHALL stay fixed: top for `below`, bottom for `above`. Placement SHALL be validated and SHALL NOT cover the OCR region; when the maximum panel fits on neither side, the system SHALL report a configuration error.
+
+#### Scenario: Preferred placement fits
+- **WHEN** the configured overlay position does not intersect the OCR region
+- **THEN** the overlay is shown at that position
+
+#### Scenario: Preferred placement intersects
+- **WHEN** the configured overlay position would cover part of the OCR region
+- **THEN** the system moves it to the nearest non-overlapping position and preserves the setting's intent
+
+#### Scenario: Panel growth below the region
+- **WHEN** the panel is placed below the OCR region and gains another populated slot
+- **THEN** the top edge stays at the configured gap below the region and the panel grows downward
+
+#### Scenario: Panel growth above the region
+- **WHEN** the panel is placed above the OCR region and gains another populated slot
+- **THEN** the bottom edge stays at the configured gap above the region and the panel grows upward
+
+#### Scenario: Content changes do not move the panel
+- **WHEN** the panel content changes without changing the number of populated slots
+- **THEN** the panel keeps the same height, horizontal position, and region-facing edge
+
+#### Scenario: No valid placement
+- **WHEN** the maximum panel has no non-overlapping position on the output
+- **THEN** the system reports a placement error and hides the overlay instead of covering the region
+
+#### Scenario: No capture feedback
+- **WHEN** the overlay is visible and frames are captured for OCR
+- **THEN** the captured region contains only game content and never the translation text
+
+### Requirement: Persistent appearance settings
+The system SHALL persist the overlay anchor, offset, fixed panel width, maximum history slot count, per-slot line capacity, font size, text color, background opacity, previous-line dimming, placeholder mode, and padding. Changes SHALL apply without restarting the application and SHALL place the overlay on the same output as the capture. The panel height SHALL be derived from the populated history slots and their rendered lines within the configured maximum.
+
+#### Scenario: Live style change
+- **WHEN** the user changes the overlay font size or background opacity
+- **THEN** the visible overlay updates immediately and the setting survives a restart
+
+#### Scenario: Live history change
+- **WHEN** the user changes the maximum number of history slots or the previous-line dimming
+- **THEN** the visible panel updates immediately, keeps its region-facing edge, and never exceeds the new maximum height
+
+#### Scenario: Second monitor
+- **WHEN** capture is configured on a non-primary monitor
+- **THEN** the overlay appears on that monitor next to the captured region
+
+### Requirement: Translation text rendering
+The overlay SHALL render Cyrillic and Latin text with correct shaping, wrap long translations within a slot up to a configurable per-slot line limit, preserve intentional line breaks, and remain legible against game content through a configurable background. When a translation exceeds its slot's line limit, the system SHALL shrink the text or truncate it with an ellipsis without changing the panel size. When no current, previous, or pending line exists, the panel SHALL be hidden rather than showing an empty box.
+
+#### Scenario: Long translation
+- **WHEN** a translated line is wider than the configured slot
+- **THEN** it wraps onto additional lines within the slot and remains within the monitor bounds
+
+#### Scenario: Translation exceeds the slot
+- **WHEN** a translated line needs more lines than the slot allows
+- **THEN** the text is shrunk or truncated with an ellipsis and the panel dimensions do not change
+
+#### Scenario: Empty translation
+- **WHEN** a recognized line has no translation and no placeholder is configured, and no older line remains visible
+- **THEN** the panel is hidden rather than showing an empty box
+
+#### Scenario: Empty panel
+- **WHEN** there is no current, previous, or pending line to display
+- **THEN** the panel is hidden rather than showing an empty box
+
+### Requirement: Overlay lifecycle
+The overlay SHALL be visible while the dialogue panel contains at least one current, previous, or pending line according to the active pacing policy and the configured history linger time. It SHALL NOT hide when a new source line replaces an older line. It SHALL hide immediately on pause, capture loss, overlay error, or application exit, and SHALL hide after the configured inactivity time when no line remains active.
+
+#### Scenario: New line keeps the panel visible
+- **WHEN** a new subtitle is recognized while an older translation is displayed
+- **THEN** the panel remains visible, keeps the older translation in a previous slot, and reserves the current slot for the new line
+
+#### Scenario: Pending line
+- **WHEN** a line has been recognized but its translation is not ready
+- **THEN** the panel remains visible and shows the pending placeholder in that line's reserved slot
+
+#### Scenario: Pause
+- **WHEN** the user pauses translation from the tray
+- **THEN** the overlay is hidden immediately
+
+#### Scenario: Capture lost
+- **WHEN** the capture session ends or the monitor disappears
+- **THEN** the overlay is hidden and no orphan surface remains on screen
+
+#### Scenario: Application exit
+- **WHEN** the application quits
+- **THEN** the overlay surface is destroyed before the process exits
+
+#### Scenario: Inactivity
+- **WHEN** no current or pending line remains and the configured history linger time has elapsed
+- **THEN** the panel is hidden
+
+### Requirement: Dynamic panel height
+The dialogue panel SHALL derive its height from the populated dialogue slots and their rendered text lines, from one slot up to the configured maximum of `history_slots + 1`. Empty history slots, unused per-slot line capacity, and a trailing slot gap SHALL NOT be rendered. The panel width SHALL remain derived from `max_width_px` and the output width.
+
+#### Scenario: One dialogue line
+- **WHEN** the panel contains one one-line translation
+- **THEN** its height covers exactly one rendered line plus padding
+
+#### Scenario: No unused space below the text
+- **WHEN** a translation occupies fewer lines than `slot_lines`
+- **THEN** the panel does not reserve the unused line capacity below it
+
+#### Scenario: Surface resize
+- **WHEN** the populated slot count changes while the overlay is visible
+- **THEN** the surface is resized and the panel keeps the same output, horizontal center, and region-facing edge
+
+#### Scenario: Growing history
+- **WHEN** a second dialogue line enters the history
+- **THEN** the panel height grows to cover two populated slots and the existing lines keep their order
+
+#### Scenario: Maximum history
+- **WHEN** the number of dialogue lines reaches `history_slots + 1`
+- **THEN** the panel reaches its maximum height and later lines replace the oldest line without growing further
+
+#### Scenario: Long wrapped line
+- **WHEN** a translation wraps to multiple text lines within one slot
+- **THEN** the panel height grows by the wrapped lines, no dialogue slot is added, and the text stays within the configured per-slot line limit
+
+#### Scenario: Width is stable
+- **WHEN** the panel height changes
+- **THEN** its width and horizontal position remain unchanged
+
+#### Scenario: Panel hidden
+- **WHEN** no dialogue line remains visible
+- **THEN** the panel is hidden instead of showing an empty one-slot box
+
+### Requirement: Reserved dialogue slots
+The overlay SHALL assign a fixed slot to each recognized source line before its translation is available and SHALL display a configurable placeholder in that slot until the translation replaces it in place. Slots SHALL be ordered by recognition sequence, and a pending slot SHALL NOT be removed before its translation is displayed or the panel is hidden.
+
+#### Scenario: Pending line shows a placeholder
+- **WHEN** a line has been recognized and its translation has not arrived
+- **THEN** its slot shows the configured placeholder instead of being empty or omitted
+
+#### Scenario: Translation fills the reserved slot
+- **WHEN** the translation for a pending line arrives
+- **THEN** it replaces the placeholder in the same slot without moving the panel or the other lines
+
+#### Scenario: Multiple pending lines
+- **WHEN** several lines are recognized before any translation completes
+- **THEN** each receives a slot in recognition order and each shows its own placeholder
+
+#### Scenario: Placeholder style
+- **WHEN** the placeholder is configured as source text, dots, or none
+- **THEN** the pending slot renders that placeholder style
+
+#### Scenario: Pending slot survives newer lines
+- **WHEN** a newer line is recognized while an older line is still pending
+- **THEN** the older pending slot remains in the history and is not silently removed
+
+### Requirement: Dialogue history
+The overlay SHALL keep the newest line in the current slot and older lines in previous slots above it, dimming previous lines by a configurable amount. Empty history slots SHALL NOT be rendered as blank space: the panel height SHALL follow the populated slots and their rendered text lines up to `history_slots + 1`, and the current slot SHALL stay at the bottom of the panel. When the configured capacity is exceeded, the oldest line SHALL leave from the top.
+
+#### Scenario: Previous line above
+- **WHEN** a translation is displayed while an older translation exists
+- **THEN** the older translation appears in the slot above the current translation with the configured dimming
+
+#### Scenario: New current line
+- **WHEN** a new translation becomes current
+- **THEN** it occupies the current slot, the former current line moves to the previous slot, and the panel gains a slot if it was not already at its maximum height
+
+#### Scenario: Single-line history
+- **WHEN** only one dialogue line is visible
+- **THEN** the panel shows one populated slot and no empty previous slots
+
+#### Scenario: Oldest leaves from the top
+- **WHEN** the number of displayed lines exceeds the configured history capacity
+- **THEN** the oldest line leaves from the top, all remaining lines keep their relative order, and the panel height stays at its maximum
+
+#### Scenario: Empty history slots
+- **WHEN** fewer lines exist than the configured history capacity
+- **THEN** only the occupied slots are rendered and the current line stays at the bottom of the panel
+
+#### Scenario: Pending line in history
+- **WHEN** a pending line moves from the current slot to a previous slot because a newer line was recognized
+- **THEN** its translation still fills that previous slot when it arrives
+
+### Requirement: Adjacent duplicate translation suppression
+The overlay SHALL NOT display two adjacent populated slots with identical normalized rendered text. When adjacent ready rows normalize to the same text, only the newest row SHALL be shown and the panel height SHALL reflect the remaining rows. Pending placeholders that are intentionally identical, such as dots, SHALL keep their reserved slots and SHALL NOT be collapsed by this rule.
+
+#### Scenario: Identical adjacent translations
+- **WHEN** two adjacent history rows would render the same translated text after normalization
+- **THEN** only the newest row is displayed and the older row is omitted
+
+#### Scenario: Different adjacent translations
+- **WHEN** two adjacent history rows render different translated text
+- **THEN** both rows are displayed in recognition order
+
+#### Scenario: Pending placeholders
+- **WHEN** two adjacent pending rows both show the dots placeholder
+- **THEN** both slots remain reserved and visible until their translations arrive

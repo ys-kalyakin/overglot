@@ -1,0 +1,36 @@
+[package]
+name = "overglot-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "overglot_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "overglot"
+path = "src/main.rs"
+
+[dependencies]
+overglot-core.workspace = true
+overglot-capture.workspace = true
+overglot-ocr.workspace = true
+overglot-translation.workspace = true
+overglot-overlay.workspace = true
+overglot-settings.workspace = true
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+ksni = { version = "0.3.7", features = ["blocking"] }
+rustix = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+winit = "0.30"
+
+[dev-dependencies]
+async-trait = "0.1"
+tempfile = "3"

@@ -1,0 +1,296 @@
+# auto-translation-pipeline Specification
+
+## Purpose
+
+Runs the automatic capture-to-overlay loop without user input and decides when subtitle text is new, settled, duplicate, stale, or absent.
+
+## Requirements
+
+### Requirement: Automatic operation
+When a valid configuration and capture permission exist, the system SHALL start the translation loop automatically without requiring a hotkey or a manual start action. Manual pause and resume SHALL remain available.
+
+#### Scenario: Launch with saved configuration
+- **WHEN** the application starts with a saved region, provider credential, and a usable capture session
+- **THEN** capture, OCR, and translation begin automatically and translations appear without further user action
+
+#### Scenario: Incomplete configuration
+- **WHEN** the region or provider credential is missing
+- **THEN** the pipeline does not run translations and the settings UI shows what is needed
+
+### Requirement: Changed-frame gating
+The pipeline SHALL run OCR only when the captured region differs from the last frame submitted to OCR, using a pixel tolerance that ignores compression and dithering noise but detects glyph changes.
+
+#### Scenario: Static subtitle
+- **WHEN** the region is unchanged between samples
+- **THEN** no OCR run occurs
+
+#### Scenario: New subtitle
+- **WHEN** a subtitle appears or changes
+- **THEN** the changed frame is submitted to OCR
+
+#### Scenario: Sub-threshold noise
+- **WHEN** only dithering, video noise, or a blinking cursor within tolerance changes
+- **THEN** the frame is treated as unchanged and OCR is skipped
+
+### Requirement: Settling and typewriter handling
+Before translating new text, the pipeline SHALL wait until the text has been stable for the configured settle time, defaulting to 0.5 seconds. If the text is still growing as in a typewriter reveal, it SHALL wait until the sentence ends or the configured extra settle time passes.
+
+#### Scenario: Instant subtitle
+- **WHEN** a complete subtitle appears at once
+- **THEN** it is translated after it has been stable for the settle time
+
+#### Scenario: Typewriter reveal
+- **WHEN** the text changes from a partial line to a longer version of the same line
+- **THEN** the pipeline waits and translates the completed line once instead of translating each prefix
+
+#### Scenario: Mid-sentence pause
+- **WHEN** typing pauses on a comma or ellipsis without ending the sentence
+- **THEN** the pipeline waits the extra settle time before translating
+
+### Requirement: Duplicate suppression
+The pipeline SHALL treat a different text as OCR jitter only when the difference is limited to a small number of characters relative to the line length and the text is not longer than the current line. It SHALL treat a longer text that preserves most of the current line as growth, even when OCR noise changes part of the prefix. A suppressed update SHALL NOT freeze the slot's source text against later genuine changes.
+
+#### Scenario: Repeated line
+- **WHEN** a previously translated subtitle with the same normalized text reappears under the same context
+- **THEN** the cached translation is shown without a new request
+
+#### Scenario: Short but different line
+- **WHEN** OCR recognizes a short line that differs from the current line by a meaningful character change
+- **THEN** it is treated as a new subtitle, receives a new slot, and is translated
+
+#### Scenario: OCR jitter
+- **WHEN** OCR output for the same long line differs only by one or two noisy characters and is not longer
+- **THEN** it is treated as the same subtitle and is not retranslated
+
+#### Scenario: Genuine change
+- **WHEN** the text differs beyond the length-aware jitter tolerance
+- **THEN** it is treated as a new subtitle and is translated
+
+#### Scenario: Noisy typewriter growth
+- **WHEN** a growing line adds new text but OCR noise changes part of the already recognized prefix
+- **THEN** it is treated as growth, the slot's source text is updated, and the completed line is translated once
+
+### Requirement: Stale translation policy
+The pipeline SHALL keep the current and previous translations in a dialogue history and SHALL NOT hide the previous translation when new source text is recognized. When a source line is recognized but not yet translated, the pipeline SHALL reserve its slot and keep previous lines visible. When source text disappears, the pipeline SHALL keep the panel for the configured history linger time, but SHALL NOT hide pending lines before their translations are displayed.
+
+#### Scenario: New line replaces old
+- **WHEN** a new subtitle is recognized while an older translation is displayed
+- **THEN** the older translation moves to a previous slot, the new line's slot is reserved, and the panel remains visible
+
+#### Scenario: Subtitle cleared
+- **WHEN** OCR reports no text
+- **THEN** the last translations remain visible for the configured history linger time and then disappear if no pending line remains
+
+#### Scenario: Linger disabled
+- **WHEN** the history linger time is configured to zero
+- **THEN** the panel is hidden as soon as no current or pending line remains
+
+#### Scenario: Late translation after the source cleared
+- **WHEN** a translation arrives after its source line has disappeared but before the pending line is dropped
+- **THEN** it is displayed in its reserved slot before the panel hides
+
+### Requirement: Pause and resume
+Pausing SHALL stop frame sampling, OCR, and translation requests, hide the overlay, and preserve cached translations and context. Resuming SHALL continue without restarting the application.
+
+#### Scenario: Pause
+- **WHEN** the user pauses from the tray
+- **THEN** no OCR or translation work occurs and the overlay is hidden
+
+#### Scenario: Resume
+- **WHEN** the user resumes from the tray
+- **THEN** sampling restarts and the next new subtitle is translated normally
+
+### Requirement: Recovery and diagnostics
+The pipeline SHALL survive OCR, translation, or overlay errors without exiting, SHALL report the failing stage, and SHALL continue processing later frames. It SHALL expose diagnostics including frame timing, OCR duration, translation duration, skip reasons, recognized, translated, and displayed line counts, pending display queue depth, and display drops.
+
+#### Scenario: OCR failure
+- **WHEN** a recognition run fails
+- **THEN** the error is reported and later frames are still processed
+
+#### Scenario: Translation failure
+- **WHEN** a translation request fails
+- **THEN** the failure is shown in that line's slot, later lines are still translated and displayed, and the application remains responsive
+
+#### Scenario: Diagnostics
+- **WHEN** diagnostics are enabled
+- **THEN** each pipeline step records why a frame was skipped or processed, how long each stage took, and how many lines are pending or were dropped
+
+#### Scenario: Display backlog
+- **WHEN** OCR recognizes lines faster than translations complete
+- **THEN** the diagnostics show a growing pending display queue without silently dropping recognized lines
+
+### Requirement: Dialogue advance mode
+The system SHALL use an explicitly configured advance mode for every game session, `manual` or `auto`, and SHALL NOT infer or change the mode automatically. Manual mode SHALL NOT auto-scroll the dialogue history or force a minimum display time. Auto mode SHALL advance the history with the recognized source lines, enforce a minimum visible time per translation, and queue lines when translation is slower than recognition.
+
+#### Scenario: Manual game
+- **WHEN** the configured mode is `manual` and the source line has not changed
+- **THEN** the current translation or its placeholder remains displayed without a forced timeout and the history does not auto-scroll
+
+#### Scenario: Manual advance
+- **WHEN** the configured mode is `manual` and a new source line appears after the player advances
+- **THEN** the previous line moves to a history slot and the new line takes the current slot
+
+#### Scenario: Auto game
+- **WHEN** the configured mode is `auto` and new source lines appear on a fixed cadence
+- **THEN** the history follows the source lines, each translation remains visible for at least the configured minimum time, and lines that are not ready wait in a queue
+
+#### Scenario: Mode is explicit
+- **WHEN** OCR timing suggests a different pace than the configured mode
+- **THEN** the pipeline keeps the configured mode and does not switch automatically
+
+#### Scenario: Mode change
+- **WHEN** the user changes the advance mode
+- **THEN** the new mode applies to subsequent lines and survives a restart
+
+### Requirement: Reserved source lines and display queue
+Every stable recognized source line SHALL receive a display slot at recognition time and SHALL be retained until it has been displayed for the required time or the panel is hidden. Lines that cannot enter the visible history yet SHALL be queued in recognition order. The pending queue SHALL be bounded; on overflow the system SHALL report an overflow and SHALL drop the oldest not-yet-displayed line, recording the drop in diagnostics, rather than dropping lines silently.
+
+#### Scenario: Translation slower than OCR
+- **WHEN** OCR recognizes several lines before their translations complete
+- **THEN** the lines are queued in recognition order and each is displayed in turn
+
+#### Scenario: Source disappears before translation
+- **WHEN** a line disappears from the capture region before its translation arrives
+- **THEN** the line remains in the display queue and its translation is still displayed when it arrives
+
+#### Scenario: Minimum visible time
+- **WHEN** a new translation is ready while the current translation has been visible for less than the configured minimum
+- **THEN** the new line waits in the queue and the current translation remains visible
+
+#### Scenario: Queue overflow
+- **WHEN** the pending display queue reaches its configured bound
+- **THEN** the system reports an overflow, drops the oldest not-yet-displayed line, and increments the display-drop diagnostic
+
+#### Scenario: Pause clears the queue
+- **WHEN** the user pauses translation
+- **THEN** pending display lines are cleared and the panel is hidden
+
+### Requirement: Parallel translation scheduling
+The pipeline SHALL issue translation requests for queued lines concurrently up to a configured limit and SHALL tag each request with the line's recognition sequence. It SHALL accept results in any order and assign each result to its line's reserved slot. A request SHALL NOT be cancelled solely because a different line became current; it SHALL be cancelled only when its own source text grows, or on pause, shutdown, or configuration reset.
+
+#### Scenario: OCR outpaces translation
+- **WHEN** OCR recognizes a new stable line while previous translation requests are still in flight and the concurrency limit is not reached
+- **THEN** the new line's translation starts without waiting for the previous requests to finish
+
+#### Scenario: Out-of-order completion
+- **WHEN** a later line's translation completes before an earlier line's translation
+- **THEN** each result fills its own reserved slot and the display order remains the recognition order
+
+#### Scenario: Line change does not cancel
+- **WHEN** line A is being translated and line B becomes the current source line
+- **THEN** line A's request continues, its result is cached, and it is displayed in line A's slot
+
+#### Scenario: Same-line growth cancels
+- **WHEN** the source text of a line that is being translated grows
+- **THEN** that line's obsolete request is cancelled or disregarded and the completed text is translated once
+
+#### Scenario: Concurrency limit reached
+- **WHEN** the configured number of requests is already in flight
+- **THEN** additional lines wait in the queue and start as request slots become free
+
+#### Scenario: Pause cancels all requests
+- **WHEN** the user pauses translation
+- **THEN** all in-flight requests are cancelled and their results are not displayed
+
+### Requirement: Provisional line confirmation
+A newly recognized text SHALL remain provisional until the configured settle time expires. If OCR reports no text or a different text before that confirmation, the provisional line SHALL be discarded without translation, display, or allocation of a visible slot. A line that was already confirmed once SHALL remain confirmed if it grows later, and SHALL NOT be discarded merely because the source subsequently becomes empty.
+
+#### Scenario: Transient false positive
+- **WHEN** OCR reports a line once and reports no text before the settle time expires
+- **THEN** the line is discarded and no translation request is made
+
+#### Scenario: Confirmed subtitle
+- **WHEN** recognized text remains the newest text for the full settle time
+- **THEN** it is confirmed, receives its display slot, and is translated once
+
+#### Scenario: Replaced before confirmation
+- **WHEN** OCR reports one text and then a different text before the first one settles
+- **THEN** the first provisional line is discarded and only the later text can be confirmed
+
+#### Scenario: Typewriter before confirmation
+- **WHEN** a provisional line grows into a longer version of itself before confirmation
+- **THEN** it remains one provisional line with a refreshed settle deadline and is translated once when complete
+
+#### Scenario: Confirmed line grows then disappears
+- **WHEN** a line has already been confirmed and later grows and then OCR reports no text
+- **THEN** the confirmed line remains subject to the existing history and linger behavior and is not discarded as provisional
+
+### Requirement: Recent duplicate suppression
+When recognized text exactly matches an older active line and every line recognized after that matching line is still provisional, the pipeline SHALL treat the repeat as an OCR duplicate. It SHALL discard the intervening provisional lines, keep the earlier line, and SHALL NOT allocate a new visible slot or translation request. When a confirmed different line exists after the matching line, the repeat SHALL be treated as a new occurrence.
+
+#### Scenario: Flicker between two lines
+- **WHEN** a confirmed line A is followed by a provisional line B and then A is recognized again before B is confirmed
+- **THEN** B is discarded, A remains the current line, and A is not duplicated in the panel
+
+#### Scenario: Repeated line after a confirmed line
+- **WHEN** a line A is followed by a confirmed different line B and then A is recognized again
+- **THEN** the repeat is treated as a new subtitle and may receive a new slot
+
+#### Scenario: Repeated current line
+- **WHEN** the newest recognized text is identical to the newest active line
+- **THEN** the existing line is refreshed without a new slot or translation request
+
+#### Scenario: Different text
+- **WHEN** the incoming text matches no active line and is not a growth or jitter variant of the newest line
+- **THEN** it becomes a provisional new line as usual
+
+### Requirement: Filtering diagnostics
+The pipeline SHALL expose diagnostics for filtering decisions: the number of provisional lines discarded, the number of duplicate lines suppressed, and the number of recognized lines ignored for being shorter than the configured minimum. It SHALL expose the most recent discard reason so the behavior can be verified and tuned without changing the OCR region.
+
+#### Scenario: Discarded provisional line
+- **WHEN** a provisional line is discarded because OCR reported no text or a different text
+- **THEN** the discarded-provisional counter increases and the reason is available in diagnostics
+
+#### Scenario: Suppressed duplicate
+- **WHEN** a repeat is suppressed because all later lines are provisional
+- **THEN** the duplicate-suppression counter increases and the retained line remains current
+
+#### Scenario: Ignored short text
+- **WHEN** recognized text is shorter than the configured minimum
+- **THEN** the short-text counter increases and the skip reason reports a short recognition
+
+#### Scenario: Truncated OCR variant
+- **WHEN** a shorter OCR variant of the current line is treated as jitter
+- **THEN** the jitter decision is observable through the skip reason without allocating a line
+
+### Requirement: Minimum recognized text length
+The pipeline SHALL ignore recognized source text shorter than the configured minimum character count. The default SHALL be 15 characters and a value of 0 SHALL disable the filter. Ignored text SHALL NOT create or modify a dialogue line and SHALL NOT be translated or displayed. The pipeline SHALL treat an ignored short recognition as absent source for history-linger purposes.
+
+#### Scenario: Short OCR garbage
+- **WHEN** OCR reports a fragment shorter than the configured minimum
+- **THEN** no line is created, no translation request is made, and no overlay slot is reserved
+
+#### Scenario: Typewriter reaches the threshold
+- **WHEN** a growing subtitle is shorter than the minimum and later reaches the configured length
+- **THEN** a line is created only from the version that meets the threshold
+
+#### Scenario: Existing line is protected
+- **WHEN** a valid line is visible and OCR briefly reports only a shorter fragment of it
+- **THEN** the visible line keeps its previous source text and the short fragment does not replace it
+
+#### Scenario: Short text is treated as absence
+- **WHEN** the source disappears and OCR reports only short noise
+- **THEN** history linger starts as if no text were recognized
+
+#### Scenario: Filter disabled
+- **WHEN** the minimum is configured as 0
+- **THEN** every non-empty recognized text can start or update a line as before
+
+### Requirement: Adjacent OCR variant suppression
+When incoming recognized text is a truncated variant of the newest active line, the pipeline SHALL treat it as OCR jitter even when the removed suffix exceeds the normal short-line edit tolerance. It SHALL keep the longer source text, refresh the line, and SHALL NOT allocate a visible slot or translation request. A shorter text that is not a prefix or near-match of the newest line SHALL remain a candidate for a new subtitle.
+
+#### Scenario: OCR drops the suffix
+- **WHEN** the current line is `Это длинная строка` and OCR next reports `Это длинная`
+- **THEN** the shorter text is treated as jitter and the line is not duplicated
+
+#### Scenario: OCR drops the suffix twice
+- **WHEN** the same truncated source is reported over several frames
+- **THEN** the line remains one line, is not retranslated, and no second slot appears
+
+#### Scenario: Different shorter line
+- **WHEN** the incoming shorter text does not share the current line's prefix
+- **THEN** it is treated as a new subtitle candidate
+
+#### Scenario: Translated duplicate rows
+- **WHEN** two adjacent active lines would display the same translated text
+- **THEN** the overlay keeps only the newest row, as defined by the subtitle-overlay capability

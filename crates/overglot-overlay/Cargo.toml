@@ -1,0 +1,16 @@
+[package]
+name = "overglot-overlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+overglot-core.workspace = true
+bytemuck = "1"
+cosmic-text = "0.19"
+tiny-skia = "0.12"
+wayland-client = "0.31"
+smithay-client-toolkit = "0.21.1"
+thiserror = "2"
+tracing = "0.1"

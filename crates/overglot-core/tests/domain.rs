@@ -1,0 +1,453 @@
+use std::sync::{Arc, Mutex};
+
+use overglot_core::{
+    CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, ColorError, ContextLine, Frame,
+    FrameError, FrameSource, GeometryError, Language, OcrEngine, OcrError, OcrOutcome, OutputInfo,
+    OverlayBackend, OverlayError, OverlayHandle, OverlayPlacement, OverlayRequest, OverlayStyle,
+    PanelContent, PanelEntry, PanelEntryKind, PixelRect, Region, Rgba, SourceLanguage, Stage,
+    StatusEvent, TranslationContext, TranslationError, TranslationRequest, Translator,
+};
+
+#[test]
+fn region_accepts_design_default_and_maps_to_pixels() {
+    let region = Region::default();
+    assert!((region.x() - 0.15).abs() < 1e-9);
+    assert!((region.y() - 0.78).abs() < 1e-9);
+    assert!((region.width() - 0.70).abs() < 1e-9);
+    assert!((region.height() - 0.16).abs() < 1e-9);
+
+    let rect = region.to_pixel_rect(2560, 1440).unwrap();
+    assert_eq!(rect, PixelRect::new(384, 1123, 1792, 230).unwrap());
+}
+
+#[test]
+fn region_rejects_non_finite_and_out_of_bounds_values() {
+    assert_eq!(
+        Region::new(f64::NAN, 0.0, 0.1, 0.1),
+        Err(GeometryError::NotFinite)
+    );
+    assert_eq!(
+        Region::new(0.0, 0.0, f64::INFINITY, 0.1),
+        Err(GeometryError::NotFinite)
+    );
+    assert_eq!(
+        Region::new(-0.01, 0.0, 0.1, 0.1),
+        Err(GeometryError::OutOfBounds)
+    );
+    assert_eq!(
+        Region::new(0.0, 0.0, 1.01, 0.1),
+        Err(GeometryError::OutOfBounds)
+    );
+    assert_eq!(
+        Region::new(0.95, 0.0, 0.10, 0.1),
+        Err(GeometryError::OutOfBounds)
+    );
+    assert_eq!(
+        Region::new(0.0, 0.95, 0.1, 0.10),
+        Err(GeometryError::OutOfBounds)
+    );
+}
+
+#[test]
+fn region_rejects_empty_sizes() {
+    assert_eq!(Region::new(0.0, 0.0, 0.0, 0.1), Err(GeometryError::Empty));
+    assert_eq!(Region::new(0.0, 0.0, 0.1, 0.0), Err(GeometryError::Empty));
+}
+
+#[test]
+fn region_rejects_crops_below_the_pixel_minimum() {
+    let tiny = Region::new(0.0, 0.0, 0.001, 0.001).unwrap();
+    assert_eq!(
+        tiny.to_pixel_rect(2560, 1440),
+        Err(GeometryError::TooSmall {
+            min_width: 32,
+            min_height: 16
+        })
+    );
+}
+
+#[test]
+fn pixel_rect_intersection_and_edges() {
+    let a = PixelRect::new(10, 10, 100, 50).unwrap();
+    let b = PixelRect::new(50, 30, 100, 50).unwrap();
+    assert_eq!(a.right(), 110);
+    assert_eq!(a.bottom(), 60);
+    assert_eq!(a.area(), 5000);
+    assert!(a.intersects(&b));
+    assert!(a.contains_point(10, 10));
+    assert!(!a.contains_point(110, 60));
+    assert_eq!(
+        a.intersection(&b),
+        Some(PixelRect::new(50, 30, 60, 30).unwrap())
+    );
+
+    let outside = PixelRect::new(500, 500, 10, 10).unwrap();
+    assert!(!a.intersects(&outside));
+    assert_eq!(a.intersection(&outside), None);
+}
+
+#[test]
+fn pixel_rect_rejects_zero_dimensions() {
+    assert_eq!(PixelRect::new(0, 0, 0, 10), Err(GeometryError::Empty));
+    assert_eq!(PixelRect::new(0, 0, 10, 0), Err(GeometryError::Empty));
+}
+
+#[test]
+fn frame_validates_buffer_length_and_dimensions() {
+    let frame = Frame::new(7, 3, 2, 2, vec![0u8; 2 * 2 * 4]).unwrap();
+    assert_eq!(frame.generation(), 7);
+    assert_eq!(frame.seq(), 3);
+    assert_eq!(frame.width(), 2);
+    assert_eq!(frame.height(), 2);
+    assert_eq!(frame.rgba().len(), 16);
+
+    assert_eq!(
+        Frame::new(1, 1, 2, 2, vec![0u8; 15]),
+        Err(FrameError::BufferLength {
+            expected: 16,
+            actual: 15
+        })
+    );
+    assert_eq!(
+        Frame::new(1, 1, 0, 2, vec![]),
+        Err(FrameError::EmptyDimensions)
+    );
+    assert_eq!(
+        Frame::new(1, 1, 2, 0, vec![]),
+        Err(FrameError::EmptyDimensions)
+    );
+}
+
+#[test]
+fn rgba_parses_hex_with_and_without_alpha() {
+    assert_eq!(
+        Rgba::from_hex("#FFFFFFFF").unwrap(),
+        Rgba([255, 255, 255, 255])
+    );
+    assert_eq!(Rgba::from_hex("#000000B0").unwrap(), Rgba([0, 0, 0, 176]));
+    assert_eq!(
+        Rgba::from_hex("#112233").unwrap(),
+        Rgba([0x11, 0x22, 0x33, 255])
+    );
+    assert_eq!(
+        Rgba::from_hex("11223344").unwrap(),
+        Rgba([0x11, 0x22, 0x33, 0x44])
+    );
+    assert_eq!(Rgba::from_hex("#GGGGGGGG"), Err(ColorError::InvalidChar));
+    assert_eq!(Rgba::from_hex("#FFF"), Err(ColorError::InvalidLength));
+    assert_eq!(Rgba([0x11, 0x22, 0x33, 0x44]).to_hex(), "#11223344");
+}
+
+#[test]
+fn ocr_text_outcome_trims_and_validates() {
+    let outcome = OcrOutcome::from_text(" こんにちは ", 0.91, Language::Ja).unwrap();
+    assert!(outcome.is_text());
+    assert_eq!(outcome.text(), Some("こんにちは"));
+    assert_eq!(outcome.confidence(), Some(0.91));
+    assert_eq!(outcome.language(), Some(Language::Ja));
+
+    assert_eq!(
+        OcrOutcome::from_text("   ", 0.9, Language::Ja),
+        Err(OcrError::EmptyText)
+    );
+    assert_eq!(
+        OcrOutcome::from_text("text", 1.5, Language::En),
+        Err(OcrError::InvalidConfidence)
+    );
+    assert_eq!(
+        OcrOutcome::from_text("text", f32::NAN, Language::En),
+        Err(OcrError::InvalidConfidence)
+    );
+    assert!(!OcrOutcome::NoText.is_text());
+    assert_eq!(OcrOutcome::NoText.text(), None);
+}
+
+#[test]
+fn source_language_parses_and_formats() {
+    assert_eq!(
+        "auto".parse::<SourceLanguage>().unwrap(),
+        SourceLanguage::Auto
+    );
+    assert_eq!("ja".parse::<SourceLanguage>().unwrap(), SourceLanguage::Ja);
+    assert_eq!("en".parse::<SourceLanguage>().unwrap(), SourceLanguage::En);
+    assert!("fr".parse::<SourceLanguage>().is_err());
+    assert_eq!(SourceLanguage::Auto.to_string(), "auto");
+}
+
+#[test]
+fn translation_context_and_request_validate_text() {
+    let line = ContextLine::new(" おはよう ", " Good morning ").unwrap();
+    assert_eq!(line.source(), "おはよう");
+    assert_eq!(line.translation(), "Good morning");
+    assert_eq!(ContextLine::new("", "x"), Err(TranslationError::EmptyText));
+    assert_eq!(ContextLine::new("x", ""), Err(TranslationError::EmptyText));
+
+    let context = TranslationContext::new(vec![line], " game notes ", "ru").unwrap();
+    assert_eq!(context.previous_lines().len(), 1);
+    assert_eq!(context.game_notes(), "game notes");
+    assert_eq!(context.target_language(), "ru");
+    assert_eq!(
+        TranslationContext::new(vec![], "", " "),
+        Err(TranslationError::EmptyTargetLanguage)
+    );
+
+    let request = TranslationRequest::new(" hello ", context.clone(), 42).unwrap();
+    assert_eq!(request.source_text(), "hello");
+    assert_eq!(request.generation(), 42);
+    assert_eq!(request.context(), &context);
+    assert_eq!(
+        TranslationRequest::new("  ", context, 1),
+        Err(TranslationError::EmptyText)
+    );
+}
+
+#[test]
+fn capture_request_rejects_invalid_fps() {
+    let region = Region::default();
+    assert!(CaptureRequest::new(4, region).is_ok());
+    assert_eq!(
+        CaptureRequest::new(0, region),
+        Err(CaptureError::InvalidFps(0))
+    );
+    assert_eq!(
+        CaptureRequest::new(11, region),
+        Err(CaptureError::InvalidFps(11))
+    );
+}
+
+#[test]
+fn output_and_overlay_request_validate_geometry() {
+    let output = OutputInfo::new("HDMI-A-1", 2560, 1440, 1.0).unwrap();
+    assert_eq!(output.name(), "HDMI-A-1");
+    assert_eq!(output.logical_width(), 2560);
+    assert!(OutputInfo::new("", 2560, 1440, 1.0).is_err());
+    assert!(OutputInfo::new("x", 0, 1440, 1.0).is_err());
+    assert!(OutputInfo::new("x", 2560, 1440, 0.0).is_err());
+
+    let style = OverlayStyle::default();
+    assert_eq!(style.placement, OverlayPlacement::Below);
+    assert!(style.font_size > 0.0);
+    assert!(style.slot_lines >= 1);
+    assert_eq!(style.history_slots, 2);
+    assert_eq!(style.placeholder, overglot_core::PlaceholderMode::Source);
+
+    let avoid = PixelRect::new(384, 1123, 1792, 230).unwrap();
+    let request = OverlayRequest::new(output.clone(), avoid, style.clone()).unwrap();
+    assert_eq!(request.output(), &output);
+    assert_eq!(request.avoid_region(), avoid);
+
+    let outside = PixelRect::new(2500, 1400, 200, 200).unwrap();
+    assert_eq!(
+        OverlayRequest::new(output, outside, style),
+        Err(OverlayError::InvalidRegion)
+    );
+}
+
+#[test]
+fn capture_backend_and_frame_source_are_trait_objects() {
+    struct FakeSource {
+        info: CaptureInfo,
+        frame: Option<Frame>,
+    }
+    impl FrameSource for FakeSource {
+        fn info(&self) -> &CaptureInfo {
+            &self.info
+        }
+        fn latest(&mut self) -> Option<Frame> {
+            self.frame.take()
+        }
+        fn is_ended(&self) -> bool {
+            self.frame.is_none()
+        }
+    }
+
+    struct FakeCapture;
+    impl CaptureBackend for FakeCapture {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn start(
+            &mut self,
+            _request: CaptureRequest,
+        ) -> Result<Box<dyn FrameSource>, CaptureError> {
+            Ok(Box::new(FakeSource {
+                info: CaptureInfo::new(2, 2, Some("HDMI-A-1".into()), None),
+                frame: Some(Frame::new(1, 1, 2, 2, vec![0u8; 16]).unwrap()),
+            }))
+        }
+        fn stop(&mut self) {}
+    }
+
+    let mut backend: Box<dyn CaptureBackend> = Box::new(FakeCapture);
+    assert_eq!(backend.name(), "fake");
+    let mut source = backend
+        .start(CaptureRequest::new(4, Region::default()).unwrap())
+        .unwrap();
+    assert_eq!(source.info().stream_width(), 2);
+    assert_eq!(source.latest().unwrap().generation(), 1);
+    assert!(source.latest().is_none());
+    assert!(source.is_ended());
+    backend.stop();
+}
+
+#[test]
+fn ocr_engine_is_a_trait_object() {
+    struct FakeOcr;
+    impl OcrEngine for FakeOcr {
+        fn name(&self) -> &str {
+            "fake-ocr"
+        }
+        fn warmup(&self, _width: u32, _height: u32) -> Result<(), OcrError> {
+            Ok(())
+        }
+        fn recognize(&self, _frame: &Frame) -> Result<OcrOutcome, OcrError> {
+            OcrOutcome::from_text("テスト", 0.9, Language::Ja)
+        }
+    }
+
+    let engine: Box<dyn OcrEngine> = Box::new(FakeOcr);
+    engine.warmup(100, 50).unwrap();
+    let frame = Frame::new(1, 1, 100, 50, vec![0u8; 100 * 50 * 4]).unwrap();
+    assert_eq!(engine.recognize(&frame).unwrap().text(), Some("テスト"));
+}
+
+#[tokio::test]
+async fn translator_is_usable_as_a_trait_object() {
+    struct FakeTranslator;
+    #[async_trait::async_trait]
+    impl Translator for FakeTranslator {
+        fn name(&self) -> &str {
+            "fake-translator"
+        }
+        async fn translate(
+            &self,
+            request: &TranslationRequest,
+        ) -> Result<String, TranslationError> {
+            Ok(format!("перевод: {}", request.source_text()))
+        }
+    }
+
+    let translator: Box<dyn Translator> = Box::new(FakeTranslator);
+    let context = TranslationContext::new(vec![], "", "ru").unwrap();
+    let request = TranslationRequest::new("hello", context, 1).unwrap();
+    assert_eq!(
+        translator.translate(&request).await.unwrap(),
+        "перевод: hello"
+    );
+}
+
+#[test]
+fn overlay_backend_and_handle_are_trait_objects() {
+    struct FakeHandle {
+        visible: bool,
+        shown: Arc<Mutex<Vec<PanelContent>>>,
+    }
+    impl OverlayHandle for FakeHandle {
+        fn show(&mut self, panel: &PanelContent) -> Result<(), OverlayError> {
+            self.visible = true;
+            self.shown.lock().unwrap().push(panel.clone());
+            Ok(())
+        }
+        fn hide(&mut self) -> Result<(), OverlayError> {
+            self.visible = false;
+            Ok(())
+        }
+        fn destroy(&mut self) {
+            self.visible = false;
+        }
+    }
+
+    struct FakeOverlay {
+        shown: Arc<Mutex<Vec<PanelContent>>>,
+    }
+    impl OverlayBackend for FakeOverlay {
+        fn name(&self) -> &'static str {
+            "fake-overlay"
+        }
+        fn create(
+            &mut self,
+            _request: OverlayRequest,
+        ) -> Result<Box<dyn OverlayHandle>, OverlayError> {
+            Ok(Box::new(FakeHandle {
+                visible: false,
+                shown: Arc::clone(&self.shown),
+            }))
+        }
+    }
+
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let mut backend: Box<dyn OverlayBackend> = Box::new(FakeOverlay {
+        shown: Arc::clone(&shown),
+    });
+    let output = OutputInfo::new("HDMI-A-1", 2560, 1440, 1.0).unwrap();
+    let request = OverlayRequest::new(
+        output,
+        PixelRect::new(384, 1123, 1792, 230).unwrap(),
+        OverlayStyle::default(),
+    )
+    .unwrap();
+    let mut handle = backend.create(request).unwrap();
+    let panel = PanelContent::new(vec![PanelEntry::current("Привет")]);
+    handle.show(&panel).unwrap();
+    assert_eq!(shown.lock().unwrap().as_slice(), [panel]);
+    handle.hide().unwrap();
+    handle.destroy();
+}
+
+#[test]
+fn panel_content_orders_entries_and_stays_object_safe() {
+    fn assert_object_safe(_: &dyn OverlayHandle) {}
+
+    struct FakeHandle;
+    impl OverlayHandle for FakeHandle {
+        fn show(&mut self, _panel: &PanelContent) -> Result<(), OverlayError> {
+            Ok(())
+        }
+        fn hide(&mut self) -> Result<(), OverlayError> {
+            Ok(())
+        }
+        fn destroy(&mut self) {}
+    }
+
+    let handle = FakeHandle;
+    assert_object_safe(&handle);
+
+    let panel = PanelContent::new(vec![
+        PanelEntry::previous("old"),
+        PanelEntry::current("new"),
+    ]);
+    assert_eq!(panel.len(), 2);
+    assert_eq!(panel.current().unwrap().text(), "new");
+    assert_eq!(panel.entries()[0].kind(), PanelEntryKind::Previous);
+    assert!(PanelEntry::pending("source").is_placeholder());
+}
+
+#[test]
+fn status_events_carry_stage_and_no_secret_text() {
+    let event = StatusEvent::Error {
+        stage: Stage::Translation,
+        message: "timeout".into(),
+    };
+    assert_eq!(event.clone(), event);
+    assert!(matches!(
+        event,
+        StatusEvent::Error {
+            stage: Stage::Translation,
+            ..
+        }
+    ));
+
+    let ocr = StatusEvent::Ocr {
+        language: Language::Ja,
+        confidence: 0.9,
+        chars: 12,
+        duration_ms: 120,
+    };
+    assert!(matches!(
+        ocr,
+        StatusEvent::Ocr {
+            language: Language::Ja,
+            ..
+        }
+    ));
+}

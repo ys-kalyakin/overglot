@@ -1,0 +1,1440 @@
+use std::collections::{HashMap, VecDeque};
+
+use overglot_core::{
+    AdvanceMode, ContextLine, Frame, Language, OcrError, OcrOutcome, PanelContent, PanelEntry,
+    PlaceholderMode, Region, Stage, StatusEvent, TranslationContext, TranslationError,
+    TranslationRequest,
+};
+use overglot_translation::cache::{CacheKey, TranslationCache, cache_key};
+use overglot_translation::prompt::PromptBuilder;
+
+use crate::pipeline::gate::FrameGate;
+
+/// Identifies one translation request: the session epoch plus the line's
+/// recognition sequence and revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TranslationTag {
+    pub generation: u64,
+    pub seq: u64,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PipelineConfig {
+    pub settle_ms: u64,
+    pub extra_settle_ms: u64,
+    pub similarity: f32,
+    pub linger_ms: u64,
+    pub min_text_chars: usize,
+    pub context_lines: usize,
+    pub min_context_chars: usize,
+    pub target_language: String,
+    pub game_notes: String,
+    pub provider: String,
+    pub model: String,
+    pub advance_mode: AdvanceMode,
+    pub min_visible_ms: u64,
+    pub max_pending_lines: usize,
+    pub history_slots: u32,
+    pub slot_lines: u32,
+    pub placeholder: PlaceholderMode,
+    pub max_in_flight: usize,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            settle_ms: 500,
+            extra_settle_ms: 1000,
+            similarity: 0.85,
+            linger_ms: 2500,
+            min_text_chars: 15,
+            context_lines: 3,
+            min_context_chars: 20,
+            target_language: "ru".to_owned(),
+            game_notes: String::new(),
+            provider: "deepseek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            advance_mode: AdvanceMode::Auto,
+            min_visible_ms: 1000,
+            max_pending_lines: 12,
+            history_slots: 2,
+            slot_lines: 2,
+            placeholder: PlaceholderMode::Source,
+            max_in_flight: 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PipelineState {
+    Idle,
+    Watching,
+    Settling,
+    Translating,
+    Showing,
+    Paused,
+    Error { stage: Stage, message: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PipelineAction {
+    RunOcr {
+        frame: Frame,
+        generation: u64,
+    },
+    Translate {
+        request: Box<TranslationRequest>,
+        key: CacheKey,
+        tag: TranslationTag,
+    },
+    CancelTranslation {
+        seq: u64,
+        revision: u64,
+    },
+    CancelAllTranslations,
+    ShowPanel(PanelContent),
+    Hide,
+    DestroyOverlay,
+    Status(StatusEvent),
+}
+
+#[derive(Clone, Debug)]
+pub enum PipelineEvent {
+    Frame {
+        now_ms: u64,
+        frame: Frame,
+    },
+    Tick {
+        now_ms: u64,
+    },
+    OcrResult {
+        now_ms: u64,
+        generation: u64,
+        outcome: Result<OcrOutcome, OcrError>,
+        duration_ms: u64,
+    },
+    TranslationResult {
+        now_ms: u64,
+        tag: TranslationTag,
+        result: Result<String, TranslationError>,
+        duration_ms: u64,
+    },
+    Pause {
+        now_ms: u64,
+    },
+    Resume {
+        now_ms: u64,
+    },
+    SourceEnded {
+        now_ms: u64,
+    },
+    RegionChanged {
+        now_ms: u64,
+        region: Region,
+    },
+    SettingsChanged {
+        now_ms: u64,
+        config: PipelineConfig,
+    },
+    Shutdown {
+        now_ms: u64,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Diagnostics {
+    pub frames_seen: u64,
+    pub frames_skipped_unchanged: u64,
+    pub frames_skipped_paused: u64,
+    pub ocr_runs: u64,
+    pub ocr_errors: u64,
+    pub last_ocr_ms: Option<u64>,
+    pub translation_requests: u64,
+    pub translation_errors: u64,
+    pub last_translation_ms: Option<u64>,
+    pub cache_hits: u64,
+    pub disk_cache_hits: u64,
+    pub late_results: u64,
+    pub no_text: u64,
+    pub last_skip_reason: Option<&'static str>,
+    pub lines_recognized: u64,
+    pub transient_lines_dropped: u64,
+    pub duplicate_lines_suppressed: u64,
+    pub short_text_ignored: u64,
+    pub truncated_variants_suppressed: u64,
+    pub lines_translated: u64,
+    pub lines_displayed: u64,
+    pub display_queue_depth: usize,
+    pub display_wait_ms: u64,
+    pub display_drops: u64,
+    pub translation_in_flight: usize,
+    pub translation_queued: usize,
+    pub requests_cancelled: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineState {
+    Pending,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+struct Line {
+    seq: u64,
+    revision: u64,
+    generation: u64,
+    source: String,
+    language: Language,
+    confidence: f32,
+    state: LineState,
+    translation: Option<String>,
+    error: Option<String>,
+    first_seen_ms: u64,
+    last_changed_ms: u64,
+    settle_deadline: Option<u64>,
+    stable: bool,
+    confirmed: bool,
+    growing: bool,
+    sentence_end: bool,
+    ready_since_ms: Option<u64>,
+    visible_since_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingRequest {
+    key: CacheKey,
+}
+
+pub struct Pipeline {
+    config: PipelineConfig,
+    prompt: PromptBuilder,
+    gate: FrameGate,
+    cache: TranslationCache,
+    state: PipelineState,
+    started: bool,
+    paused: bool,
+    generation: u64,
+    ocr_generation: u64,
+    ocr_in_flight: bool,
+    queued_frame: Option<Frame>,
+    next_seq: u64,
+    lines: VecDeque<Line>,
+    visible: VecDeque<u64>,
+    display_queue: VecDeque<u64>,
+    translation_queue: VecDeque<(u64, u64)>,
+    pending_requests: HashMap<(u64, u64), PendingRequest>,
+    context: Vec<(u64, ContextLine)>,
+    last_shown: Option<PanelContent>,
+    source_present: bool,
+    linger_deadline: Option<u64>,
+    linger_expired: bool,
+    diagnostics: Diagnostics,
+}
+
+impl Pipeline {
+    /// Memory-only pipeline used by tests and callers without persistence.
+    pub fn new(config: PipelineConfig) -> Self {
+        Self::with_cache(config, TranslationCache::new(256))
+    }
+
+    pub fn with_cache(config: PipelineConfig, cache: TranslationCache) -> Self {
+        let prompt = PromptBuilder::new(config.context_lines, config.min_context_chars);
+        Self {
+            config,
+            prompt,
+            gate: FrameGate::new(0.002),
+            cache,
+            state: PipelineState::Idle,
+            started: false,
+            paused: false,
+            generation: 0,
+            ocr_generation: 0,
+            ocr_in_flight: false,
+            queued_frame: None,
+            next_seq: 0,
+            lines: VecDeque::new(),
+            visible: VecDeque::new(),
+            display_queue: VecDeque::new(),
+            translation_queue: VecDeque::new(),
+            pending_requests: HashMap::new(),
+            context: Vec::new(),
+            last_shown: None,
+            source_present: false,
+            linger_deadline: None,
+            linger_expired: false,
+            diagnostics: Diagnostics::default(),
+        }
+    }
+
+    pub fn state(&self) -> PipelineState {
+        self.state.clone()
+    }
+
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
+    }
+
+    pub fn config(&self) -> &PipelineConfig {
+        &self.config
+    }
+
+    pub fn start(&mut self) -> Vec<PipelineAction> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        self.state = PipelineState::Watching;
+        self.gate.reset();
+        Vec::new()
+    }
+
+    pub fn handle(&mut self, event: PipelineEvent) -> Vec<PipelineAction> {
+        let mut actions = Vec::new();
+        match event {
+            PipelineEvent::Frame { now_ms, frame } => self.on_frame(now_ms, frame, &mut actions),
+            PipelineEvent::Tick { now_ms } => self.on_tick(now_ms, &mut actions),
+            PipelineEvent::OcrResult {
+                now_ms,
+                generation,
+                outcome,
+                duration_ms,
+            } => self.on_ocr_result(now_ms, generation, outcome, duration_ms, &mut actions),
+            PipelineEvent::TranslationResult {
+                now_ms,
+                tag,
+                result,
+                duration_ms,
+            } => self.on_translation_result(now_ms, tag, result, duration_ms, &mut actions),
+            PipelineEvent::Pause { now_ms } => self.pause(now_ms, &mut actions),
+            PipelineEvent::Resume { now_ms: _ } => self.resume(&mut actions),
+            PipelineEvent::SourceEnded { now_ms: _ } => self.source_ended(&mut actions),
+            PipelineEvent::RegionChanged {
+                now_ms: _,
+                region: _,
+            } => self.region_changed(&mut actions),
+            PipelineEvent::SettingsChanged { now_ms: _, config } => {
+                self.settings_changed(config, &mut actions)
+            }
+            PipelineEvent::Shutdown { now_ms: _ } => self.shutdown(&mut actions),
+        }
+        actions
+    }
+
+    fn on_frame(&mut self, now_ms: u64, frame: Frame, actions: &mut Vec<PipelineAction>) {
+        self.diagnostics.frames_seen += 1;
+        if !self.started || self.state == PipelineState::Idle {
+            return;
+        }
+        if self.paused || self.state == PipelineState::Paused {
+            self.diagnostics.frames_skipped_paused += 1;
+            self.diagnostics.last_skip_reason = Some("paused");
+            return;
+        }
+        if matches!(self.state, PipelineState::Error { .. }) {
+            self.state = PipelineState::Watching;
+        }
+        if !self.gate.changed(&frame) {
+            self.diagnostics.frames_skipped_unchanged += 1;
+            self.diagnostics.last_skip_reason = Some("unchanged");
+            return;
+        }
+        if self.ocr_in_flight {
+            self.queued_frame = Some(frame);
+            self.diagnostics.last_skip_reason = Some("ocr-busy");
+            return;
+        }
+        self.dispatch_ocr(now_ms, frame, actions);
+    }
+
+    fn dispatch_ocr(&mut self, _now_ms: u64, frame: Frame, actions: &mut Vec<PipelineAction>) {
+        self.ocr_generation += 1;
+        self.ocr_in_flight = true;
+        self.diagnostics.ocr_runs += 1;
+        actions.push(PipelineAction::RunOcr {
+            frame,
+            generation: self.ocr_generation,
+        });
+    }
+
+    fn on_ocr_result(
+        &mut self,
+        now_ms: u64,
+        generation: u64,
+        outcome: Result<OcrOutcome, OcrError>,
+        duration_ms: u64,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        if generation != self.ocr_generation {
+            self.diagnostics.late_results += 1;
+            return;
+        }
+        self.ocr_in_flight = false;
+        self.diagnostics.last_ocr_ms = Some(duration_ms);
+
+        match outcome {
+            Err(error) => {
+                self.diagnostics.ocr_errors += 1;
+                self.state = PipelineState::Error {
+                    stage: Stage::Ocr,
+                    message: error.to_string(),
+                };
+                actions.push(PipelineAction::Status(StatusEvent::Error {
+                    stage: Stage::Ocr,
+                    message: error.to_string(),
+                }));
+            }
+            Ok(OcrOutcome::NoText) => {
+                self.diagnostics.no_text += 1;
+                self.handle_no_text(now_ms, actions);
+                actions.push(PipelineAction::Status(StatusEvent::NoText));
+            }
+            Ok(OcrOutcome::Text {
+                text,
+                confidence,
+                language,
+            }) => {
+                self.handle_text(now_ms, text, confidence, language, actions);
+                actions.push(PipelineAction::Status(StatusEvent::Ocr {
+                    language,
+                    confidence,
+                    chars: self
+                        .lines
+                        .back()
+                        .map_or(0, |line| line.source.chars().count()),
+                    duration_ms,
+                }));
+            }
+        }
+
+        if let Some(frame) = self.queued_frame.take() {
+            self.dispatch_ocr(now_ms, frame, actions);
+        }
+    }
+
+    fn handle_text(
+        &mut self,
+        now_ms: u64,
+        text: String,
+        confidence: f32,
+        language: Language,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            self.handle_no_text(now_ms, actions);
+            return;
+        }
+        if text.chars().count() < self.config.min_text_chars {
+            self.diagnostics.short_text_ignored += 1;
+            self.diagnostics.last_skip_reason = Some("short");
+            self.handle_no_text(now_ms, actions);
+            return;
+        }
+        self.source_present = true;
+        self.linger_deadline = None;
+        self.linger_expired = false;
+
+        if let Some(newest) = self.lines.back() {
+            if newest.source == text {
+                let seq = newest.seq;
+                if let Some(line) = self.line_mut(seq) {
+                    line.last_changed_ms = now_ms;
+                }
+                self.update_state();
+                self.refresh_panel(actions);
+                return;
+            }
+
+            let growth = is_growth(&newest.source, &text);
+            if growth {
+                self.apply_growth(now_ms, text, confidence, language, actions);
+                return;
+            }
+
+            if is_jitter(&newest.source, &text, self.config.similarity) {
+                let seq = newest.seq;
+                let sentence_end = ends_sentence(&text);
+                let was_sentence_end = newest.sentence_end;
+                if sentence_end && !was_sentence_end {
+                    // A completed line may contain OCR noise in its prefix.
+                    // Keep the candidate text so the completed line is
+                    // translated once instead of freezing the partial source.
+                    self.apply_growth(now_ms, text, confidence, language, actions);
+                } else if let Some(line) = self.line_mut(seq) {
+                    line.last_changed_ms = now_ms;
+                }
+                return;
+            }
+
+            if is_truncation(&newest.source, &text) {
+                let seq = newest.seq;
+                self.diagnostics.truncated_variants_suppressed += 1;
+                self.diagnostics.last_skip_reason = Some("truncated");
+                if let Some(line) = self.line_mut(seq) {
+                    line.last_changed_ms = now_ms;
+                }
+                self.update_state();
+                return;
+            }
+        }
+
+        if let Some(seq) = self.recent_duplicate(&text) {
+            let dropped = self.discard_provisional_after(seq);
+            if dropped > 0 {
+                self.diagnostics.transient_lines_dropped += dropped as u64;
+                self.diagnostics.duplicate_lines_suppressed += 1;
+                self.diagnostics.last_skip_reason = Some("duplicate");
+                if let Some(line) = self.line_mut(seq) {
+                    line.last_changed_ms = now_ms;
+                }
+                self.update_state();
+                self.refresh_panel(actions);
+                return;
+            }
+        }
+
+        self.start_new_line(now_ms, text, confidence, language);
+        self.update_state();
+        self.refresh_panel(actions);
+    }
+
+    fn apply_growth(
+        &mut self,
+        now_ms: u64,
+        text: String,
+        confidence: f32,
+        language: Language,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let Some(seq) = self.lines.back().map(|line| line.seq) else {
+            return;
+        };
+        let generation = self.generation;
+        let settle_ms = self.config.settle_ms;
+        let extra_settle_ms = self.config.extra_settle_ms;
+        let old_revision = {
+            let Some(line) = self.line_mut(seq) else {
+                return;
+            };
+            let old_revision = line.revision;
+            line.revision = line.revision.saturating_add(1);
+            line.generation = generation;
+            line.source = text;
+            line.confidence = confidence;
+            line.language = language;
+            line.last_changed_ms = now_ms;
+            line.growing = true;
+            line.sentence_end = ends_sentence(&line.source);
+            line.state = LineState::Pending;
+            line.translation = None;
+            line.error = None;
+            line.ready_since_ms = None;
+            line.stable = false;
+            let delay = if line.growing && !line.sentence_end {
+                extra_settle_ms
+            } else {
+                settle_ms
+            };
+            line.settle_deadline = Some(now_ms.saturating_add(delay));
+            old_revision
+        };
+        self.cancel_request(seq, old_revision, now_ms, actions);
+        self.translation_queue
+            .retain(|&(queued_seq, revision)| !(queued_seq == seq && revision == old_revision));
+        self.display_queue.retain(|queued| *queued != seq);
+        self.context.retain(|(line_seq, _)| *line_seq != seq);
+        self.update_state();
+        self.refresh_panel(actions);
+    }
+
+    fn start_new_line(&mut self, now_ms: u64, text: String, confidence: f32, language: Language) {
+        let dropped = self.discard_provisional_tail();
+        if dropped > 0 {
+            self.diagnostics.transient_lines_dropped += dropped as u64;
+            self.diagnostics.last_skip_reason = Some("provisional");
+        }
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let sentence_end = ends_sentence(&text);
+        let delay = self.config.settle_ms;
+        self.lines.push_back(Line {
+            seq,
+            revision: 1,
+            generation: self.generation,
+            source: text,
+            language,
+            confidence,
+            state: LineState::Pending,
+            translation: None,
+            error: None,
+            first_seen_ms: now_ms,
+            last_changed_ms: now_ms,
+            settle_deadline: Some(now_ms.saturating_add(delay)),
+            stable: false,
+            confirmed: false,
+            growing: false,
+            sentence_end,
+            ready_since_ms: None,
+            visible_since_ms: None,
+        });
+        self.state = PipelineState::Settling;
+        self.linger_deadline = None;
+        self.linger_expired = false;
+    }
+
+    fn handle_no_text(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        // A line that never survived its settle window is an OCR false
+        // positive, not part of the dialogue history.
+        let dropped = self.discard_provisional_tail();
+        if dropped > 0 {
+            self.diagnostics.transient_lines_dropped += dropped as u64;
+            self.diagnostics.last_skip_reason = Some("provisional");
+        }
+        // Repeated NoText results (the game keeps animating behind an empty
+        // subtitle area) must not restart the linger timer forever. Arm it
+        // once per absence, then let the tick hide the panel.
+        let first_absence = self.linger_deadline.is_none() && !self.linger_expired;
+        self.source_present = false;
+        self.update_state();
+        if self.lines.is_empty() {
+            self.linger_deadline = None;
+            self.refresh_panel(actions);
+            return;
+        }
+        if self.config.linger_ms == 0 {
+            if self.has_pending_lines() {
+                self.linger_expired = true;
+            } else {
+                self.clear_dialogue(actions);
+                self.update_state();
+            }
+            return;
+        }
+        if first_absence {
+            self.linger_deadline = Some(now_ms.saturating_add(self.config.linger_ms));
+        }
+        self.refresh_panel(actions);
+    }
+
+    fn on_tick(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        if !self.started || self.paused || self.state == PipelineState::Idle {
+            return;
+        }
+        if matches!(self.state, PipelineState::Error { .. }) {
+            self.update_state();
+        }
+
+        let due: Vec<u64> = self
+            .lines
+            .iter()
+            .filter(|line| {
+                line.settle_deadline
+                    .is_some_and(|deadline| now_ms >= deadline)
+            })
+            .map(|line| line.seq)
+            .collect();
+        for seq in due {
+            let mut confirmed_now = false;
+            if let Some(line) = self.line_mut(seq) {
+                line.settle_deadline = None;
+                line.stable = true;
+                if !line.confirmed {
+                    line.confirmed = true;
+                    confirmed_now = true;
+                }
+            }
+            if confirmed_now {
+                self.diagnostics.lines_recognized += 1;
+            }
+            self.enqueue_display(seq, now_ms, actions);
+            self.request_translation(seq, now_ms, actions);
+        }
+
+        self.pump_display(now_ms, actions);
+        self.pump_translations(now_ms, actions);
+
+        if let Some(deadline) = self.linger_deadline
+            && now_ms >= deadline
+        {
+            self.linger_deadline = None;
+            if self.has_pending_lines() {
+                self.linger_expired = true;
+            } else {
+                self.clear_dialogue(actions);
+            }
+        }
+
+        self.update_state();
+        self.refresh_panel(actions);
+    }
+
+    fn enqueue_display(&mut self, seq: u64, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        self.pump_display(now_ms, actions);
+        if self.visible.contains(&seq) || self.display_queue.contains(&seq) {
+            return;
+        }
+        if !self
+            .line(seq)
+            .is_some_and(|line| line.stable && line.state == LineState::Pending)
+        {
+            return;
+        }
+        if self.display_queue.len() >= self.config.max_pending_lines
+            && let Some(dropped) = self.display_queue.pop_front()
+        {
+            let revision = self.line(dropped).map(|line| line.revision).unwrap_or(0);
+            self.cancel_request(dropped, revision, 0, actions);
+            self.remove_line(dropped);
+            self.diagnostics.display_drops += 1;
+            actions.push(PipelineAction::Status(StatusEvent::Error {
+                stage: Stage::Pipeline,
+                message: format!(
+                    "display queue overflow: dropped the oldest unseen line ({dropped})"
+                ),
+            }));
+        }
+        self.display_queue.push_back(seq);
+        self.diagnostics.display_queue_depth = self.display_queue.len();
+    }
+
+    fn pump_display(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        let capacity = self.config.history_slots as usize + 1;
+        let mut changed = false;
+        loop {
+            if self.display_queue.is_empty() {
+                break;
+            }
+            if self.visible.len() < capacity {
+                let Some(seq) = self.display_queue.pop_front() else {
+                    break;
+                };
+                if let Some(line) = self.line_mut(seq) {
+                    line.visible_since_ms = Some(now_ms);
+                    let wait = now_ms.saturating_sub(line.first_seen_ms);
+                    self.diagnostics.display_wait_ms = wait;
+                }
+                self.visible.push_back(seq);
+                self.diagnostics.lines_displayed += 1;
+                changed = true;
+                continue;
+            }
+            let Some(&oldest) = self.visible.front() else {
+                break;
+            };
+            let can_evict = self.line(oldest).is_some_and(|line| {
+                let ready = line.state != LineState::Pending;
+                let timed = self.config.advance_mode == AdvanceMode::Manual
+                    || line.ready_since_ms.is_some_and(|since| {
+                        now_ms.saturating_sub(since) >= self.config.min_visible_ms
+                    });
+                ready && timed
+            });
+            if !can_evict {
+                break;
+            }
+            self.visible.pop_front();
+            self.remove_line(oldest);
+            changed = true;
+        }
+        self.diagnostics.display_queue_depth = self.display_queue.len();
+        if changed {
+            self.refresh_panel(actions);
+        }
+    }
+
+    fn request_translation(&mut self, seq: u64, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        let Some((revision, language)) = self
+            .line(seq)
+            .filter(|line| line.stable && line.state == LineState::Pending)
+            .map(|line| (line.revision, line.language))
+        else {
+            return;
+        };
+        if self.translation_queue.contains(&(seq, revision)) {
+            return;
+        }
+        let Some(source_text) = self.line(seq).map(|line| line.source.clone()) else {
+            return;
+        };
+        let context = match self.context_for(seq) {
+            Ok(context) => context,
+            Err(error) => {
+                self.mark_line_failed(seq, revision, &error, now_ms, actions);
+                return;
+            }
+        };
+        let request = match TranslationRequest::new(source_text.clone(), context, self.generation) {
+            Ok(request) => request,
+            Err(error) => {
+                self.mark_line_failed(seq, revision, &error, now_ms, actions);
+                return;
+            }
+        };
+        let key = cache_key(
+            &request,
+            language,
+            &self.config.provider,
+            &self.config.model,
+            &self.prompt,
+        );
+        let disk_hits_before = self.cache.disk_hits();
+        if let Some(cached) = self.cache.lookup(&key).map(str::to_owned) {
+            if self.cache.disk_hits() > disk_hits_before {
+                self.diagnostics.disk_cache_hits += 1;
+            }
+            self.diagnostics.cache_hits += 1;
+            self.fill_line(seq, revision, cached, now_ms, actions);
+            return;
+        }
+        self.translation_queue.push_back((seq, revision));
+        self.pump_translations(now_ms, actions);
+    }
+
+    fn pump_translations(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        while self.pending_requests.len() < self.config.max_in_flight.max(1) {
+            let Some((seq, revision)) = self.translation_queue.pop_front() else {
+                break;
+            };
+            let Some((source_text, language)) = self
+                .line(seq)
+                .filter(|line| {
+                    line.revision == revision && line.stable && line.state == LineState::Pending
+                })
+                .map(|line| (line.source.clone(), line.language))
+            else {
+                continue;
+            };
+            let context = match self.context_for(seq) {
+                Ok(context) => context,
+                Err(error) => {
+                    self.mark_line_failed(seq, revision, &error, now_ms, actions);
+                    continue;
+                }
+            };
+            let request =
+                match TranslationRequest::new(source_text.clone(), context, self.generation) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        self.mark_line_failed(seq, revision, &error, now_ms, actions);
+                        continue;
+                    }
+                };
+            let key = cache_key(
+                &request,
+                language,
+                &self.config.provider,
+                &self.config.model,
+                &self.prompt,
+            );
+            let disk_hits_before = self.cache.disk_hits();
+            if let Some(cached) = self.cache.lookup(&key).map(str::to_owned) {
+                if self.cache.disk_hits() > disk_hits_before {
+                    self.diagnostics.disk_cache_hits += 1;
+                }
+                self.diagnostics.cache_hits += 1;
+                self.fill_line(seq, revision, cached, now_ms, actions);
+                continue;
+            }
+            self.diagnostics.translation_requests += 1;
+            self.pending_requests
+                .insert((seq, revision), PendingRequest { key: key.clone() });
+            let tag = TranslationTag {
+                generation: self.generation,
+                seq,
+                revision,
+            };
+            self.state = PipelineState::Translating;
+            actions.push(PipelineAction::Status(StatusEvent::Translating {
+                chars: source_text.chars().count(),
+                generation: self.generation,
+            }));
+            actions.push(PipelineAction::Translate {
+                request: Box::new(request),
+                key,
+                tag,
+            });
+        }
+        self.diagnostics.translation_in_flight = self.pending_requests.len();
+        self.diagnostics.translation_queued = self.translation_queue.len();
+    }
+
+    fn context_for(&self, seq: u64) -> Result<TranslationContext, TranslationError> {
+        let mut previous: Vec<ContextLine> = self
+            .context
+            .iter()
+            .filter(|(line_seq, _)| *line_seq < seq)
+            .map(|(_, line)| line.clone())
+            .collect();
+        if previous.len() > self.config.context_lines {
+            let excess = previous.len() - self.config.context_lines;
+            previous.drain(..excess);
+        }
+        TranslationContext::new(
+            previous,
+            self.config.game_notes.clone(),
+            self.config.target_language.clone(),
+        )
+    }
+
+    fn on_translation_result(
+        &mut self,
+        now_ms: u64,
+        tag: TranslationTag,
+        result: Result<String, TranslationError>,
+        duration_ms: u64,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let pending = self.pending_requests.remove(&(tag.seq, tag.revision));
+        if pending.is_none() || tag.generation != self.generation {
+            self.diagnostics.late_results += 1;
+            self.pump_translations(now_ms, actions);
+            self.update_state();
+            return;
+        }
+        self.diagnostics.last_translation_ms = Some(duration_ms);
+
+        match result {
+            Ok(text) => {
+                if let Some(pending) = pending {
+                    self.cache.store(pending.key, text.clone());
+                }
+                let matches = self
+                    .line(tag.seq)
+                    .is_some_and(|line| line.revision == tag.revision);
+                if matches {
+                    self.fill_line(tag.seq, tag.revision, text, now_ms, actions);
+                } else {
+                    self.diagnostics.late_results += 1;
+                }
+            }
+            Err(error) => {
+                self.diagnostics.translation_errors += 1;
+                let matches = self
+                    .line(tag.seq)
+                    .is_some_and(|line| line.revision == tag.revision);
+                if matches {
+                    self.mark_line_failed(tag.seq, tag.revision, &error, now_ms, actions);
+                } else {
+                    self.diagnostics.late_results += 1;
+                }
+                actions.push(PipelineAction::Status(StatusEvent::Error {
+                    stage: Stage::Translation,
+                    message: error.to_string(),
+                }));
+            }
+        }
+
+        self.pump_translations(now_ms, actions);
+        self.pump_display(now_ms, actions);
+        if !self.source_present && self.linger_expired && !self.has_pending_lines() {
+            if self.config.linger_ms == 0 {
+                self.clear_dialogue(actions);
+            } else {
+                self.linger_deadline = Some(now_ms.saturating_add(self.config.linger_ms));
+                self.linger_expired = false;
+            }
+        }
+        self.update_state();
+        self.refresh_panel(actions);
+    }
+
+    fn fill_line(
+        &mut self,
+        seq: u64,
+        revision: u64,
+        text: String,
+        now_ms: u64,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let Some(line) = self.line_mut(seq) else {
+            return;
+        };
+        if line.revision != revision || line.state == LineState::Ready {
+            return;
+        }
+        let source = line.source.clone();
+        line.state = LineState::Ready;
+        line.translation = Some(text.clone());
+        line.error = None;
+        line.ready_since_ms = Some(now_ms);
+        self.diagnostics.lines_translated += 1;
+        if let Ok(context_line) = ContextLine::new(source, text) {
+            self.context.retain(|(line_seq, _)| *line_seq != seq);
+            let position = self
+                .context
+                .partition_point(|(line_seq, _)| *line_seq < seq);
+            self.context.insert(position, (seq, context_line));
+            while self.context.len() > self.config.context_lines {
+                self.context.remove(0);
+            }
+        }
+        self.refresh_panel(actions);
+    }
+
+    fn mark_line_failed(
+        &mut self,
+        seq: u64,
+        revision: u64,
+        error: &TranslationError,
+        now_ms: u64,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let Some(line) = self.line_mut(seq) else {
+            return;
+        };
+        if line.revision != revision {
+            return;
+        }
+        line.state = LineState::Failed;
+        line.error = Some(error.to_string());
+        line.translation = None;
+        line.ready_since_ms = Some(now_ms);
+        self.refresh_panel(actions);
+    }
+
+    fn cancel_request(
+        &mut self,
+        seq: u64,
+        revision: u64,
+        now_ms: u64,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        self.translation_queue
+            .retain(|&(queued_seq, queued_revision)| {
+                !(queued_seq == seq && queued_revision == revision)
+            });
+        if self.pending_requests.remove(&(seq, revision)).is_some() {
+            self.diagnostics.requests_cancelled += 1;
+            actions.push(PipelineAction::CancelTranslation { seq, revision });
+            self.pump_translations(now_ms, actions);
+        }
+    }
+
+    fn cancel_all(&mut self, actions: &mut Vec<PipelineAction>) {
+        let outstanding = self.pending_requests.len() + self.translation_queue.len();
+        if outstanding > 0 {
+            self.diagnostics.requests_cancelled += outstanding as u64;
+            actions.push(PipelineAction::CancelAllTranslations);
+        }
+        self.pending_requests.clear();
+        self.translation_queue.clear();
+        self.diagnostics.translation_in_flight = 0;
+        self.diagnostics.translation_queued = 0;
+    }
+
+    fn clear_dialogue(&mut self, actions: &mut Vec<PipelineAction>) {
+        self.lines.clear();
+        self.visible.clear();
+        self.display_queue.clear();
+        self.translation_queue.clear();
+        self.pending_requests.clear();
+        self.diagnostics.translation_in_flight = 0;
+        self.diagnostics.translation_queued = 0;
+        self.diagnostics.display_queue_depth = 0;
+        self.source_present = false;
+        self.linger_deadline = None;
+        self.linger_expired = false;
+        if self.last_shown.take().is_some() {
+            actions.push(PipelineAction::Hide);
+        }
+    }
+
+    fn pause(&mut self, _now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        if !self.started || self.paused {
+            return;
+        }
+        self.paused = true;
+        self.generation += 1;
+        self.ocr_generation += 1;
+        self.ocr_in_flight = false;
+        self.queued_frame = None;
+        self.cancel_all(actions);
+        self.clear_dialogue(actions);
+        self.state = PipelineState::Paused;
+        actions.push(PipelineAction::Hide);
+        actions.push(PipelineAction::Status(StatusEvent::Paused));
+    }
+
+    fn resume(&mut self, _actions: &mut Vec<PipelineAction>) {
+        if !self.paused {
+            return;
+        }
+        self.paused = false;
+        self.state = PipelineState::Watching;
+        self.gate.reset();
+        self.queued_frame = None;
+        self.ocr_in_flight = false;
+        self.ocr_generation += 1;
+        self.generation += 1;
+    }
+
+    fn source_ended(&mut self, actions: &mut Vec<PipelineAction>) {
+        self.generation += 1;
+        self.ocr_generation += 1;
+        self.ocr_in_flight = false;
+        self.queued_frame = None;
+        self.cancel_all(actions);
+        self.clear_dialogue(actions);
+        self.context.clear();
+        self.state = PipelineState::Error {
+            stage: Stage::Capture,
+            message: "capture stream ended".into(),
+        };
+        actions.push(PipelineAction::Hide);
+        actions.push(PipelineAction::Status(StatusEvent::Error {
+            stage: Stage::Capture,
+            message: "capture stream ended".into(),
+        }));
+    }
+
+    fn region_changed(&mut self, actions: &mut Vec<PipelineAction>) {
+        self.generation += 1;
+        self.ocr_generation += 1;
+        self.ocr_in_flight = false;
+        self.queued_frame = None;
+        self.cancel_all(actions);
+        self.clear_dialogue(actions);
+        self.context.clear();
+        self.gate.reset();
+        self.state = PipelineState::Watching;
+        actions.push(PipelineAction::Hide);
+    }
+
+    fn settings_changed(&mut self, config: PipelineConfig, actions: &mut Vec<PipelineAction>) {
+        let key_changed = self.config.provider != config.provider
+            || self.config.model != config.model
+            || self.config.target_language != config.target_language
+            || self.config.game_notes != config.game_notes
+            || self.config.context_lines != config.context_lines
+            || self.config.min_context_chars != config.min_context_chars;
+        self.config = config;
+        self.prompt = PromptBuilder::new(self.config.context_lines, self.config.min_context_chars);
+        if key_changed {
+            self.cache.clear();
+        }
+        self.region_changed(actions);
+    }
+
+    fn shutdown(&mut self, actions: &mut Vec<PipelineAction>) {
+        self.cache.flush();
+        self.generation += 1;
+        self.ocr_generation += 1;
+        self.ocr_in_flight = false;
+        self.queued_frame = None;
+        self.cancel_all(actions);
+        self.clear_dialogue(actions);
+        self.context.clear();
+        self.state = PipelineState::Idle;
+        self.started = false;
+        self.paused = false;
+        actions.push(PipelineAction::Hide);
+        actions.push(PipelineAction::DestroyOverlay);
+        actions.push(PipelineAction::Status(StatusEvent::Idle));
+    }
+
+    fn update_state(&mut self) {
+        if !self.started {
+            self.state = PipelineState::Idle;
+            return;
+        }
+        if self.paused {
+            self.state = PipelineState::Paused;
+            return;
+        }
+        if matches!(self.state, PipelineState::Error { .. }) {
+            return;
+        }
+        if self.lines.iter().any(|line| line.settle_deadline.is_some()) {
+            self.state = PipelineState::Settling;
+        } else if !self.pending_requests.is_empty() || !self.translation_queue.is_empty() {
+            self.state = PipelineState::Translating;
+        } else if !self.visible.is_empty() {
+            self.state = PipelineState::Showing;
+        } else {
+            self.state = PipelineState::Watching;
+        }
+    }
+
+    fn refresh_panel(&mut self, actions: &mut Vec<PipelineAction>) {
+        let panel = self.panel_content();
+        match (&panel, &self.last_shown) {
+            (None, None) => {}
+            (None, Some(_)) => {
+                self.last_shown = None;
+                actions.push(PipelineAction::Hide);
+            }
+            (Some(panel), Some(previous)) if panel == previous => {}
+            (Some(panel), _) => {
+                self.last_shown = Some(panel.clone());
+                actions.push(PipelineAction::ShowPanel(panel.clone()));
+            }
+        }
+    }
+
+    fn panel_content(&self) -> Option<PanelContent> {
+        let mut entries = Vec::with_capacity(self.visible.len());
+        let mut renderable = false;
+        let newest = self.visible.back().copied();
+        for &seq in &self.visible {
+            let Some(line) = self.line(seq) else {
+                continue;
+            };
+            let is_current = newest == Some(seq);
+            let entry = match line.state {
+                LineState::Ready => {
+                    renderable = true;
+                    let text = line.translation.clone().unwrap_or_default();
+                    if is_current {
+                        PanelEntry::current(text)
+                    } else {
+                        PanelEntry::previous(text)
+                    }
+                }
+                LineState::Failed => {
+                    renderable = true;
+                    let text = "⚠".to_owned();
+                    if is_current {
+                        PanelEntry::current(text)
+                    } else {
+                        PanelEntry::previous(text)
+                    }
+                }
+                LineState::Pending => {
+                    if self.config.placeholder != PlaceholderMode::None {
+                        renderable = true;
+                    }
+                    PanelEntry::pending(line.source.clone())
+                }
+            };
+            entries.push(entry);
+        }
+        if entries.is_empty() || !renderable {
+            return None;
+        }
+        Some(PanelContent::new(collapse_adjacent_duplicate_entries(
+            entries,
+            self.config.placeholder,
+        )))
+    }
+
+    fn recent_duplicate(&self, text: &str) -> Option<u64> {
+        let mut saw_newer = false;
+        let mut newer_all_provisional = true;
+        for line in self.lines.iter().rev() {
+            if line.source == text {
+                return (saw_newer && newer_all_provisional).then_some(line.seq);
+            }
+            saw_newer = true;
+            if line.confirmed {
+                newer_all_provisional = false;
+            }
+        }
+        None
+    }
+
+    fn discard_provisional_tail(&mut self) -> usize {
+        let mut dropped = 0;
+        loop {
+            let seq = match self.lines.back() {
+                Some(line) if !line.confirmed => line.seq,
+                _ => break,
+            };
+            self.remove_line(seq);
+            dropped += 1;
+        }
+        dropped
+    }
+
+    fn discard_provisional_after(&mut self, seq: u64) -> usize {
+        let mut dropped = 0;
+        loop {
+            let last_seq = match self.lines.back() {
+                Some(line) if line.seq != seq && !line.confirmed => line.seq,
+                _ => break,
+            };
+            self.remove_line(last_seq);
+            dropped += 1;
+        }
+        dropped
+    }
+
+    fn line(&self, seq: u64) -> Option<&Line> {
+        self.lines.iter().find(|line| line.seq == seq)
+    }
+
+    fn line_mut(&mut self, seq: u64) -> Option<&mut Line> {
+        self.lines.iter_mut().find(|line| line.seq == seq)
+    }
+
+    fn has_pending_lines(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|line| line.state == LineState::Pending)
+    }
+
+    fn remove_line(&mut self, seq: u64) {
+        self.lines.retain(|line| line.seq != seq);
+        self.display_queue.retain(|queued| *queued != seq);
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        self.cache.flush();
+    }
+}
+
+fn is_growth(previous: &str, current: &str) -> bool {
+    let previous_chars: Vec<char> = previous.chars().collect();
+    let current_chars: Vec<char> = current.chars().collect();
+    if current_chars.len() <= previous_chars.len() {
+        return false;
+    }
+    if current.starts_with(previous) {
+        return true;
+    }
+    if previous_chars.len() < 3 {
+        return false;
+    }
+    let common = previous_chars
+        .iter()
+        .zip(current_chars.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    // OCR noise may replace a character in the prefix of a growing line, so
+    // half of the previous line is enough to recognize growth.
+    common * 2 >= previous_chars.len()
+}
+
+fn collapse_adjacent_duplicate_entries(
+    entries: Vec<PanelEntry>,
+    placeholder: PlaceholderMode,
+) -> Vec<PanelEntry> {
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut previous: Option<String> = None;
+    for entry in entries.into_iter().rev() {
+        let meaningful = if entry.is_placeholder() {
+            (placeholder == PlaceholderMode::Source).then(|| collapse_whitespace(entry.text()))
+        } else {
+            Some(collapse_whitespace(entry.text()))
+        };
+        if let Some(text) = meaningful {
+            if previous.as_deref() == Some(text.as_str()) {
+                continue;
+            }
+            previous = Some(text);
+        } else {
+            previous = None;
+        }
+        kept.push(entry);
+    }
+    kept.reverse();
+    kept
+}
+
+fn is_truncation(previous: &str, current: &str) -> bool {
+    let previous = collapse_whitespace(previous);
+    let current = collapse_whitespace(current);
+    !current.is_empty()
+        && current.chars().count() < previous.chars().count()
+        && previous.starts_with(&current)
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_jitter(previous: &str, current: &str, similarity: f32) -> bool {
+    let previous_chars: Vec<char> = previous.chars().collect();
+    let current_chars: Vec<char> = current.chars().collect();
+    if current_chars.len() > previous_chars.len() {
+        return false;
+    }
+    let max = previous_chars.len().max(current_chars.len());
+    if max < 10 {
+        return edit_distance(&previous_chars, &current_chars) <= 1;
+    }
+    text_similarity(previous, current) >= similarity
+}
+
+fn edit_distance(left: &[char], right: &[char]) -> usize {
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0usize; right.len() + 1];
+    for i in 1..=left.len() {
+        current[0] = i;
+        for j in 1..=right.len() {
+            let cost = usize::from(left[i - 1] != right[j - 1]);
+            current[j] = (previous[j] + 1)
+                .min(current[j - 1] + 1)
+                .min(previous[j - 1] + cost);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
+fn ends_sentence(text: &str) -> bool {
+    let trimmed = text.trim_end_matches(['"', '\'', '」', '』', '）', ')', ']', '}']);
+    matches!(
+        trimmed.chars().last(),
+        Some('。' | '！' | '？' | '!' | '?' | '…' | '.')
+    )
+}
+
+fn text_similarity(left: &str, right: &str) -> f32 {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let max = left.len().max(right.len());
+    if max == 0 {
+        return 1.0;
+    }
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0usize; right.len() + 1];
+    for i in 1..=left.len() {
+        current[0] = i;
+        for j in 1..=right.len() {
+            let cost = usize::from(left[i - 1] != right[j - 1]);
+            current[j] = (previous[j] + 1)
+                .min(current[j - 1] + 1)
+                .min(previous[j - 1] + cost);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    1.0 - previous[right.len()] as f32 / max as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_source_placeholders_collapse_to_the_newest() {
+        let entries = vec![
+            PanelEntry::pending("Одинаковая строка"),
+            PanelEntry::pending("Одинаковая  строка"),
+        ];
+        let collapsed = collapse_adjacent_duplicate_entries(entries, PlaceholderMode::Source);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].text(), "Одинаковая  строка");
+    }
+
+    #[test]
+    fn dots_placeholders_keep_their_reserved_rows() {
+        let entries = vec![PanelEntry::pending("Первая"), PanelEntry::pending("Вторая")];
+        let collapsed = collapse_adjacent_duplicate_entries(entries, PlaceholderMode::Dots);
+        assert_eq!(collapsed.len(), 2);
+    }
+
+    #[test]
+    fn non_placeholder_duplicates_collapse_regardless_of_placeholder_mode() {
+        let entries = vec![
+            PanelEntry::previous("Одинаково"),
+            PanelEntry::current("Одинаково"),
+        ];
+        let collapsed = collapse_adjacent_duplicate_entries(entries, PlaceholderMode::Dots);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].kind(), overglot_core::PanelEntryKind::Current);
+    }
+}

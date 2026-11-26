@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Overglot
+GenericName=Game Subtitle Translator
+Comment=Translate on-screen game subtitles locally with OCR and DeepSeek
+Exec=overglot
+TryExec=overglot
+Icon=overglot
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=subtitle;translation;ocr;game;japanese;
+StartupNotify=false

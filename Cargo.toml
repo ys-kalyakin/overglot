@@ -1,0 +1,28 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["spikes"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+
+[profile.dev]
+# Line tables only: backtraces keep file/line, but DWARF shrinks ~10x.
+debug = 1
+incremental = true
+
+# Dependencies are the bulk of the debug info (egui, winit, tract, onnx...).
+# Their symbols are still in backtraces, just without line-level info.
+[profile.dev.package."*"]
+debug = false
+
+[workspace.dependencies]
+overglot-core = { path = "crates/overglot-core" }
+overglot-capture = { path = "crates/overglot-capture" }
+overglot-ocr = { path = "crates/overglot-ocr" }
+overglot-translation = { path = "crates/overglot-translation" }
+overglot-overlay = { path = "crates/overglot-overlay" }
+overglot-settings = { path = "crates/overglot-settings" }

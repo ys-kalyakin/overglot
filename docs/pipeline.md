@@ -1,0 +1,279 @@
+# Pipeline
+
+The automatic loop is a pure state machine in
+`crates/overglot-app/src/pipeline/state.rs`. It consumes capture frames, OCR
+results, translation results, ticks, and user events, and emits actions for the
+runtime to execute. Keeping it pure makes timing, queueing, and supersession
+deterministic in tests.
+
+## States
+
+```text
+Idle -> Watching -> Settling -> Translating -> Showing
+          ^             |             |            |
+          |             |             |            v
+          +-------------+-------------+--------- Watching / Paused / Error
+```
+
+| State | Meaning |
+|---|---|
+| `Idle` | Not started or shut down. |
+| `Watching` | Capture is active; waiting for a changed frame. |
+| `Settling` | At least one recognized line is waiting for its settle timer. |
+| `Translating` | At least one request is in flight or queued for a free slot. |
+| `Showing` | The dialogue panel has visible lines. |
+| `Paused` | Sampling/OCR/translation stopped, panel hidden, cache preserved. |
+| `Error { stage, message }` | OCR or capture failed; later frames recover. |
+
+Translation failures are shown in the affected slot and do not stop later
+lines, so they do not enter the global `Error` state.
+
+Actions:
+
+- `RunOcr { frame, generation }`
+- `Translate { request, key, tag }` where `tag` is
+  `{ generation, seq, revision }`
+- `CancelTranslation { seq, revision }`
+- `CancelAllTranslations`
+- `ShowPanel(PanelContent)`
+- `Hide`
+- `DestroyOverlay`
+- `Status(StatusEvent)`
+
+The runtime runs OCR on a blocking worker, submits translation requests to the
+concurrent pool, cancels a single line or the whole pool, and forwards results
+with their tag.
+
+## Line table
+
+Each recognized line is a `Line` keyed by `seq` (recognition order) and
+`revision` (bumped on typewriter growth). A line carries its source text,
+optional translation or error, pending/ready/failed state, settle deadline,
+first-seen and ready timestamps, whether it is confirmed, and whether it is
+currently visible. A new line is provisional until its settle deadline expires.
+
+The session `generation` changes only on pause, resume, region change, settings
+change, source end, and shutdown. A new line or a different current line does
+not bump it. Late results are matched against `seq`/`revision`, not against the
+global generation alone.
+
+Actions on OCR text:
+
+1. **Minimum length**: text shorter than `pipeline.min_text_chars` (default 15,
+   0 disables) is treated as absent source. It does not create or update a
+   line, request a translation, or reserve a slot, and it starts the normal
+   history linger. `short_text_ignored` records the decision.
+2. **Same text**: keep the line, refresh its last-changed time.
+3. **Growth**: a longer text that shares at least half of the previous prefix
+   is a typewriter continuation, even when OCR noise changes a prefix
+   character. Update the source in place, bump the revision, cancel only that
+   line's obsolete request, and restart the settle timer. The translated text
+   is replaced by the placeholder until the new revision is ready.
+4. **Jitter**: a same-length or shorter text within one edit for short lines
+   (under 10 characters) or above `similarity` for longer lines is OCR noise.
+   It is not retranslated. If it introduces sentence punctuation, the new text
+   is kept as the completed source so the finished line is translated once.
+5. **Truncation**: a normalized text that is a strict prefix of the newest
+   source is a dropped suffix, not a new subtitle. The longer source is kept,
+   the line is refreshed, and `truncated_variants_suppressed` records the
+   decision. A different shorter line still becomes a new subtitle candidate.
+6. **Recent duplicate**: an exact match with an older active line is an OCR
+   duplicate when every line recognized after that match is still provisional.
+   The provisional successors are discarded, the matched line is refreshed, and
+   no new slot or translation request is allocated. If a confirmed line exists
+   after the match, the repeat is a new occurrence.
+7. **New line**: discard any trailing provisional line, then allocate the next
+   `seq` with revision 1, state `Pending`, `confirmed = false`, and a settle
+   deadline.
+
+## Duplicate rows
+
+Source-level suppression happens before a line is allocated. A display-level
+guard also runs when the panel entries are built: rows are visited newest to
+oldest and an older row is skipped when its normalized rendered text equals the
+immediately newer meaningful row. Ready translations, error markers, and
+source placeholders participate; dots/none placeholders keep their reserved
+slots because they are intentionally identical.
+
+The line table and translation context are not changed by this display guard.
+It keeps the newest copy, so a brief OCR variant or two different source lines
+that translate to the same text cannot appear as two adjacent rows.
+
+## Provisional lines
+
+A new line does not join the dialogue history immediately. It is provisional
+until its settle deadline expires. If OCR reports `NoText` or a different text
+before that happens, the provisional line is discarded without translation or
+display. `lines_recognized` counts confirmed lines only, and
+`transient_lines_dropped` counts discarded provisional lines.
+
+A line that was already confirmed stays confirmed if it grows later. Its
+pending placeholder remains subject to the normal history and linger rules even
+if the source then disappears.
+
+## Settling
+
+- A provisional line is confirmed when its settle deadline expires. This is when
+  it is counted, enqueued for display, and sent for translation.
+- A new line waits `settle_ms` (default 500 ms).
+- Growth waits `extra_settle_ms` (default 1000 ms) unless it ends with sentence
+  punctuation, in which case the normal settle time is used.
+- Multiple lines can be settling at once if the tick loop was delayed; each
+  line carries its own deadline.
+- Prefix updates never issue translations.
+
+## Reserved slots and the display queue
+
+A line becomes *stable* when its settle timer expires. A stable line is
+enqueued for display immediately, even before its translation exists.
+
+- The visible history is the newest `history_slots + 1` lines.
+- The newest visible line is the current slot; older visible lines fill previous
+  slots above it.
+- A pending line stays in its slot with the configured placeholder.
+- A line already in the visible history keeps its position when its
+  translation arrives; the translation fills the same slot.
+- When the visible history is full, the oldest visible line can be evicted only
+  when it is ready (or failed). A pending oldest line blocks the queue, so a
+  line is never silently skipped.
+- In auto mode the oldest line can be evicted only after its translation has
+  been visible for `min_visible_ms`. Manual mode has no timed minimum.
+- Lines that cannot enter the visible history yet wait in a FIFO display queue
+  in recognition order. Ticks drain the queue as soon as eviction becomes
+  possible, with or without a new OCR result.
+- `max_pending_lines` bounds the display queue. On overflow the pipeline
+  reports an error, drops the oldest line that has not been displayed yet,
+  cancels its request, and increments `display_drops`.
+
+Out-of-order translations are expected: each result fills its own reserved
+slot, while earlier pending slots keep their placeholders.
+
+## Advance modes
+
+`dialogue.advance_mode` is read from config and never inferred from OCR timing.
+
+**Manual**
+
+- The game waits for input; the panel advances when the source changes.
+- No minimum visible time is enforced.
+- A pending placeholder may stay indefinitely.
+- If the player advances faster than translation, the display queue preserves
+  order and the panel lags.
+
+**Auto**
+
+- The game advances on its own.
+- A filled translation remains visible for at least `min_visible_ms` before it
+  can leave the history.
+- Lines queue when translation is slower than recognition; the panel may lag
+  but does not lose lines on the normal path.
+
+Changing the mode applies to subsequent lines and survives restart (it is
+stored in the config).
+
+## Translation scheduling
+
+- A stable pending line requests translation from the cache first: the hot
+  layer, then the persistent journal, then the provider. A journal hit is
+  promoted back into the hot layer.
+- Up to `translation.max_in_flight` requests run concurrently.
+- Lines beyond the limit wait in the scheduler queue in recognition order and
+  start as slots free up.
+- Context for line N contains the most recent completed source→translation
+  pairs with `seq < N`; pending predecessors are omitted. Completed pairs stay
+  in the bounded context history even after their line leaves the visible
+  panel. This is the quality trade-off that allows parallel requests.
+- A result is accepted only when its tag matches a request that is still
+  outstanding and its line still exists with the same revision.
+- A new line does not cancel an older request. Growth of the same line cancels
+  only that line's obsolete revision.
+- Pause, shutdown, settings reset, and region change cancel the whole pool and
+  clear the display queue.
+- Accepted results are cached in both tiers when they arrive, even if the line
+  has already left the current slot. Results from a stale session generation
+  are counted as late and are not cached.
+- On failure, that line shows a short error marker and later lines continue.
+
+## Stale display and linger
+
+- Recognizing a new line keeps the previous translations visible; nothing is
+  hidden at recognition time. The new line stays provisional until confirmed.
+- `NoText` discards provisional lines, stops the source, and keeps the confirmed
+  line table and display queue. The panel lingers for `linger_ms` (default
+  2500 ms).
+- Linger expiry does not hide a panel that still has pending lines. A late
+  translation is displayed in its slot; a fresh linger then runs before the
+  panel hides.
+- `linger_ms = 0` hides immediately when no pending line remains.
+- A failed line is treated as ready for eviction; it never blocks the panel
+  forever.
+
+## Pause, resume, and lifecycle
+
+- `Pause` increments the generation, cancels all requests, clears the line
+  table and display queue, hides the overlay, and preserves the translation
+  cache, including its persistent journal. Frames received while paused are
+  counted as `frames_skipped_paused`.
+- `Resume` resets the frame gate and starts `Watching`. A repeated line is
+  served from the cache, so the panel can reappear without a provider request.
+- `SourceEnded` cancels, clears, hides, and enters `Error { stage: Capture }`.
+- `RegionChanged` increments the generation, cancels, clears, resets the gate,
+  and watches the new region.
+- `SettingsChanged` updates the config and prompt and performs the same reset.
+  It clears the translation cache only when a key-affecting field changed:
+  provider, model, target language, game notes, context line count, or minimum
+  context length. Advance mode, overlay layout, and concurrency changes keep
+  cached translations.
+- `Shutdown` flushes the persistent cache, cancels, clears, hides, and emits
+  `DestroyOverlay`; the runtime destroys the layer surface and joins its
+  thread.
+
+## Recovery and diagnostics
+
+OCR errors enter `Error { stage, message }`, emit `StatusEvent::Error`, and do
+not exit. Later frames recover. Translation errors are reported per line and do
+not block others.
+
+`Pipeline::diagnostics()` exposes:
+
+- `frames_seen`, `frames_skipped_unchanged`, `frames_skipped_paused`;
+- `ocr_runs`, `ocr_errors`, `last_ocr_ms`;
+- `translation_requests`, `translation_errors`, `last_translation_ms`;
+- `cache_hits`, `disk_cache_hits`, `late_results`, `no_text`;
+- `lines_recognized`, `transient_lines_dropped`, `duplicate_lines_suppressed`,
+  `short_text_ignored`, `truncated_variants_suppressed`, `lines_translated`,
+  `lines_displayed`;
+- `display_queue_depth`, `display_wait_ms`, `display_drops`;
+- `translation_in_flight`, `translation_queued`, `requests_cancelled`;
+- `last_skip_reason` (`paused`, `unchanged`, `ocr-busy`, `provisional`,
+  `duplicate`, `short`, `truncated`).
+
+## Tests
+
+`crates/overglot-app/tests/pipeline.rs` covers:
+
+- watching → settling → translating → showing;
+- instant and noisy typewriter settle timing;
+- transient provisional lines discarded on `NoText` or replacement;
+- minimum recognized-text filtering, threshold 0, growth reaching the
+  threshold, and existing lines protected from short fragments;
+- typewriter growth before confirmation;
+- short-but-different lines vs OCR jitter vs growth;
+- truncated OCR suffix suppression and repeated truncated variants;
+- flicker `A → B(provisional) → A` suppression and repeats after a confirmed
+  line;
+- adjacent duplicate translated rows collapsing while dots placeholders and a
+  pending row between equal translations stay visible;
+- reserved placeholders and same-slot translation fills;
+- pending lines blocking eviction and preserving order;
+- out-of-order results and per-line cancellation;
+- auto minimum visible time, manual immediate advance, queue drain;
+- queue overflow drops and diagnostics;
+- linger, late translations after the source cleared, zero linger;
+- pause/resume, cache reuse across pause, settings changes, key-preserving
+  settings changes, and a disk-backed hit after reopening the pipeline;
+- OCR failure recovery, translation failure slots, source end, region change,
+  shutdown, and the new diagnostics counters.
+
+Frame gating has its own tests in `tests/frame_gate.rs`. Concurrent scheduling
+at the service level is covered by `translation_service` unit tests.

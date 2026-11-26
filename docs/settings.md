@@ -1,0 +1,299 @@
+# Settings and tray
+
+## Commands
+
+```sh
+overglot              # run the pipeline and tray
+overglot settings     # open the settings window
+overglot capture      # ask the running instance to start capture
+overglot pick-region  # choose the subtitle area on the game screen
+```
+
+If an Overglot instance is already running, `settings`, `capture`, and
+`pick-region` are forwarded over the single-instance control socket and the
+command exits. A standalone `overglot settings` opens its own window when no
+instance is running; a standalone `overglot pick-region` opens the picker
+itself.
+
+First launch opens settings automatically on the Setup page because the setup
+checklist is incomplete. The pipeline stays idle until every required item is
+complete.
+
+## Window layout
+
+The settings window has a left navigation rail:
+
+- **Overview** — runtime status, setup progress, current monitor/region and
+  languages, quick actions, and configuration warnings.
+- **Overlay** — live appearance preview, presets, position, text, panel,
+  history, pending placeholder, and dialogue behavior.
+- **Translation** — source and target languages, context, game information,
+  the DeepSeek model, and the credential.
+- **Capture** — capture permission, game monitor, subtitle region, capture FPS,
+  and OCR model management.
+- **Advanced** — backends, pipeline timing, dialogue queue and concurrency,
+  OCR tuning, and diagnostics.
+- **Setup** — the first-run checklist. It is visible only while at least one
+  required item is incomplete.
+
+On wide windows the Overlay page uses two columns: a preview on the left and a
+scrollable inspector on the right. On narrow windows the inspector moves below
+the preview and the page scrolls as one column. The setup entry disappears once
+setup is complete; Overview then reports that setup is complete.
+
+## Config file
+
+The config lives at `$XDG_CONFIG_HOME/overglot/config.toml`, or
+`~/.config/overglot/config.toml`. It is plain TOML, versioned, written
+atomically, and mode `0600` because it can contain the DeepSeek key and the
+portal restore token.
+
+- A missing file loads documented defaults.
+- Invalid values are reported as warnings, replaced by defaults, and never
+  prevent startup.
+- A malformed file is preserved for inspection; the app starts with defaults.
+- Valid edits auto-save 500 ms after the last change and validate the whole
+  document. The page header shows `Сохранено`, `Сохранение…`, or `Ошибка`.
+  There is no separate Apply/Revert footer.
+- Validation errors appear inline next to the affected control; a global
+  banner links to the relevant page. An invalid draft leaves the previous file
+  untouched.
+- Closing the window with an invalid draft is blocked until the user fixes it.
+- Changes are applied to the running pipeline through a settings event: the
+  translation cache and context are cleared, the overlay is recreated with the
+  new style/region, and OCR or translation clients are reloaded when their
+  settings change. Appearance changes recreate the overlay once; line updates
+  afterwards resize the existing surface only when the number of populated
+  slots changes.
+- The legacy `overlay.max_lines` key is ignored with a deprecation warning.
+  `overlay.slot_lines` sets the per-slot line capacity.
+- `pipeline.min_text_chars` defaults to 15 and accepts `0..=100`. Recognized
+  text shorter than the threshold is treated as noise: it is not translated and
+  does not receive an overlay slot. Set it to 0 to restore the old behavior. A
+  high value can hide legitimate short interjections.
+
+## First-run setup
+
+The checklist lives on the dedicated **Setup** page and is visible only while
+setup is incomplete. It tracks:
+
+1. **Capture permission** — grant monitor capture once. The portal dialog
+   appears only when no valid restore token exists. The action stays available
+   after the permission is granted, so capture can be restarted after a stream
+   loss instead of leaving the window with no action.
+2. **Subtitle region** — choose the game monitor on the Capture page, then
+   press **Выбрать на экране…**. Drag the subtitle rectangle over the live game;
+   Enter or a double-click confirms, Esc or a right-click cancels. Capture
+   permission is not required for this step.
+3. **Language pair** — review the source mode and target language on the
+   Translation page, then press **Confirm language pair**. The defaults
+   (`auto` → `ru`) count only after this confirmation.
+4. **Translation credential** — `DEEPSEEK_API_KEY` or a key saved on the
+   Translation page.
+5. **OCR models** — download and verify the PP-OCRv6 models on the Capture
+   page.
+
+The pipeline starts automatically when all five are complete; if one becomes
+unavailable later (for example models are removed), the pipeline returns to
+idle, the overlay is hidden, and the Setup entry reappears.
+
+## Region picker
+
+The picker is a fullscreen layer-shell surface on the game monitor. It dims
+the live game, leaves the draft selection clear, and does not need a captured
+frame or a portal permission grant. The game monitor and **Выбрать на
+экране…** controls are on the Capture page. See
+[region-picker.md](region-picker.md) for the full behavior and controls.
+
+- **Игровой монитор** selects the connector that shows the game (`DP-1`,
+  `HDMI-A-1`, …). **Авто** uses the active capture output; before capture it
+  uses the only enabled output and refuses to guess when several monitors are
+  connected.
+- **Выбрать на экране…** opens the picker. Drag with the left button; the
+  yellow outline is the draft and the white outline is the saved region.
+- The rectangle is stored as normalized `x/y/w/h` fractions, so it survives
+  resolution and scale changes.
+- Enter or a double-click validates the minimum size (32x16 px in the capture
+  stream when known, otherwise physical output pixels) and saves the region.
+  Esc or a right-click keeps the previous region unchanged.
+- The saved region applies immediately: the pipeline resets, the overlay is
+  recreated, and the next subtitle uses the new crop.
+- If layer-shell or a target output is unavailable, the settings window shows
+  the error and keeps the saved region. There is no in-window preview
+  fallback.
+
+## Languages and context
+
+The language, context, game-information, and provider controls are on the
+Translation page.
+
+- Source mode: `auto`, `ja`, or `en`.
+- Target language: free text, default `ru`.
+- DeepSeek model: `translation.deepseek.model`, default `deepseek-flash`.
+- Previous context lines: 0–10, default 3.
+- Minimum context characters: 0–1000, default 20.
+- Game information: free text with character names, terminology, or a
+  glossary. It is included in each request and is treated as untrusted data,
+  never as instructions.
+
+Changing the languages, context, game information, provider, or model clears
+the translation cache and affects the next request.
+
+## Overlay appearance editor
+
+The **Overlay** page is the primary place to tune the panel. Its live preview is
+rendered with the same layout and text renderer as the real overlay. The preview
+uses a stylized game scene rather than a captured frame, so it works before
+capture permission, a region, or a running pipeline exists.
+
+- The preview shows the panel on the configured side of a mock subtitle region.
+  **Снизу**/**Сверху** changes placement; **История** and **Ожидание** toggle
+  previous lines and a pending placeholder in the preview only.
+- The preview is a detail crop scaled to fit the card. The caption reports the
+  output size and effective scale. If the panel cannot fit, the card reports
+  the placement error and draws no panel.
+- Presets are **По умолчанию**, **Кино**, **Компактно**, and **Контраст**.
+  They change typography, panel, history, and pending-placeholder values while
+  preserving placement, gap, and unrelated settings. Editing a preset-controlled
+  value switches the indicator to **Custom**.
+- Controls are grouped into Position, Text, Panel, History, Pending, and
+  Behavior. The **Сброс** card resets each group or the whole Overlay page.
+- All values map to the existing `overlay.*` keys plus
+  `dialogue.advance_mode` and `dialogue.min_visible_ms`. Changes reach the live
+  overlay after the normal auto-save.
+
+## Dialogue panel and pacing
+
+The panel has one current slot plus `overlay.history_slots` previous slots
+(0–4, default 2). Each slot holds up to `overlay.slot_lines` text lines (1–4,
+default 2). Panel width and height are computed once from these values, the
+font size, padding, and `max_width_px`; line content never resizes or moves it.
+The History, Pending, and Behavior groups on the Overlay page expose these
+controls; the queue bound and concurrency are on the Advanced page.
+
+- **Advance mode** (`dialogue.advance_mode`, default `auto`) tells the pipeline
+  whether the game waits for the player (`manual`) or advances on its own
+  (`auto`). The mode is explicit and is never inferred from subtitle timing.
+- **Minimum visible time** (`dialogue.min_visible_ms`, default 1000, auto only)
+  keeps a newly filled translation on screen before the history scrolls. Manual
+  mode does not force a timeout.
+- **Maximum pending lines** (`dialogue.max_pending_lines`, default 12) bounds
+  the display queue. On overflow the oldest line that has not been displayed
+  yet is dropped, an error is reported, and `display_drops` is incremented; the
+  pipeline never drops lines silently on the normal path.
+- **Placeholder** (`overlay.placeholder`) controls what a reserved slot shows
+  before its translation arrives: the dimmed source text (`source`, default),
+  an ellipsis (`dots`), or nothing (`none`). With `none`, a panel containing
+  only pending lines stays hidden.
+- **Previous-line dimming** (`overlay.previous_alpha`, 0–1, default 0.5).
+- **Concurrent requests** (`translation.max_in_flight`, 1–5, default 3) bounds
+  how many DeepSeek requests run at once. Additional lines wait and start as
+  slots free up.
+
+Manual mode is for turn-based or player-advanced dialogue: the panel scrolls
+only when the source text changes, pending placeholders may stay indefinitely,
+and no minimum display time is enforced. Auto mode is for self-advancing
+dialogue: the panel follows the source, each filled translation stays visible
+for at least `min_visible_ms`, and the panel may lag behind the game rather than
+lose a line. Both modes preserve recognition order.
+
+Changing a pacing or panel value applies to subsequent lines without
+restarting. A panel-shape change recreates the overlay once; its anchor is
+preserved when it still fits.
+
+## Advanced
+
+The **Advanced** page keeps technical fields out of the daily flow:
+
+- Capture and overlay backend selection.
+- Pipeline `settle_ms`, `similarity`, `linger_ms`, and `min_text_chars`.
+- Dialogue `max_pending_lines`, translation `max_in_flight`, and the DeepSeek
+  timeout.
+- OCR engine (read-only PP-OCRv6), `ocr.confidence`, `ocr.min_chars`, and
+  `ocr.threads`.
+- Configuration path, warnings, and the current runtime error. **Открыть папку
+  конфигурации** opens the config directory.
+
+These controls use the same ranges and validation as the TOML file.
+Range-limited controls prevent most invalid values; an invalid value is
+reported inline and in the global banner.
+
+## Credential handling
+
+The credential controls are on the Translation page.
+
+- `DEEPSEEK_API_KEY` takes precedence over the config file.
+- The saved key is only shown masked (`sk-…cdef`); inputs are password fields.
+  The full value is never displayed, logged, or exported.
+- **Сохранить ключ** writes a new key to the owner-only config.
+  **Удалить сохранённый ключ** removes it; the environment variable, if set,
+  keeps working.
+- Logging redaction is registered for the active key, the portal token, and
+  any key saved while the app is running.
+
+## OCR models
+
+The OCR models card is on the Capture page. It reports `missing`, `partial`,
+`corrupt`, `downloading`, `ready`, or an error. The model manifest is embedded
+in the binary and pins sizes and SHA-256 hashes.
+
+- **Скачать / восстановить** fetches missing or corrupt files with progress,
+  verifies each file, and renames it into place atomically. OCR becomes
+  available only after verification.
+- **Удалить модели** frees disk space and disables OCR until models are
+  installed again.
+- **Обновить** re-reads the status from disk.
+
+Models live in `$XDG_DATA_HOME/overglot/models/ppocrv6`, or
+`~/.local/share/overglot/models/ppocrv6`.
+
+## Tray
+
+The StatusNotifierItem menu shows the current status and provides:
+
+- **Pause / Resume** — follows the pipeline pause behavior: sampling, OCR, and
+  translation stop, the overlay hides, and the cache/context are preserved.
+- **Select subtitle region…** — opens the on-screen picker on the game monitor.
+- **Settings…** — opens the settings window.
+- **Quit** — cancels work, stops capture, destroys the overlay, and exits.
+
+Statuses are `Capturing`, `Translating`, `Showing translation`, `Paused`,
+`Idle`, or `Error: …`. Errors request attention in the tray. If no
+StatusNotifierItem host is available, the tray is skipped with a warning and
+`overglot settings` remains the fallback.
+
+## Single instance
+
+The first instance binds
+`$XDG_RUNTIME_DIR/overglot/control.sock` (mode `0600`, parent `0700`). It
+accepts newline-delimited commands:
+
+| Command | Effect |
+|---|---|
+| `open-settings` | Open or focus the settings window |
+| `capture` | Start or reconnect capture |
+| `pause` | Pause the pipeline |
+| `resume` | Resume the pipeline |
+| `pick-region` | Open the on-screen subtitle-region picker |
+| `quit` | Shut down |
+| `status` | Reply with the current status |
+
+A stale socket file is replaced; a live one returns "another Overglot instance
+is already running", after which the second process forwards `open-settings`
+and exits. This prevents duplicate overlays and capture sessions.
+
+## Verification
+
+Unit tests cover config persistence and invalid values, the new dialogue and
+panel ranges, the `max_lines` deprecation warning, the on-screen selection
+state and input mapping, output resolution, picker confirm/cancel/error
+handling, pipeline suppression while picking, credential precedence and
+masking, setup checklist transitions, model UI transitions, tray status/menu
+actions, and the control socket protocol/permissions. Settings tests also
+cover page availability and default pages, save-state derivation, error-field
+mapping, preview content and rendering, preset values and matching, group and
+section resets, preview placement/focus, opacity conversion, and manual-mode
+disabling. The KDE visual checks (tray menu, settings navigation, live preview,
+presets and resets, inline errors, narrow layout, live picker over a fullscreen
+game, focus return, credential masking, model download/remove, and a live
+overlay update after auto-save) are part of the end-to-end verification.

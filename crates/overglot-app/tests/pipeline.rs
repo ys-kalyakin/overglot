@@ -1,0 +1,1568 @@
+use overglot_app::pipeline::state::{
+    Diagnostics, Pipeline, PipelineAction, PipelineConfig, PipelineEvent, PipelineState,
+    TranslationTag,
+};
+use overglot_core::{
+    AdvanceMode, Frame, Language, OcrError, OcrOutcome, OverlayStyle, PanelContent,
+    PlaceholderMode, Region, Stage, StatusEvent, TranslationError,
+};
+use overglot_overlay::layout::{PanelLayout, render_panel};
+use overglot_translation::cache::{CacheKey, PersistentCacheConfig, TranslationCache};
+
+fn config() -> PipelineConfig {
+    PipelineConfig {
+        settle_ms: 500,
+        extra_settle_ms: 1000,
+        similarity: 0.85,
+        linger_ms: 2500,
+        min_text_chars: 0,
+        context_lines: 3,
+        min_context_chars: 20,
+        target_language: "ru".into(),
+        game_notes: String::new(),
+        provider: "deepseek".into(),
+        model: "deepseek-flash".into(),
+        advance_mode: AdvanceMode::Auto,
+        min_visible_ms: 1000,
+        max_pending_lines: 12,
+        history_slots: 2,
+        slot_lines: 2,
+        placeholder: PlaceholderMode::Source,
+        max_in_flight: 3,
+    }
+}
+
+fn frame(seed: u8) -> Frame {
+    let mut bytes = vec![seed; 20 * 20 * 4];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        if index % 4 == 3 {
+            *byte = 255;
+        }
+    }
+    Frame::new(1, 1, 20, 20, bytes).unwrap()
+}
+
+fn text_outcome(text: &str) -> OcrOutcome {
+    OcrOutcome::from_text(text, 0.9, Language::Ja).unwrap()
+}
+
+struct Harness {
+    pipeline: Pipeline,
+    now: u64,
+    ocr_generation: u64,
+    tags: Vec<TranslationTag>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::with_config(config())
+    }
+
+    fn with_config(config: PipelineConfig) -> Self {
+        Self::with_cache(config, TranslationCache::new(256))
+    }
+
+    fn with_cache(config: PipelineConfig, cache: TranslationCache) -> Self {
+        let mut pipeline = Pipeline::with_cache(config, cache);
+        let _ = pipeline.start();
+        Self {
+            pipeline,
+            now: 0,
+            ocr_generation: 0,
+            tags: Vec::new(),
+        }
+    }
+
+    fn handle(&mut self, event: PipelineEvent) -> Vec<PipelineAction> {
+        let actions = self.pipeline.handle(event);
+        for action in &actions {
+            match action {
+                PipelineAction::RunOcr { generation, .. } => self.ocr_generation = *generation,
+                PipelineAction::Translate { tag, .. } => self.tags.push(*tag),
+                _ => {}
+            }
+        }
+        actions
+    }
+
+    fn frame(&mut self, seed: u8) -> Vec<PipelineAction> {
+        let now = self.now;
+        self.handle(PipelineEvent::Frame {
+            now_ms: now,
+            frame: frame(seed),
+        })
+    }
+
+    fn ocr(&mut self, outcome: Result<OcrOutcome, OcrError>) -> Vec<PipelineAction> {
+        let now = self.now;
+        let generation = self.ocr_generation;
+        self.handle(PipelineEvent::OcrResult {
+            now_ms: now,
+            generation,
+            outcome,
+            duration_ms: 120,
+        })
+    }
+
+    fn text(&mut self, text: &str) -> Vec<PipelineAction> {
+        self.ocr(Ok(text_outcome(text)))
+    }
+
+    fn tick(&mut self, delta_ms: u64) -> Vec<PipelineAction> {
+        self.now += delta_ms;
+        let now = self.now;
+        self.handle(PipelineEvent::Tick { now_ms: now })
+    }
+
+    fn tag(&self, seq: u64, revision: u64) -> TranslationTag {
+        *self
+            .tags
+            .iter()
+            .rev()
+            .find(|tag| tag.seq == seq && tag.revision == revision)
+            .unwrap_or_else(|| panic!("no translation tag for {seq}:{revision}"))
+    }
+
+    fn last_tag(&self) -> TranslationTag {
+        *self.tags.last().expect("no translation in flight")
+    }
+
+    fn translation_ok(&mut self, tag: TranslationTag, text: &str) -> Vec<PipelineAction> {
+        let now = self.now;
+        self.handle(PipelineEvent::TranslationResult {
+            now_ms: now,
+            tag,
+            result: Ok(text.into()),
+            duration_ms: 80,
+        })
+    }
+
+    fn translation_failed(
+        &mut self,
+        tag: TranslationTag,
+        error: TranslationError,
+    ) -> Vec<PipelineAction> {
+        let now = self.now;
+        self.handle(PipelineEvent::TranslationResult {
+            now_ms: now,
+            tag,
+            result: Err(error),
+            duration_ms: 80,
+        })
+    }
+
+    fn settings(&mut self, config: PipelineConfig) -> Vec<PipelineAction> {
+        let now = self.now;
+        self.handle(PipelineEvent::SettingsChanged {
+            now_ms: now,
+            config,
+        })
+    }
+
+    fn panel<'a>(&self, actions: &'a [PipelineAction]) -> Option<&'a PanelContent> {
+        actions.iter().rev().find_map(|action| match action {
+            PipelineAction::ShowPanel(panel) => Some(panel),
+            _ => None,
+        })
+    }
+}
+
+fn has_hide(actions: &[PipelineAction]) -> bool {
+    actions
+        .iter()
+        .any(|action| matches!(action, PipelineAction::Hide))
+}
+
+fn has_cancel_all(actions: &[PipelineAction]) -> bool {
+    actions
+        .iter()
+        .any(|action| matches!(action, PipelineAction::CancelAllTranslations))
+}
+
+fn cancel_for(actions: &[PipelineAction], seq: u64, revision: u64) -> bool {
+    actions.iter().any(|action| {
+        matches!(
+            action,
+            PipelineAction::CancelTranslation {
+                seq: cancelled_seq,
+                revision: cancelled_revision,
+            } if *cancelled_seq == seq && *cancelled_revision == revision
+        )
+    })
+}
+
+fn translate_actions(actions: &[PipelineAction]) -> usize {
+    actions
+        .iter()
+        .filter(|action| matches!(action, PipelineAction::Translate { .. }))
+        .count()
+}
+
+fn panel_texts(panel: &PanelContent) -> Vec<String> {
+    panel
+        .entries()
+        .iter()
+        .map(|entry| entry.text().to_owned())
+        .collect()
+}
+
+#[test]
+fn state_machine_reaches_showing() {
+    let mut h = Harness::new();
+    assert_eq!(h.pipeline.state(), PipelineState::Watching);
+
+    let actions = h.frame(0);
+    assert_eq!(translate_actions(&actions), 0);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+
+    let actions = h.text("こんにちは世界です");
+    assert_eq!(h.pipeline.state(), PipelineState::Settling);
+    assert_eq!(translate_actions(&actions), 0);
+
+    let actions = h.tick(499);
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(h.pipeline.state(), PipelineState::Settling);
+
+    let actions = h.tick(1);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.pipeline.state(), PipelineState::Translating);
+    let panel = h.panel(&actions).expect("pending placeholder panel");
+    assert_eq!(panel_texts(panel), ["こんにちは世界です"]);
+    assert!(panel.current().unwrap().is_placeholder());
+
+    let tag = h.last_tag();
+    let actions = h.translation_ok(tag, "Привет, мир");
+    let panel = h.panel(&actions).expect("translated panel");
+    assert_eq!(panel_texts(panel), ["Привет, мир"]);
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+}
+
+#[test]
+fn pause_during_translation_hides_and_discards_the_result() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    assert_eq!(h.pipeline.state(), PipelineState::Translating);
+    let tag = h.last_tag();
+
+    let actions = h.handle(PipelineEvent::Pause { now_ms: h.now });
+    assert_eq!(h.pipeline.state(), PipelineState::Paused);
+    assert!(has_hide(&actions));
+    assert!(has_cancel_all(&actions));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::Status(StatusEvent::Paused)))
+    );
+
+    let actions = h.translation_ok(tag, "поздний перевод");
+    assert!(h.panel(&actions).is_none());
+    assert_eq!(h.pipeline.state(), PipelineState::Paused);
+    assert!(h.pipeline.diagnostics().late_results >= 1);
+}
+
+#[test]
+fn ocr_failure_is_reported_and_later_frames_recover() {
+    let mut h = Harness::new();
+    h.frame(0);
+    let error = OcrError::Inference("boom".into());
+    let actions = h.ocr(Err(error.clone()));
+    assert_eq!(
+        h.pipeline.state(),
+        PipelineState::Error {
+            stage: Stage::Ocr,
+            message: error.to_string()
+        }
+    );
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        PipelineAction::Status(StatusEvent::Error {
+            stage: Stage::Ocr,
+            ..
+        })
+    )));
+
+    h.frame(50);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    let actions = h.translation_ok(tag, "Привет, мир");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Привет, мир".to_owned()])
+    );
+}
+
+#[test]
+fn source_end_hides_and_reports_capture_loss() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+    let actions = h.handle(PipelineEvent::SourceEnded { now_ms: h.now });
+    assert!(has_hide(&actions));
+    assert!(matches!(
+        h.pipeline.state(),
+        PipelineState::Error {
+            stage: Stage::Capture,
+            ..
+        }
+    ));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        PipelineAction::Status(StatusEvent::Error {
+            stage: Stage::Capture,
+            ..
+        })
+    )));
+}
+
+#[test]
+fn instant_subtitle_waits_for_the_settle_timer() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    assert_eq!(translate_actions(&h.tick(499)), 0);
+    assert_eq!(translate_actions(&h.tick(1)), 1);
+}
+
+#[test]
+fn typewriter_growth_translates_the_completed_line_once() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは");
+    let mut total = 0;
+    total += translate_actions(&h.tick(300));
+
+    h.text("こんにちは、世界");
+    total += translate_actions(&h.tick(600));
+
+    h.text("こんにちは、世界。");
+    total += translate_actions(&h.tick(499));
+    assert_eq!(total, 0, "prefixes must not be translated");
+    assert_eq!(translate_actions(&h.tick(1)), 1);
+    assert_eq!(h.pipeline.state(), PipelineState::Translating);
+    let tag = h.last_tag();
+    let actions = h.translation_ok(tag, "Привет, мир.");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Привет, мир.".to_owned()])
+    );
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+}
+
+#[test]
+fn noisy_typewriter_growth_keeps_one_line() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界");
+    h.tick(500);
+    let first_tag = h.last_tag();
+    h.translation_ok(first_tag, "Привет, мир");
+
+    h.text("こんにちわ世界です");
+    let actions = h.tick(1000);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    let tag = h.last_tag();
+    assert_eq!(tag.seq, first_tag.seq);
+    assert_eq!(tag.revision, first_tag.revision + 1);
+
+    let actions = h.translation_ok(tag, "Привет, мир!");
+    let panel = h.panel(&actions).expect("panel");
+    assert_eq!(panel_texts(panel), ["Привет, мир!"]);
+}
+
+#[test]
+fn a_new_line_keeps_the_previous_translation_visible() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+
+    h.frame(100);
+    let actions = h.text("さようなら世界です");
+    assert!(!has_hide(&actions), "the panel must stay visible");
+    assert_eq!(h.pipeline.state(), PipelineState::Settling);
+
+    let actions = h.tick(500);
+    let panel = h.panel(&actions).expect("panel with the new pending line");
+    assert_eq!(panel_texts(panel), ["Привет", "さようなら世界です"]);
+    assert!(!panel.entries()[0].is_placeholder());
+    assert!(panel.entries()[1].is_placeholder());
+    assert_eq!(translate_actions(&actions), 1);
+}
+
+#[test]
+fn linger_keeps_the_last_translation_then_hides_it() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+    h.frame(120);
+
+    let actions = h.ocr(Ok(OcrOutcome::NoText));
+    assert!(!has_hide(&actions));
+    assert_eq!(translate_actions(&actions), 0);
+
+    let actions = h.tick(2499);
+    assert!(!has_hide(&actions));
+    let actions = h.tick(1);
+    assert!(has_hide(&actions));
+    assert_eq!(h.pipeline.state(), PipelineState::Watching);
+}
+
+#[test]
+fn repeated_no_text_does_not_restart_the_linger_timer() {
+    let mut h = Harness::with_config(PipelineConfig {
+        linger_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+
+    assert!(!has_hide(&h.ocr(Ok(OcrOutcome::NoText))));
+    assert!(!has_hide(&h.tick(500)));
+    // The game keeps rendering changed frames behind the empty subtitle
+    // region, so OCR returns NoText again. This must not extend the linger.
+    assert!(!has_hide(&h.ocr(Ok(OcrOutcome::NoText))));
+    assert!(has_hide(&h.tick(500)));
+    assert_eq!(h.pipeline.state(), PipelineState::Watching);
+}
+
+#[test]
+fn zero_linger_hides_immediately() {
+    let mut h = Harness::with_config(PipelineConfig {
+        linger_ms: 0,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+    h.frame(120);
+    let actions = h.ocr(Ok(OcrOutcome::NoText));
+    assert!(has_hide(&actions));
+    assert_eq!(h.pipeline.state(), PipelineState::Watching);
+}
+
+#[test]
+fn pending_lines_are_not_hidden_by_linger() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.frame(120);
+    h.ocr(Ok(OcrOutcome::NoText));
+    assert!(!has_hide(&h.tick(2500)));
+
+    // The late translation is still displayed, then a fresh linger runs.
+    let actions = h.translation_ok(tag, "Привет");
+    let panel = h.panel(&actions).expect("late translation panel");
+    assert_eq!(panel_texts(panel), ["Привет"]);
+    assert!(!has_hide(&h.tick(2499)));
+    assert!(has_hide(&h.tick(1)));
+}
+
+#[test]
+fn duplicate_text_reuses_the_last_translation_without_a_request() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+
+    h.frame(40);
+    let actions = h.text("こんにちは世界です");
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+
+    // OCR jitter on a long line: still no request.
+    h.frame(41);
+    let actions = h.text("こんにちは世界でず");
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+
+    // Genuine change: settle then request.
+    h.frame(42);
+    h.text("さようなら世界です");
+    assert_eq!(h.pipeline.state(), PipelineState::Settling);
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+}
+
+#[test]
+fn transient_text_before_no_text_is_discarded() {
+    let mut h = Harness::new();
+    h.frame(0);
+    let actions = h.text("ゴミのようなテキスト");
+    assert_eq!(h.pipeline.state(), PipelineState::Settling);
+    assert_eq!(translate_actions(&actions), 0);
+
+    let actions = h.ocr(Ok(OcrOutcome::NoText));
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(h.pipeline.state(), PipelineState::Watching);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 0);
+    assert_eq!(h.pipeline.diagnostics().transient_lines_dropped, 1);
+    assert_eq!(
+        h.pipeline.diagnostics().last_skip_reason,
+        Some("provisional")
+    );
+
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 0);
+}
+
+#[test]
+fn short_text_below_the_minimum_is_ignored_before_line_creation() {
+    let mut h = Harness::with_config(PipelineConfig {
+        min_text_chars: 15,
+        ..config()
+    });
+    h.frame(0);
+    let actions = h.text("こんにちは");
+
+    assert_eq!(translate_actions(&actions), 0);
+    assert!(h.panel(&actions).is_none());
+    assert_eq!(h.pipeline.diagnostics().short_text_ignored, 1);
+    assert_eq!(h.pipeline.diagnostics().last_skip_reason, Some("short"));
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 0);
+    assert_eq!(h.pipeline.state(), PipelineState::Watching);
+}
+
+#[test]
+fn typewriter_growth_creates_a_line_only_after_reaching_the_minimum() {
+    let mut h = Harness::with_config(PipelineConfig {
+        min_text_chars: 15,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です");
+    assert_eq!(translate_actions(&h.tick(500)), 0);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 0);
+
+    let actions = h.text("こんにちは世界です元気ですかね");
+    let actions = [actions, h.tick(500)].concat();
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["こんにちは世界です元気ですかね".to_owned()])
+    );
+}
+
+#[test]
+fn a_short_fragment_does_not_replace_an_existing_visible_line() {
+    let mut h = Harness::with_config(PipelineConfig {
+        min_text_chars: 15,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です元気ですかね");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет, как дела?");
+
+    let actions = h.text("こんにちは");
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(h.pipeline.diagnostics().short_text_ignored, 1);
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+    assert!(!has_hide(&h.tick(1)));
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+}
+
+#[test]
+fn short_noise_starts_history_linger() {
+    let mut h = Harness::with_config(PipelineConfig {
+        min_text_chars: 15,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です元気ですかね");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет, как дела?");
+
+    h.text("はい");
+    assert!(!has_hide(&h.tick(2499)));
+    assert!(has_hide(&h.tick(1)));
+}
+
+#[test]
+fn zero_minimum_text_disables_the_filter() {
+    let mut h = Harness::with_config(PipelineConfig {
+        min_text_chars: 0,
+        ..config()
+    });
+    h.frame(0);
+    let actions = h.text("はい");
+    let actions = [actions, h.tick(500)].concat();
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["はい".to_owned()])
+    );
+    assert_eq!(h.pipeline.diagnostics().short_text_ignored, 0);
+}
+
+#[test]
+fn replaced_text_before_confirmation_is_discarded() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("最初のテキスト");
+    let actions = h.text("次のテキスト");
+    assert_eq!(translate_actions(&actions), 0);
+
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    let request = actions
+        .iter()
+        .find_map(|action| match action {
+            PipelineAction::Translate { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("translation request for the surviving text");
+    assert_eq!(request.source_text(), "次のテキスト");
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    assert_eq!(h.pipeline.diagnostics().transient_lines_dropped, 1);
+}
+
+#[test]
+fn confirmed_line_grows_then_no_text_is_not_dropped() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界");
+    h.tick(500);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+
+    h.text("こんにちは世界です");
+    let actions = h.ocr(Ok(OcrOutcome::NoText));
+    assert_eq!(h.pipeline.diagnostics().transient_lines_dropped, 0);
+    assert_ne!(h.pipeline.state(), PipelineState::Watching);
+    assert!(!has_hide(&actions));
+}
+
+#[test]
+fn typewriter_growth_before_confirmation_keeps_one_line() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは");
+    h.tick(300);
+    h.text("こんにちは世界");
+    assert_eq!(translate_actions(&h.tick(499)), 0);
+
+    let actions = h.tick(501);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    let tag = h.last_tag();
+    assert_eq!(tag.seq, 1);
+    let panel = h.panel(&actions).expect("pending panel");
+    assert_eq!(panel_texts(panel), ["こんにちは世界"]);
+}
+
+#[test]
+fn flicker_between_two_lines_is_suppressed() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Привет");
+
+    let actions = h.text("さようなら世界です");
+    assert_eq!(translate_actions(&actions), 0);
+    let actions = h.text("こんにちは世界です");
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    assert_eq!(h.pipeline.diagnostics().duplicate_lines_suppressed, 1);
+    assert_eq!(h.pipeline.diagnostics().transient_lines_dropped, 1);
+    assert_eq!(h.pipeline.diagnostics().last_skip_reason, Some("duplicate"));
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 0);
+}
+
+#[test]
+fn a_truncated_ocr_variant_is_jitter_not_a_new_line() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Это длинная строка");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Это длинная строка");
+
+    let actions = h.text("Это длинная");
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    assert_eq!(h.pipeline.diagnostics().truncated_variants_suppressed, 1);
+    assert_eq!(h.pipeline.diagnostics().last_skip_reason, Some("truncated"));
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+}
+
+#[test]
+fn repeated_truncated_variants_do_not_allocate_another_slot() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Это длинная строка");
+    h.tick(500);
+    let tag = h.last_tag();
+    let actions = h.translation_ok(tag, "Это длинная строка");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Это длинная строка".to_owned()])
+    );
+
+    h.text("Это длинная");
+    let actions = h.text("Это длинная стр");
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    assert_eq!(h.pipeline.diagnostics().truncated_variants_suppressed, 2);
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+    let actions = h.tick(1);
+    assert!(h.panel(&actions).is_none());
+}
+
+#[test]
+fn a_different_shorter_line_is_still_a_new_subtitle() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Это длинная строка");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Это длинная строка");
+
+    h.text("Другая строка");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 2);
+    assert_eq!(h.pipeline.diagnostics().truncated_variants_suppressed, 0);
+}
+
+#[test]
+fn adjacent_rows_with_the_same_translation_keep_only_the_newest() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Одинаковый перевод");
+
+    h.text("Вторая длинная строка");
+    h.tick(500);
+    let second = h.last_tag();
+    let actions = h.translation_ok(second, "Одинаковый перевод");
+    let panel = h.panel(&actions).expect("panel");
+    assert_eq!(panel_texts(panel), ["Одинаковый перевод"]);
+    assert_eq!(
+        panel.current().map(|entry| entry.kind()),
+        Some(overglot_core::PanelEntryKind::Current)
+    );
+}
+
+#[test]
+fn collapsed_duplicate_rows_reduce_the_rendered_panel_height() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Одинаковый перевод");
+
+    h.text("Вторая длинная строка");
+    h.tick(500);
+    let second = h.last_tag();
+    let actions = h.translation_ok(second, "Одинаковый перевод");
+    let panel = h.panel(&actions).expect("panel");
+
+    let style = OverlayStyle {
+        history_slots: 2,
+        slot_lines: 2,
+        ..OverlayStyle::default()
+    };
+    let rendered = render_panel(panel, &style, 1920).unwrap();
+    let one = PanelLayout::with_slot_lines(&style, 1920, &[1]).unwrap();
+    let two = PanelLayout::with_slot_lines(&style, 1920, &[1, 1]).unwrap();
+    assert_eq!(rendered.height, one.height);
+    assert_ne!(rendered.height, two.height);
+}
+
+#[test]
+fn different_adjacent_translations_are_both_preserved() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Первый перевод");
+
+    h.text("Вторая длинная строка");
+    h.tick(500);
+    let second = h.last_tag();
+    let actions = h.translation_ok(second, "Второй перевод");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec![
+            "Первый перевод".to_owned(),
+            "Второй перевод".to_owned()
+        ])
+    );
+}
+
+#[test]
+fn a_pending_row_between_equal_translations_keeps_them_separate() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Одинаковый перевод");
+
+    h.text("Вторая длинная строка");
+    h.tick(500);
+
+    h.text("Третья длинная строка");
+    h.tick(500);
+    let third = h.last_tag();
+    let actions = h.translation_ok(third, "Одинаковый перевод");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec![
+            "Одинаковый перевод".to_owned(),
+            "Вторая длинная строка".to_owned(),
+            "Одинаковый перевод".to_owned()
+        ])
+    );
+}
+
+#[test]
+fn dots_placeholders_keep_their_reserved_slots() {
+    let mut h = Harness::with_config(PipelineConfig {
+        placeholder: PlaceholderMode::Dots,
+        ..config()
+    });
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let actions = h.text("Вторая длинная строка");
+    let actions = [actions, h.tick(500)].concat();
+    let panel = h.panel(&actions).expect("panel");
+    assert_eq!(panel.entries().len(), 2);
+}
+
+#[test]
+fn repeat_after_a_confirmed_line_is_a_new_occurrence() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Привет");
+
+    h.text("さようなら世界です");
+    h.tick(500);
+    let second = h.last_tag();
+    h.translation_ok(second, "Пока");
+
+    let actions = h.text("こんにちは世界です");
+    assert_eq!(translate_actions(&actions), 0);
+    let actions = h.tick(500);
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec![
+            "Привет".to_owned(),
+            "Пока".to_owned(),
+            "Привет".to_owned()
+        ])
+    );
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 3);
+    assert_eq!(h.pipeline.diagnostics().duplicate_lines_suppressed, 0);
+    assert_eq!(h.pipeline.diagnostics().transient_lines_dropped, 0);
+}
+
+#[test]
+fn a_short_but_different_line_is_a_new_subtitle() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("はい");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Да");
+
+    h.frame(50);
+    h.text("いいえ");
+    assert_eq!(h.pipeline.state(), PipelineState::Settling);
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    let second = h.last_tag();
+    assert_ne!(second.seq, first.seq);
+}
+
+#[test]
+fn translation_failure_shows_in_the_slot_and_later_lines_recover() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    let actions = h.translation_failed(tag, TranslationError::Timeout);
+    let panel = h.panel(&actions).expect("failed slot panel");
+    assert_eq!(panel_texts(panel), ["⚠"]);
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        PipelineAction::Status(StatusEvent::Error {
+            stage: Stage::Translation,
+            ..
+        })
+    )));
+
+    h.text("さようなら世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    let actions = h.translation_ok(tag, "До свидания");
+    let panel = h.panel(&actions).expect("panel");
+    assert_eq!(panel_texts(panel), ["⚠", "До свидания"]);
+}
+
+#[test]
+fn pause_resets_the_dialogue_and_resume_starts_watching() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+    h.handle(PipelineEvent::Pause { now_ms: h.now });
+    assert_eq!(h.pipeline.state(), PipelineState::Paused);
+
+    h.handle(PipelineEvent::Resume { now_ms: h.now });
+    assert_eq!(h.pipeline.state(), PipelineState::Watching);
+    h.frame(1);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 0, "the cache survives a pause");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Привет".to_owned()])
+    );
+}
+
+#[test]
+fn translation_failure_is_reported_and_a_later_line_recovers() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    let actions = h.translation_failed(tag, TranslationError::Timeout);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::Status(StatusEvent::Showing { .. })))
+    );
+
+    h.frame(70);
+    h.text("さようなら世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    let actions = h.translation_ok(tag, "До свидания");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["⚠".to_owned(), "До свидания".to_owned()])
+    );
+}
+
+#[test]
+fn diagnostics_record_skip_reasons_and_stage_timings() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    // A second identical frame is skipped.
+    h.frame(0);
+    // Paused frames are skipped too.
+    h.handle(PipelineEvent::Pause { now_ms: h.now });
+    h.frame(99);
+    let diagnostics = h.pipeline.diagnostics();
+    assert!(diagnostics.frames_skipped_unchanged >= 1);
+    assert!(diagnostics.frames_skipped_paused >= 1);
+    assert_eq!(diagnostics.last_ocr_ms, Some(120));
+    assert_eq!(diagnostics.ocr_runs, 1);
+}
+
+#[test]
+fn region_change_resets_the_gate_and_hides() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+
+    let actions = h.handle(PipelineEvent::RegionChanged {
+        now_ms: h.now,
+        region: Region::default(),
+    });
+    assert!(has_hide(&actions));
+    assert_eq!(h.pipeline.state(), PipelineState::Watching);
+
+    let actions = h.frame(0);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+}
+
+#[test]
+fn shutdown_cancels_and_destroys_the_overlay() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let actions = h.handle(PipelineEvent::Shutdown { now_ms: h.now });
+    assert!(has_cancel_all(&actions));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::DestroyOverlay))
+    );
+    assert_eq!(h.pipeline.state(), PipelineState::Idle);
+}
+
+#[test]
+fn diagnostics_defaults_are_empty() {
+    let diagnostics = Diagnostics::default();
+    assert_eq!(diagnostics.frames_seen, 0);
+    assert_eq!(diagnostics.translation_errors, 0);
+    assert_eq!(diagnostics.display_drops, 0);
+    assert_eq!(diagnostics.lines_displayed, 0);
+    assert_eq!(diagnostics.transient_lines_dropped, 0);
+    assert_eq!(diagnostics.duplicate_lines_suppressed, 0);
+    assert_eq!(diagnostics.short_text_ignored, 0);
+    assert_eq!(diagnostics.truncated_variants_suppressed, 0);
+    assert_eq!(diagnostics.last_skip_reason, None);
+}
+
+#[test]
+fn a_repeated_line_is_served_from_disk_after_reopening_the_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("translations.jsonl");
+    let cache_config = PersistentCacheConfig {
+        hot_capacity: 1,
+        max_entries: 100,
+        max_bytes: 1024 * 1024,
+    };
+
+    {
+        let mut h = Harness::with_cache(config(), TranslationCache::open(&path, cache_config));
+        h.frame(0);
+        h.text("こんにちは世界です");
+        h.tick(500);
+        let tag = h.last_tag();
+        h.translation_ok(tag, "Привет");
+        assert_eq!(h.pipeline.diagnostics().disk_cache_hits, 0);
+    }
+
+    let mut h = Harness::with_cache(config(), TranslationCache::open(&path, cache_config));
+    h.frame(10);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Привет".to_owned()])
+    );
+    assert_eq!(h.pipeline.diagnostics().disk_cache_hits, 1);
+}
+
+fn synthetic_key(index: usize) -> CacheKey {
+    CacheKey {
+        normalized_text: format!("synthetic {index}"),
+        provider: "deepseek".into(),
+        model: "deepseek-flash".into(),
+        source_language: Language::Ja,
+        target_language: "ru".into(),
+        prompt_fingerprint: format!("synthetic-fingerprint-{index}"),
+        prompt_options: "3:20".into(),
+        game_notes: String::new(),
+    }
+}
+
+#[test]
+fn an_oversized_journal_does_not_block_new_translations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("translations.jsonl");
+    {
+        let mut seed = TranslationCache::open(
+            &path,
+            PersistentCacheConfig {
+                hot_capacity: 1,
+                max_entries: 100,
+                max_bytes: 10 * 1024 * 1024,
+            },
+        );
+        for index in 0..50 {
+            seed.store_at(synthetic_key(index), "перевод".into(), index as u64);
+        }
+        seed.flush();
+    }
+
+    let cache = TranslationCache::open(
+        &path,
+        PersistentCacheConfig {
+            hot_capacity: 1,
+            max_entries: 5,
+            max_bytes: 2_048,
+        },
+    );
+    let mut h = Harness::with_cache(config(), cache);
+    h.frame(0);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.pipeline.diagnostics().disk_cache_hits, 0);
+}
+
+#[test]
+fn settings_change_that_does_not_affect_the_key_preserves_the_cache() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+
+    let mut updated = config();
+    updated.advance_mode = AdvanceMode::Manual;
+    updated.min_visible_ms = 500;
+    h.settings(updated);
+
+    h.frame(2);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Привет".to_owned()])
+    );
+}
+
+#[test]
+fn settings_change_clears_the_cache_and_updates_the_next_request() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+
+    let mut updated = config();
+    updated.target_language = "en".into();
+    updated.game_notes = "GTA: San Andreas glossary".into();
+    updated.model = "deepseek-pro".into();
+    let actions = h.settings(updated);
+    assert!(has_hide(&actions));
+    assert_eq!(h.pipeline.config().target_language, "en");
+    assert_eq!(h.pipeline.state(), PipelineState::Watching);
+
+    h.frame(200);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    let request = actions
+        .iter()
+        .find_map(|action| match action {
+            PipelineAction::Translate { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("a fresh translation request");
+    assert_eq!(request.context().target_language(), "en");
+    assert_eq!(request.context().game_notes(), "GTA: San Andreas glossary");
+}
+
+#[test]
+fn settings_change_applies_the_new_advance_mode() {
+    let mut h = Harness::new();
+    let mut updated = config();
+    updated.advance_mode = AdvanceMode::Manual;
+    updated.history_slots = 0;
+    h.settings(updated);
+    assert_eq!(h.pipeline.config().advance_mode, AdvanceMode::Manual);
+
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Привет");
+
+    h.text("さようなら世界です");
+    let actions = h.tick(500);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 2);
+    // Manual mode advances as soon as the previous ready line exists; no
+    // timed wait is required.
+    let panel = h.panel(&actions).expect("panel");
+    assert_eq!(panel_texts(panel), ["さようなら世界です"]);
+
+    let second = *h.tags.last().unwrap();
+    h.translation_ok(second, "До свидания");
+    assert_eq!(h.pipeline.state(), PipelineState::Showing);
+}
+
+#[test]
+fn the_translation_pool_limit_is_respected() {
+    let mut h = Harness::with_config(PipelineConfig {
+        max_in_flight: 1,
+        history_slots: 4,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    assert_eq!(h.pipeline.diagnostics().translation_in_flight, 1);
+
+    h.text("さようなら世界です");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 0);
+    assert_eq!(h.pipeline.diagnostics().translation_in_flight, 1);
+    assert_eq!(h.pipeline.diagnostics().translation_queued, 1);
+
+    let first = h.tag(1, 1);
+    let actions = h.translation_ok(first, "Привет");
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.pipeline.diagnostics().translation_in_flight, 1);
+    assert_eq!(h.pipeline.diagnostics().translation_queued, 0);
+}
+
+#[test]
+fn same_line_growth_cancels_only_its_request() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let first = h.last_tag();
+    assert_eq!(first.revision, 1);
+
+    let actions = h.text("こんにちは世界です！");
+    assert!(cancel_for(&actions, first.seq, 1));
+    assert_eq!(h.pipeline.diagnostics().requests_cancelled, 1);
+    assert_eq!(h.pipeline.state(), PipelineState::Settling);
+}
+
+#[test]
+fn a_new_line_does_not_cancel_an_unrelated_request() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let first = h.last_tag();
+
+    let actions = h.text("さようなら世界です");
+    assert!(!cancel_for(&actions, first.seq, first.revision));
+    assert!(!has_cancel_all(&actions));
+    h.tick(500);
+
+    // The old result still fills its own slot after the newer line arrived.
+    let actions = h.translation_ok(first, "Привет");
+    let panel = h.panel(&actions).expect("panel");
+    assert_eq!(panel_texts(panel), ["Привет", "さようなら世界です"]);
+}
+
+#[test]
+fn out_of_order_results_fill_reserved_slots() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let first = h.last_tag();
+    h.text("さようなら世界です");
+    h.tick(500);
+    let second = h.last_tag();
+    assert_ne!(first.seq, second.seq);
+    let second_actions = h.tick(1);
+    assert_eq!(translate_actions(&second_actions), 0);
+
+    let actions = h.translation_ok(second, "До свидания");
+    let panel = h.panel(&actions).expect("panel");
+    assert_eq!(panel_texts(panel), ["こんにちは世界です", "До свидания"]);
+
+    let actions = h.translation_ok(first, "Привет");
+    let panel = h.panel(&actions).expect("panel");
+    assert_eq!(panel_texts(panel), ["Привет", "До свидания"]);
+}
+
+#[test]
+fn pending_lines_block_eviction_and_preserve_order() {
+    let mut h = Harness::with_config(PipelineConfig {
+        history_slots: 0,
+        ..config()
+    });
+    h.frame(0);
+    h.text("いちばんめ");
+    h.tick(500);
+    let first = h.last_tag();
+
+    h.frame(10);
+    h.text("にばんめ");
+    h.tick(500);
+    let second = h.last_tag();
+    assert_ne!(first.seq, second.seq);
+
+    // The first slot is still pending, so the second line waits in the queue.
+    let actions = h.tick(1);
+    assert!(h.panel(&actions).is_none());
+    assert!(h.pipeline.diagnostics().display_queue_depth >= 1);
+
+    let actions = h.translation_ok(first, "Первый");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Первый".to_owned()]),
+        "the older pending line still blocks the queue"
+    );
+    let actions = h.tick(1000);
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["にばんめ".to_owned()])
+    );
+
+    let actions = h.translation_ok(second, "Второй");
+    let panel = h.panel(&actions).expect("panel after drain");
+    assert_eq!(panel_texts(panel), ["Второй"]);
+}
+
+#[test]
+fn auto_mode_enforces_minimum_visible_time_before_eviction() {
+    let mut h = Harness::with_config(PipelineConfig {
+        history_slots: 0,
+        min_visible_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    h.text("いちばんめ");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Первый");
+
+    h.frame(10);
+    h.text("にばんめ");
+    h.tick(500);
+    let second = h.last_tag();
+
+    let actions = h.tick(499);
+    assert!(h.panel(&actions).is_none());
+    let actions = h.tick(1);
+    let panel = h.panel(&actions).expect("panel after the minimum time");
+    assert_eq!(panel_texts(panel), ["にばんめ"]);
+
+    h.translation_ok(second, "Второй");
+}
+
+#[test]
+fn manual_mode_does_not_force_a_minimum_visible_time() {
+    let mut h = Harness::with_config(PipelineConfig {
+        history_slots: 0,
+        advance_mode: AdvanceMode::Manual,
+        min_visible_ms: 10_000,
+        ..config()
+    });
+    h.frame(0);
+    h.text("いちばんめ");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Первый");
+
+    h.frame(10);
+    h.text("にばんめ");
+    let actions = h.tick(500);
+    let panel = h.panel(&actions).expect("manual mode advances immediately");
+    assert_eq!(panel_texts(panel), ["にばんめ"]);
+    let second = *h.tags.last().unwrap();
+    h.translation_ok(second, "Второй");
+}
+
+#[test]
+fn display_queue_overflow_drops_the_oldest_unseen_line() {
+    let mut h = Harness::with_config(PipelineConfig {
+        history_slots: 0,
+        max_pending_lines: 1,
+        ..config()
+    });
+    h.frame(0);
+    h.text("いちばんめ");
+    h.tick(500);
+
+    h.frame(10);
+    h.text("にばんめ");
+    h.tick(500);
+
+    h.frame(20);
+    let actions = h.text("さんばんめ");
+    let actions = [actions, h.tick(500)].concat();
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        PipelineAction::Status(StatusEvent::Error {
+            stage: Stage::Pipeline,
+            ..
+        })
+    )));
+    assert_eq!(h.pipeline.diagnostics().display_drops, 1);
+}
+
+#[test]
+fn placeholder_none_hides_a_pending_only_panel() {
+    let mut h = Harness::with_config(PipelineConfig {
+        placeholder: PlaceholderMode::None,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert!(h.panel(&actions).is_none());
+    assert!(!has_hide(&actions));
+
+    let tag = h.last_tag();
+    let actions = h.translation_ok(tag, "Привет");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Привет".to_owned()])
+    );
+}
+
+#[test]
+fn evicted_translations_stay_available_as_context() {
+    let mut h = Harness::with_config(PipelineConfig {
+        history_slots: 0,
+        min_visible_ms: 0,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Привет");
+
+    h.text("さようなら世界です");
+    let actions = h.tick(500);
+    let request = actions
+        .iter()
+        .find_map(|action| match action {
+            PipelineAction::Translate { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("the next line request");
+    assert_eq!(request.context().previous_lines().len(), 1);
+    assert_eq!(
+        request.context().previous_lines()[0].source(),
+        "こんにちは世界です"
+    );
+    assert_eq!(
+        request.context().previous_lines()[0].translation(),
+        "Привет"
+    );
+}
+
+#[test]
+fn a_late_result_is_cached_for_the_next_session() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let first = h.last_tag();
+
+    h.text("さようなら世界です");
+    h.tick(500);
+    let second = h.last_tag();
+
+    // The first result arrives while a newer line is current: it is accepted
+    // for its own slot and cached.
+    let actions = h.translation_ok(first, "Привет");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Привет".to_owned(), "さようなら世界です".to_owned()])
+    );
+    h.translation_ok(second, "До свидания");
+
+    h.handle(PipelineEvent::Pause { now_ms: h.now });
+    h.handle(PipelineEvent::Resume { now_ms: h.now });
+    h.frame(3);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(
+        translate_actions(&actions),
+        0,
+        "the late result must be available from the cache"
+    );
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Привет".to_owned()])
+    );
+}
+
+#[test]
+fn a_result_from_a_stale_session_is_not_cached() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let stale = h.last_tag();
+
+    h.handle(PipelineEvent::Pause { now_ms: h.now });
+    h.handle(PipelineEvent::Resume { now_ms: h.now });
+    let actions = h.translation_ok(stale, "поздний перевод");
+    assert!(h.panel(&actions).is_none());
+    assert!(h.pipeline.diagnostics().late_results >= 1);
+
+    h.frame(4);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(
+        translate_actions(&actions),
+        1,
+        "a stale result must not populate the new session's cache"
+    );
+}
+
+#[test]
+fn diagnostics_track_lines_and_requests() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Привет");
+    h.text("さようなら世界です");
+    h.tick(500);
+    let second = h.last_tag();
+    h.translation_ok(second, "До свидания");
+
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.lines_recognized, 2);
+    assert_eq!(diagnostics.lines_translated, 2);
+    assert!(diagnostics.lines_displayed >= 2);
+    assert_eq!(diagnostics.translation_in_flight, 0);
+    assert_eq!(diagnostics.translation_queued, 0);
+    assert_eq!(diagnostics.display_queue_depth, 0);
+}

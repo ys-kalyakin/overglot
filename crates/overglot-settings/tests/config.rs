@@ -1,0 +1,502 @@
+use std::fs;
+
+use overglot_core::{AdvanceMode, OverlayPlacement, PlaceholderMode, Region, SourceLanguage};
+use overglot_settings::{CaptureBackendKind, Config, OcrEngineKind, OverlayBackendKind};
+
+#[test]
+fn defaults_match_the_design() {
+    let config = Config::default();
+    assert_eq!(config.version, 1);
+    assert_eq!(config.general.source_language, SourceLanguage::Auto);
+    assert_eq!(config.general.target_language, "ru");
+    assert_eq!(config.capture.backend, CaptureBackendKind::Auto);
+    assert_eq!(config.capture.fps, 4);
+    assert_eq!(config.capture.output, None);
+    assert_eq!(config.region, Region::default());
+    assert_eq!(config.ocr.engine, OcrEngineKind::PpocrV6);
+    assert_eq!(config.ocr.confidence, 0.5);
+    assert_eq!(config.ocr.min_chars, 2);
+    assert_eq!(config.ocr.threads, 2);
+    assert_eq!(config.pipeline.settle_ms, 500);
+    assert_eq!(config.pipeline.similarity, 0.85);
+    assert_eq!(config.pipeline.linger_ms, 2500);
+    assert_eq!(config.pipeline.min_text_chars, 15);
+    assert_eq!(config.dialogue.advance_mode, AdvanceMode::Auto);
+    assert_eq!(config.dialogue.min_visible_ms, 1000);
+    assert_eq!(config.dialogue.max_pending_lines, 12);
+    assert_eq!(config.overlay.backend, OverlayBackendKind::Auto);
+    assert_eq!(config.overlay.style.placement, OverlayPlacement::Below);
+    assert_eq!(config.overlay.style.history_slots, 2);
+    assert_eq!(config.overlay.style.slot_lines, 2);
+    assert_eq!(config.overlay.style.previous_alpha, 0.5);
+    assert_eq!(config.overlay.style.placeholder, PlaceholderMode::Source);
+    assert_eq!(config.translation.max_in_flight, 3);
+    assert_eq!(config.translation.deepseek.model, "deepseek-flash");
+    assert_eq!(config.translation.deepseek.context_lines, 3);
+    assert_eq!(config.translation.deepseek.timeout_ms, 5000);
+    assert_eq!(config.translation.deepseek.api_key, None);
+}
+
+#[test]
+fn partial_config_keeps_defaults() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+[capture]
+fps = 6
+output = "DP-1"
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.capture.fps, 6);
+    assert_eq!(config.capture.output.as_deref(), Some("DP-1"));
+    assert_eq!(config.capture.backend, CaptureBackendKind::Auto);
+    assert_eq!(config.ocr.threads, 2);
+    assert_eq!(config.general.target_language, "ru");
+    assert_eq!(config.pipeline.min_text_chars, 15);
+}
+
+#[test]
+fn invalid_values_fall_back_and_produce_warnings() {
+    let (config, warnings) = Config::parse_str(
+        r##"
+version = 1
+
+[general]
+source_language = "fr"
+target_language = "  "
+
+[region]
+x = 2.0
+y = 0.1
+w = 0.5
+h = 0.2
+
+[capture]
+backend = "nonsense"
+fps = 99
+output = "  "
+
+[ocr]
+engine = "tesseract"
+confidence = 2.0
+min_chars = 0
+threads = 0
+
+[pipeline]
+settle_ms = 999999
+similarity = 2.0
+linger_ms = 999999
+min_text_chars = 101
+
+[dialogue]
+advance_mode = "sometimes"
+min_visible_ms = 999999
+max_pending_lines = 0
+
+[overlay]
+backend = "nonsense"
+placement = "sideways"
+gap_px = -1
+font_size = 0.0
+max_width_px = 0
+max_lines = 0
+history_slots = 9
+slot_lines = 0
+previous_alpha = 2.0
+placeholder = "blink"
+padding = -1.0
+corner_radius = -1.0
+text_color = "#XYZ"
+background = "#00000000"
+
+[translation]
+max_in_flight = 99
+
+[translation.deepseek]
+model = "  "
+context_lines = 99
+min_context_chars = 99999
+timeout_ms = 1
+"##,
+    )
+    .unwrap();
+
+    let defaults = Config::default();
+    assert_eq!(
+        config.general.source_language,
+        defaults.general.source_language
+    );
+    assert_eq!(config.general.target_language, "ru");
+    assert_eq!(config.region, defaults.region);
+    assert_eq!(config.capture.backend, defaults.capture.backend);
+    assert_eq!(config.capture.fps, 4);
+    assert_eq!(config.capture.output, None);
+    assert_eq!(config.ocr.engine, defaults.ocr.engine);
+    assert_eq!(config.ocr.confidence, 0.5);
+    assert_eq!(config.ocr.min_chars, 2);
+    assert_eq!(config.ocr.threads, 2);
+    assert_eq!(config.pipeline.settle_ms, 500);
+    assert_eq!(config.pipeline.similarity, 0.85);
+    assert_eq!(config.pipeline.linger_ms, 2500);
+    assert_eq!(config.pipeline.min_text_chars, 15);
+    assert_eq!(config.dialogue.advance_mode, AdvanceMode::Auto);
+    assert_eq!(config.dialogue.min_visible_ms, 1000);
+    assert_eq!(config.dialogue.max_pending_lines, 12);
+    assert_eq!(config.overlay.backend, defaults.overlay.backend);
+    assert_eq!(
+        config.overlay.style.placement,
+        defaults.overlay.style.placement
+    );
+    assert_eq!(config.overlay.style.gap_px, 24);
+    assert_eq!(config.overlay.style.font_size, 28.0);
+    assert_eq!(config.overlay.style.max_width_px, 900);
+    assert_eq!(config.overlay.style.history_slots, 2);
+    assert_eq!(config.overlay.style.slot_lines, 2);
+    assert_eq!(config.overlay.style.previous_alpha, 0.5);
+    assert_eq!(config.overlay.style.placeholder, PlaceholderMode::Source);
+    assert_eq!(config.overlay.style.padding, 12.0);
+    assert_eq!(config.overlay.style.corner_radius, 8.0);
+    assert_eq!(
+        config.overlay.style.text_color,
+        defaults.overlay.style.text_color
+    );
+    assert_eq!(config.translation.max_in_flight, 3);
+    assert_eq!(config.translation.deepseek.model, "deepseek-flash");
+    assert_eq!(config.translation.deepseek.context_lines, 3);
+    assert_eq!(config.translation.deepseek.min_context_chars, 20);
+    assert_eq!(config.translation.deepseek.timeout_ms, 5000);
+
+    for field in [
+        "source_language",
+        "target_language",
+        "region",
+        "capture.backend",
+        "capture.fps",
+        "ocr.engine",
+        "ocr.confidence",
+        "ocr.min_chars",
+        "ocr.threads",
+        "pipeline.settle_ms",
+        "pipeline.similarity",
+        "pipeline.linger_ms",
+        "pipeline.min_text_chars",
+        "dialogue.advance_mode",
+        "dialogue.min_visible_ms",
+        "dialogue.max_pending_lines",
+        "overlay.backend",
+        "overlay.placement",
+        "overlay.gap_px",
+        "overlay.font_size",
+        "overlay.max_width_px",
+        "overlay.history_slots",
+        "overlay.slot_lines",
+        "overlay.previous_alpha",
+        "overlay.placeholder",
+        "overlay.max_lines",
+        "overlay.padding",
+        "overlay.corner_radius",
+        "overlay.text_color",
+        "translation.max_in_flight",
+        "translation.deepseek.model",
+        "translation.deepseek.context_lines",
+        "translation.deepseek.min_context_chars",
+        "translation.deepseek.timeout_ms",
+    ] {
+        assert!(
+            warnings.iter().any(|w| w.contains(field)),
+            "missing warning for {field}: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_toml_uses_defaults_and_preserves_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let broken = "version = 1\n[capture\nfps = 4\n";
+    fs::write(&path, broken).unwrap();
+
+    let loaded = Config::load(&path);
+    assert_eq!(loaded.config, Config::default());
+    assert!(!loaded.warnings.is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+}
+
+#[test]
+fn unsupported_version_uses_defaults() {
+    let (config, warnings) = Config::parse_str("version = 99\n[capture]\nfps = 6\n").unwrap();
+    assert_eq!(config, Config::default());
+    assert!(warnings.iter().any(|w| w.contains("version")));
+}
+
+#[test]
+fn empty_optional_values_become_none() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+[capture]
+restore_token = "   "
+
+[translation.deepseek]
+api_key = "  "
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.capture.restore_token, None);
+    assert_eq!(config.translation.deepseek.api_key, None);
+}
+
+#[test]
+fn game_notes_and_credentials_roundtrip() {
+    let (mut config, _) = Config::parse_str(
+        r#"
+[general]
+game_notes = "Final Fantasy glossary: 魔晄 = mako"
+
+[capture]
+restore_token = "token-123"
+
+[translation.deepseek]
+api_key = "sk-test"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.general.game_notes,
+        "Final Fantasy glossary: 魔晄 = mako"
+    );
+    assert_eq!(
+        config.capture.restore_token.as_ref().map(|s| s.expose()),
+        Some("token-123")
+    );
+    assert_eq!(
+        config
+            .translation
+            .deepseek
+            .api_key
+            .as_ref()
+            .map(|s| s.expose()),
+        Some("sk-test")
+    );
+
+    config.capture.fps = 6;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+    config.save(&path).unwrap();
+    let loaded = Config::load(&path);
+    assert_eq!(loaded.config, config);
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+}
+
+#[test]
+fn save_creates_owner_only_file_and_replaces_atomically() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+    let mut config = Config::default();
+    config.capture.fps = 5;
+    config.save(&path).unwrap();
+
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "config file mode was {mode:o}");
+
+    config.capture.fps = 7;
+    config.save(&path).unwrap();
+    let loaded = Config::load(&path);
+    assert_eq!(loaded.config.capture.fps, 7);
+
+    let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["config.toml".to_string()],
+        "temp file was left behind"
+    );
+}
+
+#[test]
+fn dialogue_and_panel_settings_roundtrip() {
+    let (mut config, warnings) = Config::parse_str(
+        r#"
+[pipeline]
+min_text_chars = 20
+
+[dialogue]
+advance_mode = "manual"
+min_visible_ms = 250
+max_pending_lines = 4
+
+[overlay]
+history_slots = 0
+slot_lines = 4
+previous_alpha = 0.25
+placeholder = "dots"
+
+[translation]
+max_in_flight = 5
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.pipeline.min_text_chars, 20);
+    assert_eq!(config.dialogue.advance_mode, AdvanceMode::Manual);
+    assert_eq!(config.dialogue.min_visible_ms, 250);
+    assert_eq!(config.dialogue.max_pending_lines, 4);
+    assert_eq!(config.overlay.style.history_slots, 0);
+    assert_eq!(config.overlay.style.slot_lines, 4);
+    assert_eq!(config.overlay.style.previous_alpha, 0.25);
+    assert_eq!(config.overlay.style.placeholder, PlaceholderMode::Dots);
+    assert_eq!(config.translation.max_in_flight, 5);
+
+    config.overlay.style.placeholder = PlaceholderMode::None;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+    config.save(&path).unwrap();
+    let loaded = Config::load(&path);
+    assert_eq!(loaded.config, config);
+    assert_eq!(loaded.config.pipeline.min_text_chars, 20);
+    assert_eq!(loaded.config.dialogue.advance_mode, AdvanceMode::Manual);
+    assert_eq!(
+        loaded.config.overlay.style.placeholder,
+        PlaceholderMode::None
+    );
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+}
+
+#[test]
+fn max_lines_is_ignored_with_a_deprecation_warning() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+[overlay]
+max_lines = 7
+slot_lines = 3
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.overlay.style.slot_lines, 3);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("max_lines") && warning.contains("deprecated")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn the_documented_config_parses_without_warnings() {
+    let text = include_str!("../../../tests/fixtures/config/documented.toml");
+    let (config, warnings) = Config::parse_str(text).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config, Config::default());
+    assert_eq!(config.dialogue.advance_mode, AdvanceMode::Auto);
+    assert_eq!(config.overlay.style.history_slots, 2);
+    assert_eq!(config.translation.max_in_flight, 3);
+}
+
+#[test]
+fn invalid_dialogue_ranges_refuse_to_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+
+    let mut config = Config::default();
+    config.dialogue.min_visible_ms = 10_001;
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.dialogue.max_pending_lines = 0;
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.pipeline.min_text_chars = 101;
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.overlay.style.history_slots = 5;
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.overlay.style.slot_lines = 0;
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.overlay.style.previous_alpha = 1.5;
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.translation.max_in_flight = 6;
+    assert!(config.save(&path).is_err());
+}
+
+#[test]
+fn an_existing_version_one_config_loads_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        r#"
+version = 1
+
+[general]
+target_language = "en"
+
+[pipeline]
+linger_ms = 500
+
+[overlay]
+font_size = 24.0
+max_lines = 4
+"#,
+    )
+    .unwrap();
+
+    let loaded = Config::load(&path);
+    assert_eq!(loaded.config.general.target_language, "en");
+    assert_eq!(loaded.config.pipeline.linger_ms, 500);
+    assert_eq!(loaded.config.pipeline.min_text_chars, 15);
+    assert_eq!(loaded.config.overlay.style.font_size, 24.0);
+    assert_eq!(loaded.config.overlay.style.slot_lines, 2);
+    assert_eq!(loaded.config.dialogue.advance_mode, AdvanceMode::Auto);
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("max_lines")),
+        "{:?}",
+        loaded.warnings
+    );
+}
+
+#[test]
+fn invalid_config_refuses_to_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+    let mut config = Config::default();
+    config.capture.fps = 0;
+    assert!(config.save(&path).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn config_debug_redacts_credentials_and_tokens() {
+    use overglot_core::SecretString;
+
+    let mut config = Config::default();
+    config.translation.deepseek.api_key = Some(SecretString::new("sk-super-secret"));
+    config.capture.restore_token = Some(SecretString::new("portal-token-secret"));
+
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("sk-super-secret"), "{debug}");
+    assert!(!debug.contains("portal-token-secret"), "{debug}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+
+    // Serialization still persists the real values for the owner-only file.
+    let toml = config.to_toml_string().unwrap();
+    assert!(toml.contains("sk-super-secret"));
+    assert!(toml.contains("portal-token-secret"));
+}
