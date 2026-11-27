@@ -1,6 +1,8 @@
 use std::fs;
 
-use overglot_core::{AdvanceMode, OverlayPlacement, PlaceholderMode, Region, SourceLanguage};
+use overglot_core::{
+    AdvanceMode, OverlayPlacement, PlaceholderMode, Region, SourceLanguage, TranslationStyle,
+};
 use overglot_settings::{
     CaptureBackendKind, Config, OcrEngineKind, OverlayBackendKind, ProviderPreset,
 };
@@ -12,6 +14,7 @@ fn defaults_match_the_design() {
     assert_eq!(config.active_profile, "default");
     assert_eq!(config.general.source_language, SourceLanguage::Auto);
     assert_eq!(config.general.target_language, "ru");
+    assert_eq!(config.general.translation_style, TranslationStyle::Neutral);
     assert_eq!(config.capture.backend, CaptureBackendKind::Auto);
     assert_eq!(config.capture.fps, 4);
     assert_eq!(config.capture.output, None);
@@ -222,6 +225,36 @@ timeout_ms = 1
             "missing warning for {field}: {warnings:?}"
         );
     }
+}
+
+#[test]
+fn translation_style_parses_and_falls_back_to_neutral() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+[general]
+translation_style = "gangster"
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.general.translation_style, TranslationStyle::Gangster);
+
+    let (missing, warnings) = Config::parse_str("[capture]\nfps = 5\n").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(missing.general.translation_style, TranslationStyle::Neutral);
+
+    let (invalid, warnings) = Config::parse_str(
+        r#"
+[general]
+translation_style = "pirate"
+"#,
+    )
+    .unwrap();
+    assert_eq!(invalid.general.translation_style, TranslationStyle::Neutral);
+    assert!(
+        warnings.iter().any(|w| w.contains("translation_style")),
+        "{warnings:?}"
+    );
 }
 
 #[test]

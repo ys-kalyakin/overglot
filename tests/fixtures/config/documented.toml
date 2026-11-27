@@ -5,6 +5,7 @@ active_profile = "default"
 source_language = "auto"
 target_language = "ru"
 game_notes = ""
+translation_style = "neutral"
 
 [capture]
 backend = "auto"

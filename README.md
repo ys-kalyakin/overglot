@@ -108,6 +108,7 @@ active_profile = "default"
 source_language = "auto"   # auto | ja | en
 target_language = "ru"
 game_notes = ""
+translation_style = "neutral" # neutral | gangster | fantasy | sci-fi | ...
 
 [capture]
 backend = "auto"           # auto | portal
@@ -190,9 +191,16 @@ with a deprecation warning; `overlay.slot_lines` replaces it.
 A profile is a named, game-specific override stored in
 `$XDG_CONFIG_HOME/overglot/profiles/<slug>.toml` with mode `0600` (the
 directory is `0700`). It owns the subtitle region, source language, target
-language, game information, dialogue advance mode, and the region/language
-setup confirmations. Provider, credentials, OCR models and tuning, capture
-backend and output, pipeline timing, and overlay appearance remain global.
+language, game information, dialogue advance mode, translation style, and the
+region/language setup confirmations. Provider, credentials, OCR models and
+tuning, capture backend and output, pipeline timing, and overlay appearance
+remain global.
+
+`translation_style` selects a built-in genre voice for the translation prompt.
+The default is `neutral`; the other ids are `gangster`, `fantasy`, `sci-fi`,
+`horror`, `military`, `historical`, `anime`, `comedy`, `noir`, `western`,
+`post-apocalyptic`, `superhero`, and `steampunk`. The style changes tone only,
+is stored per profile, and an older profile without the key loads as `neutral`.
 
 The active profile is stored in `active_profile` in `config.toml`. Existing
 version-1 configurations are migrated into a `default` profile and a

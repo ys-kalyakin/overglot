@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, Align, Button, Layout, RichText, Sense, TextEdit, Vec2};
-use overglot_core::SourceLanguage;
+use overglot_core::{SourceLanguage, TranslationStyle};
 use overglot_settings::{
     CaptureBackendKind, DEEPSEEK_API_KEY_ENV, DEFAULT_PROFILE_SLUG, OcrEngineKind,
     OverlayBackendKind, ProviderPreset, SettingsDraft, SetupItem, TRANSLATION_API_KEY_ENV,
@@ -213,6 +213,39 @@ impl SettingsApp {
                 changed
             });
         });
+
+        ui.add_space(12.0);
+        let current_style = self.draft.config().general.translation_style;
+        let mut style = current_style;
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Стиль перевода",
+                Some(
+                    "Меняет только тон и лексику перевода, а не смысл, имена или язык. Сохраняется в активном профиле.",
+                ),
+            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Стиль").color(theme::MUTED));
+                egui::ComboBox::from_id_salt("translation_style")
+                    .selected_text(style_label(style))
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for option in TranslationStyle::ALL {
+                            ui.selectable_value(&mut style, option, style_label(option));
+                        }
+                    });
+            });
+            theme::help_text(ui, style_description(style));
+            theme::help_text(
+                ui,
+                "Стиль применяется к следующим переводам без перезапуска. Смена стиля не очищает кэш. «Нейтральный» — обычная литературная локализация.",
+            );
+        });
+        if style != current_style {
+            self.draft
+                .edit(|config| config.general.translation_style = style);
+        }
 
         ui.add_space(12.0);
         self.draft.edit_if_changed(|config| {
@@ -1249,6 +1282,75 @@ fn setup_help(item: SetupItem) -> &'static str {
             "Укажите endpoint и ключ на странице «Перевод». Локальному серверу ключ не нужен."
         }
         SetupItem::Models => "Скачайте и проверьте модели PP-OCRv6.",
+    }
+}
+
+fn style_label(style: TranslationStyle) -> &'static str {
+    match style {
+        TranslationStyle::Neutral => "Нейтральный",
+        TranslationStyle::Gangster => "Гангстерский",
+        TranslationStyle::Fantasy => "Фэнтези",
+        TranslationStyle::SciFi => "Sci-fi / киберпанк",
+        TranslationStyle::Horror => "Хоррор",
+        TranslationStyle::Military => "Военный",
+        TranslationStyle::Historical => "Исторический",
+        TranslationStyle::Anime => "Аниме / JRPG",
+        TranslationStyle::Comedy => "Комедийный",
+        TranslationStyle::Noir => "Нуар / детектив",
+        TranslationStyle::Western => "Вестерн",
+        TranslationStyle::PostApocalyptic => "Постапокалипсис",
+        TranslationStyle::Superhero => "Супергеройский",
+        TranslationStyle::Steampunk => "Стимпанк",
+    }
+}
+
+fn style_description(style: TranslationStyle) -> &'static str {
+    match style {
+        TranslationStyle::Neutral => {
+            "Естественная литературная локализация без жанровой окраски. Подходит для любой игры."
+        }
+        TranslationStyle::Gangster => {
+            "Уличный сленг, фамильярность и напряжение криминальной драмы."
+        }
+        TranslationStyle::Fantasy => "Возвышенная, архаичная речь и эпический ритм.",
+        TranslationStyle::SciFi => {
+            "Техничная лексика, неологизмы и сдержанные эмоции; в киберпанке — уличный техно-сленг."
+        }
+        TranslationStyle::Horror => "Тревожный, мрачный тон, короткие фразы и недосказанность.",
+        TranslationStyle::Military => "Сухие команды, аббревиатуры и тактическая терминология.",
+        TranslationStyle::Historical => {
+            "Формальные обращения и лексика ушедшей эпохи без современного сленга."
+        }
+        TranslationStyle::Anime => "Эмоциональная, энергичная подача и естественные обращения.",
+        TranslationStyle::Comedy => "Ирония и панчлайны без выдуманных шуток.",
+        TranslationStyle::Noir => "Циничная атмосфера, жёсткие короткие фразы.",
+        TranslationStyle::Western => "Просторенная, сдержанная речь Дикого Запада.",
+        TranslationStyle::PostApocalyptic => {
+            "Грубоватый, усталый тон выживания и лексика пустошей."
+        }
+        TranslationStyle::Superhero => "Динамичная, уверенная комиксовая подача.",
+        TranslationStyle::Steampunk => "Витиеватая вежливость и индустриальная лексика.",
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn every_style_has_a_non_empty_label_and_description() {
+        for style in TranslationStyle::ALL {
+            assert!(!style_label(style).trim().is_empty(), "{style}");
+            assert!(!style_description(style).trim().is_empty(), "{style}");
+        }
+    }
+
+    #[test]
+    fn style_labels_are_unique() {
+        let labels: HashSet<&str> = TranslationStyle::ALL.into_iter().map(style_label).collect();
+        assert_eq!(labels.len(), TranslationStyle::ALL.len());
     }
 }
 

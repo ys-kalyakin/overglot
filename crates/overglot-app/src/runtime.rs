@@ -299,9 +299,18 @@ impl Runtime {
     /// Applies a profile through the controller and the existing settings
     /// reload path. The previous profile stays active on any error.
     fn apply_profile(&mut self, name: &str) -> Result<(), String> {
+        let previous_style = self.controller.config().general.translation_style;
         self.controller
             .select_profile(name)
             .map_err(|error| error.to_string())?;
+        // `select_profile` mutates the controller before the reload comparison,
+        // so a style-only profile switch would otherwise keep the old prompt in
+        // the running translator while the pipeline uses the new cache key.
+        if self.controller.config().general.translation_style != previous_style {
+            self.translation = None;
+            self.translation_loading = false;
+            self.translation_failed = false;
+        }
         self.on_settings_changed();
         self.refresh_tray_profiles();
         Ok(())
@@ -495,6 +504,7 @@ impl Runtime {
                         PromptBuilder::new(
                             config.translation.openai.context_lines,
                             config.translation.openai.min_context_chars,
+                            config.general.translation_style,
                         ),
                     ));
                     let service = TranslationService::new(
@@ -730,6 +740,7 @@ impl Runtime {
             min_context_chars: config.translation.openai.min_context_chars,
             target_language: config.general.target_language.clone(),
             game_notes: config.general.game_notes.clone(),
+            translation_style: config.general.translation_style,
             provider: config.translation.openai.provider_id(),
             model: config.translation.openai.model.clone(),
             advance_mode: config.dialogue.advance_mode,
@@ -1106,8 +1117,8 @@ impl Runtime {
             || old.ocr.confidence != new.ocr.confidence
             || old.ocr.min_chars != new.ocr.min_chars
             || old.ocr.threads != new.ocr.threads;
-        let translation_changed = old.translation.openai.base_url
-            != new.translation.openai.base_url
+        let translation_changed = old.general.translation_style != new.general.translation_style
+            || old.translation.openai.base_url != new.translation.openai.base_url
             || old.translation.openai.preset != new.translation.openai.preset
             || old.translation.openai.model != new.translation.openai.model
             || old.translation.openai.timeout_ms != new.translation.openai.timeout_ms
@@ -1403,7 +1414,7 @@ mod tests {
     use async_trait::async_trait;
     use overglot_core::{
         Frame, Language, OcrOutcome, OverlayError, OverlayHandle, PanelContent, PanelEntry, Region,
-        TranslationError, TranslationRequest, Translator,
+        TranslationError, TranslationRequest, TranslationStyle, Translator,
     };
     use overglot_overlay::picker::PickerError;
     use overglot_settings::DEFAULT_PROFILE_SLUG;
@@ -1604,6 +1615,57 @@ mod tests {
             .update(|config| config.pipeline.min_text_chars = 7)
             .unwrap();
         assert_eq!(runtime.pipeline_config().min_text_chars, 7);
+    }
+
+    #[test]
+    fn switching_to_a_profile_with_a_different_style_reloads_translation() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.controller.create_profile("Game B").unwrap();
+        runtime
+            .controller
+            .update(|config| config.general.translation_style = TranslationStyle::Military)
+            .unwrap();
+        assert!(runtime.translation.is_some());
+
+        runtime.apply_profile("default").unwrap();
+
+        assert_eq!(
+            runtime.pipeline_config().translation_style,
+            TranslationStyle::Neutral
+        );
+        assert!(
+            runtime.translation.is_none(),
+            "a profile switch that changes the style must reload the translation client"
+        );
+    }
+
+    #[test]
+    fn a_style_change_reloads_translation_and_reaches_pipeline_config() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert_eq!(
+            runtime.pipeline_config().translation_style,
+            TranslationStyle::Neutral
+        );
+        assert!(runtime.translation.is_some());
+
+        // Simulate the settings window writing the profile while the runtime
+        // still holds the previous in-memory configuration.
+        let path = runtime.controller.path().to_path_buf();
+        let mut external = SettingsController::load(&path);
+        external
+            .update(|config| config.general.translation_style = TranslationStyle::Military)
+            .unwrap();
+
+        runtime.on_settings_changed();
+
+        assert_eq!(
+            runtime.pipeline_config().translation_style,
+            TranslationStyle::Military
+        );
+        assert!(
+            runtime.translation.is_none(),
+            "a style change is part of the prompt and must reload the translation client"
+        );
     }
 
     #[test]

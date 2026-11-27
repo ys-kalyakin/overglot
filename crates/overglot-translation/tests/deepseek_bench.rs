@@ -6,7 +6,9 @@
 
 use std::time::{Duration, Instant};
 
-use overglot_core::{Language, SecretString, TranslationContext, TranslationRequest};
+use overglot_core::{
+    Language, SecretString, TranslationContext, TranslationRequest, TranslationStyle,
+};
 use overglot_translation::client::{OpenAiClient, OpenAiClientConfig};
 use overglot_translation::credentials::resolve_api_key;
 use overglot_translation::prompt::PromptBuilder;
@@ -76,7 +78,7 @@ async fn benchmark_deepseek_with_and_without_context() {
     .expect("client");
     client.warmup().await.expect("warmup");
 
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let lines = lines();
     let modes = [("no-context", false), ("with-context", true)];
     let repeats = 3;

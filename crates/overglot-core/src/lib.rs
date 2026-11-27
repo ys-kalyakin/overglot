@@ -31,7 +31,7 @@ pub use secret::{RedactingWriter, RedactionRegistry, SecretString};
 pub use status::{Stage, StatusEvent};
 pub use translation::{
     ContextLine, TranslationContext, TranslationDeltaSink, TranslationError, TranslationRequest,
-    Translator,
+    TranslationStyle, TranslationStyleError, Translator,
 };
 
 /// The version reported by the application and its crates.

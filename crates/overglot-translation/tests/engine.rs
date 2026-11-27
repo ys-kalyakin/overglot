@@ -8,7 +8,8 @@ use std::{
 
 use async_trait::async_trait;
 use overglot_core::{
-    Language, TranslationContext, TranslationError, TranslationRequest, Translator,
+    Language, TranslationContext, TranslationError, TranslationRequest, TranslationStyle,
+    Translator,
 };
 use overglot_translation::cache::{PersistentCacheConfig, TranslationCache, cache_key};
 use overglot_translation::engine::{TranslationEngine, TranslationOutcome};
@@ -46,7 +47,7 @@ async fn cache_hit_does_not_call_the_translator_again() {
         response: "Привет",
     });
     let mut engine = TranslationEngine::new(translator, 8);
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let req = request("こんにちは");
     let key = cache_key(&req, Language::Ja, "deepseek", "deepseek-flash", &prompt);
 
@@ -70,7 +71,7 @@ async fn a_persistent_cache_hit_does_not_call_the_translator() {
         max_entries: 100,
         max_bytes: 1024 * 1024,
     };
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let req = request("こんにちは");
     let key = cache_key(&req, Language::Ja, "deepseek", "deepseek-flash", &prompt);
 
@@ -105,7 +106,7 @@ async fn dropping_a_translation_future_prevents_stale_caching() {
         response: "старый",
     });
     let mut engine = TranslationEngine::new(translator, 8);
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
 
     let first = request("первая строка");
     let first_key = cache_key(&first, Language::En, "deepseek", "deepseek-flash", &prompt);
@@ -135,7 +136,7 @@ async fn engine_cleans_provider_output_before_caching() {
         response: "```\nTranslation: \"Привет\"\n```",
     });
     let mut engine = TranslationEngine::new(translator, 8);
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let req = request("こんにちは");
     let key = cache_key(&req, Language::Ja, "deepseek", "deepseek-flash", &prompt);
     assert_eq!(

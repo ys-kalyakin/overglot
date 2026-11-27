@@ -1,7 +1,9 @@
 use std::fs;
 
-use overglot_core::{AdvanceMode, Region, SourceLanguage};
-use overglot_settings::{ConfigError, DEFAULT_PROFILE_SLUG, SettingsController, SettingsDraft};
+use overglot_core::{AdvanceMode, Region, SourceLanguage, TranslationStyle};
+use overglot_settings::{
+    ConfigError, DEFAULT_PROFILE_SLUG, Profile, SettingsController, SettingsDraft,
+};
 
 fn controller() -> (tempfile::TempDir, SettingsController) {
     let dir = tempfile::tempdir().unwrap();
@@ -77,6 +79,7 @@ fn update_splits_profile_and_global_fields() {
         .update(|config| {
             config.general.target_language = "en".into();
             config.general.game_notes = "game-specific".into();
+            config.general.translation_style = TranslationStyle::Gangster;
             config.capture.fps = 7;
         })
         .unwrap();
@@ -85,9 +88,11 @@ fn update_splits_profile_and_global_fields() {
     let global_text = fs::read_to_string(controller.path()).unwrap();
     assert!(profile_text.contains("target_language = \"en\""));
     assert!(profile_text.contains("game-specific"));
+    assert!(profile_text.contains("translation_style = \"gangster\""));
     assert!(global_text.contains("fps = 7"));
     // The global document keeps its own values as defaults for new profiles.
     assert!(global_text.contains("target_language = \"ru\""));
+    assert!(global_text.contains("translation_style = \"neutral\""));
     assert!(!global_text.contains("game-specific"));
 }
 
@@ -134,6 +139,7 @@ fn selecting_a_profile_restores_it_after_restart() {
     controller
         .update(|config| {
             config.general.target_language = "en".into();
+            config.general.translation_style = TranslationStyle::Fantasy;
             config.dialogue.advance_mode = AdvanceMode::Manual;
         })
         .unwrap();
@@ -141,6 +147,10 @@ fn selecting_a_profile_restores_it_after_restart() {
     let reloaded = SettingsController::load(controller.path());
     assert_eq!(reloaded.active_profile_slug(), slug);
     assert_eq!(reloaded.config().general.target_language, "en");
+    assert_eq!(
+        reloaded.config().general.translation_style,
+        TranslationStyle::Fantasy
+    );
     assert_eq!(reloaded.config().dialogue.advance_mode, AdvanceMode::Manual);
 }
 
@@ -166,7 +176,74 @@ fn new_profiles_start_with_unconfirmed_setup_and_global_defaults() {
         "a new profile must use the global default, not the previous profile"
     );
     assert_eq!(controller.config().general.game_notes, "");
+    assert_eq!(
+        controller.config().general.translation_style,
+        TranslationStyle::Neutral,
+        "a new profile must use the global default style"
+    );
     assert_eq!(controller.config().region, Region::default());
+}
+
+#[test]
+fn new_profiles_inherit_the_global_translation_style() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        r#"
+version = 2
+
+[general]
+translation_style = "military"
+"#,
+    )
+    .unwrap();
+
+    let mut controller = SettingsController::load(&path);
+    assert_eq!(
+        controller.config().general.translation_style,
+        TranslationStyle::Military
+    );
+    controller.create_profile("Game B").unwrap();
+    assert_eq!(
+        controller.config().general.translation_style,
+        TranslationStyle::Military
+    );
+}
+
+#[test]
+fn profile_translation_style_parses_and_falls_back_to_neutral() {
+    let (profile, warnings) = Profile::parse_str(
+        r#"
+name = "Game B"
+[general]
+translation_style = "anime"
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(profile.general.translation_style, TranslationStyle::Anime);
+
+    let (missing, warnings) = Profile::parse_str("name = \"Game C\"\n").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(missing.general.translation_style, TranslationStyle::Neutral);
+
+    let (invalid, warnings) = Profile::parse_str(
+        r#"
+name = "Game D"
+[general]
+translation_style = "pirate"
+"#,
+    )
+    .unwrap();
+    assert_eq!(invalid.general.translation_style, TranslationStyle::Neutral);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("profile.general.translation_style")),
+        "{warnings:?}"
+    );
 }
 
 #[test]

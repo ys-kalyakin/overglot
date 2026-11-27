@@ -4,7 +4,7 @@ use overglot_app::pipeline::state::{
 };
 use overglot_core::{
     AdvanceMode, Frame, Language, OcrError, OcrOutcome, OverlayStyle, PanelContent,
-    PlaceholderMode, Region, Stage, StatusEvent, TranslationError,
+    PlaceholderMode, Region, Stage, StatusEvent, TranslationError, TranslationStyle,
 };
 use overglot_overlay::layout::{PanelLayout, render_panel};
 use overglot_translation::cache::{CacheKey, PersistentCacheConfig, TranslationCache};
@@ -20,6 +20,7 @@ fn config() -> PipelineConfig {
         min_context_chars: 20,
         target_language: "ru".into(),
         game_notes: String::new(),
+        translation_style: TranslationStyle::Neutral,
         provider: "deepseek".into(),
         model: "deepseek-flash".into(),
         advance_mode: AdvanceMode::Auto,
@@ -1324,6 +1325,49 @@ fn settings_change_updates_the_next_request() {
         .expect("a fresh translation request");
     assert_eq!(request.context().target_language(), "en");
     assert_eq!(request.context().game_notes(), "GTA: San Andreas glossary");
+}
+
+#[test]
+fn a_style_change_creates_a_new_cache_identity_and_request() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    let neutral_key = actions
+        .iter()
+        .find_map(|action| match action {
+            PipelineAction::Translate { key, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .expect("the neutral request carries a cache key");
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+
+    let mut updated = config();
+    updated.translation_style = TranslationStyle::Gangster;
+    let actions = h.settings(updated);
+    assert!(has_hide(&actions));
+    assert_eq!(
+        h.pipeline.config().translation_style,
+        TranslationStyle::Gangster
+    );
+
+    h.frame(2);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(
+        translate_actions(&actions),
+        1,
+        "the neutral cache entry must not match the new style"
+    );
+    let gangster_key = actions
+        .iter()
+        .find_map(|action| match action {
+            PipelineAction::Translate { key, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .expect("the styled request carries a cache key");
+    assert_ne!(neutral_key, gangster_key);
 }
 
 #[test]

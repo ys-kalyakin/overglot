@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use overglot_core::{Language, TranslationContext, TranslationRequest};
+use overglot_core::{Language, TranslationContext, TranslationRequest, TranslationStyle};
 use overglot_translation::{
     client::{OpenAiClient, OpenAiClientConfig, OpenAiPreset},
     credentials::resolve_api_key,
@@ -73,7 +73,7 @@ async fn measure_streaming_ttft_and_total_latency() {
     .expect("client");
     client.warmup().await.expect("warmup");
 
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let mut ttft_samples = Vec::new();
     let mut total_samples = Vec::new();
 

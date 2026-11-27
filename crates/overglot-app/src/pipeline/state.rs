@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use overglot_core::{
     AdvanceMode, ContextLine, Frame, Language, OcrError, OcrOutcome, PanelContent, PanelEntry,
     PlaceholderMode, Region, Stage, StatusEvent, TranslationContext, TranslationError,
-    TranslationRequest,
+    TranslationRequest, TranslationStyle,
 };
 use overglot_translation::cache::{CacheKey, TranslationCache, cache_key};
 use overglot_translation::prompt::PromptBuilder;
@@ -30,6 +30,7 @@ pub struct PipelineConfig {
     pub min_context_chars: usize,
     pub target_language: String,
     pub game_notes: String,
+    pub translation_style: TranslationStyle,
     pub provider: String,
     pub model: String,
     pub advance_mode: AdvanceMode,
@@ -53,6 +54,7 @@ impl Default for PipelineConfig {
             min_context_chars: 20,
             target_language: "ru".to_owned(),
             game_notes: String::new(),
+            translation_style: TranslationStyle::Neutral,
             provider: "deepseek".to_owned(),
             model: "deepseek-flash".to_owned(),
             advance_mode: AdvanceMode::Auto,
@@ -251,7 +253,11 @@ impl Pipeline {
     }
 
     pub fn with_cache(config: PipelineConfig, cache: TranslationCache) -> Self {
-        let prompt = PromptBuilder::new(config.context_lines, config.min_context_chars);
+        let prompt = PromptBuilder::new(
+            config.context_lines,
+            config.min_context_chars,
+            config.translation_style,
+        );
         Self {
             config,
             prompt,
@@ -1164,7 +1170,11 @@ impl Pipeline {
         // so switching back to a previous profile can reuse them; the journal
         // has its own LRU bounds. The dialogue session itself still resets.
         self.config = config;
-        self.prompt = PromptBuilder::new(self.config.context_lines, self.config.min_context_chars);
+        self.prompt = PromptBuilder::new(
+            self.config.context_lines,
+            self.config.min_context_chars,
+            self.config.translation_style,
+        );
         self.region_changed(actions);
     }
 

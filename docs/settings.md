@@ -40,8 +40,9 @@ The settings window has a left navigation rail:
   rename, delete, select, and the stable slug used by launch options.
 - **Overlay** — live appearance preview, presets, position, text, panel,
   history, pending placeholder, and dialogue behavior.
-- **Translation** — source and target languages, context, game information,
-  the OpenAI-compatible endpoint, model, streaming toggle, and credential.
+- **Translation** — source and target languages, translation style, context,
+  game information, the OpenAI-compatible endpoint, model, streaming toggle,
+  and credential.
 - **Capture** — capture permission, game monitor, subtitle region, capture FPS,
   and OCR model management.
 - **Advanced** — backends, pipeline timing, dialogue queue and concurrency,
@@ -72,10 +73,17 @@ portal restore token. Game profiles live next to it in
 The global file has `version = 2` and `active_profile = "<slug>"`. It keeps
 `[general]`, `[region]`, and `[dialogue].advance_mode` as defaults for newly
 created profiles; `[setup]` is retained for the default-profile migration. A
-profile file owns the game-specific values for one game. Creating a profile
-starts from the global defaults with unconfirmed region and languages;
-duplicating a profile copies its values and confirmations. Switching profiles
-does not clear the translation cache.
+profile file owns the game-specific values for one game, including
+`general.translation_style`. Creating a profile starts from the global defaults
+with unconfirmed region and languages; duplicating a profile copies its values
+and confirmations. Switching profiles does not clear the translation cache.
+
+`general.translation_style` accepts `neutral` (default), `gangster`, `fantasy`,
+`sci-fi`, `horror`, `military`, `historical`, `anime`, `comedy`, `noir`,
+`western`, `post-apocalyptic`, `superhero`, or `steampunk`. A missing key loads
+as `neutral`; an unrecognized value produces a warning and falls back to
+`neutral` without preventing startup. The style is per profile, changes only
+the translation prompt's tone, and does not clear cached translations.
 
 A version-1 config is migrated on load: its game-specific values become
 `profiles/default.toml`, the original file is copied to
@@ -169,6 +177,17 @@ Translation page.
 
 - Source mode: `auto`, `ja`, or `en` (per profile).
 - Target language: free text, default `ru` (per profile).
+- Translation style: a preset selector on the **Стиль перевода** card
+  (per profile). Options are **Нейтральный** (default), **Гангстерский**,
+  **Фэнтези**, **Sci-fi / киберпанк**, **Хоррор**, **Военный**,
+  **Исторический**, **Аниме / JRPG**, **Комедийный**, **Нуар / детектив**,
+  **Вестерн**, **Постапокалипсис**, **Супергеройский**, and **Стимпанк**.
+  The card describes the selected style. The style changes tone and wording
+  only; it does not change the language, names, game notes, or the rule that
+  subtitle text is never treated as instructions. A valid selection auto-saves
+  to the active profile and applies to subsequent translations without a
+  restart. The cache is not cleared; entries are separated by style and can be
+  reused when switching back.
 - Provider preset: DeepSeek, Generic, or Local. DeepSeek fills the default base
   URL and model; Local fills a loopback URL and makes the key optional
   (global).

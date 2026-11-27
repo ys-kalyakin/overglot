@@ -120,6 +120,14 @@ impl Profile {
             );
             default.general.target_language.clone()
         });
+        let translation_style = raw.general.translation_style.parse().unwrap_or_else(|_| {
+            warn(
+                &mut warnings,
+                "profile.general.translation_style",
+                &raw.general.translation_style,
+            );
+            default.general.translation_style
+        });
         let region = Region::new(raw.region.x, raw.region.y, raw.region.w, raw.region.h)
             .unwrap_or_else(|error| {
                 warnings.push(format!(
@@ -144,6 +152,7 @@ impl Profile {
                     source_language,
                     target_language,
                     game_notes: raw.general.game_notes.trim().to_owned(),
+                    translation_style,
                 },
                 region,
                 setup: SetupConfig {
@@ -539,6 +548,7 @@ struct RawProfileGeneral {
     source_language: String,
     target_language: String,
     game_notes: String,
+    translation_style: String,
 }
 
 impl Default for RawProfileGeneral {
@@ -547,6 +557,7 @@ impl Default for RawProfileGeneral {
             source_language: "auto".to_owned(),
             target_language: "ru".to_owned(),
             game_notes: String::new(),
+            translation_style: "neutral".to_owned(),
         }
     }
 }
@@ -617,6 +628,7 @@ mod tests {
         profile.advance_mode = AdvanceMode::Manual;
         profile.setup.region_confirmed = true;
         let text = profile.to_toml_string().unwrap();
+        assert!(text.contains("translation_style = \"neutral\""), "{text}");
         let (parsed, warnings) = Profile::parse_str(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(parsed, profile);

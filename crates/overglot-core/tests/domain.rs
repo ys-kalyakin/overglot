@@ -5,7 +5,8 @@ use overglot_core::{
     FrameError, FrameSource, GeometryError, Language, OcrEngine, OcrError, OcrOutcome, OutputInfo,
     OverlayBackend, OverlayError, OverlayHandle, OverlayPlacement, OverlayRequest, OverlayStyle,
     PanelContent, PanelEntry, PanelEntryKind, PixelRect, Region, Rgba, SourceLanguage, Stage,
-    StatusEvent, TranslationContext, TranslationError, TranslationRequest, Translator,
+    StatusEvent, TranslationContext, TranslationError, TranslationRequest, TranslationStyle,
+    Translator,
 };
 
 #[test]
@@ -444,6 +445,28 @@ fn panel_content_orders_entries_and_stays_object_safe() {
     assert_eq!(panel.current().unwrap().text(), "new");
     assert_eq!(panel.entries()[0].kind(), PanelEntryKind::Previous);
     assert!(PanelEntry::pending("source").is_placeholder());
+}
+
+#[test]
+fn translation_styles_have_stable_ids_and_roundtrip() {
+    assert_eq!(TranslationStyle::default(), TranslationStyle::Neutral);
+    assert_eq!(TranslationStyle::ALL.len(), 14);
+    for style in TranslationStyle::ALL {
+        assert_eq!(style.as_str().parse::<TranslationStyle>(), Ok(style));
+        assert_eq!(style.to_string(), style.as_str());
+    }
+    assert_eq!(TranslationStyle::SciFi.as_str(), "sci-fi");
+    assert_eq!(
+        TranslationStyle::PostApocalyptic.as_str(),
+        "post-apocalyptic"
+    );
+}
+
+#[test]
+fn translation_style_rejects_unknown_ids() {
+    assert!("pirate".parse::<TranslationStyle>().is_err());
+    assert!("".parse::<TranslationStyle>().is_err());
+    assert!("Neutral".parse::<TranslationStyle>().is_err());
 }
 
 #[test]

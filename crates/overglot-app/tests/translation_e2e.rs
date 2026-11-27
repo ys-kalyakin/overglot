@@ -6,6 +6,7 @@ use overglot_app::{
 };
 use overglot_core::{
     AdvanceMode, Frame, Language, OcrOutcome, PanelContent, PlaceholderMode, TranslationRequest,
+    TranslationStyle,
 };
 use overglot_translation::{
     cache::{PersistentCacheConfig, TranslationCache},
@@ -29,6 +30,7 @@ fn config() -> PipelineConfig {
         min_context_chars: 20,
         target_language: "ru".into(),
         game_notes: String::new(),
+        translation_style: TranslationStyle::Neutral,
         provider: "openai:test".into(),
         model: "test-model".into(),
         advance_mode: AdvanceMode::Auto,
@@ -104,7 +106,10 @@ fn open_translator(server: &MockServer) -> Arc<OpenAiTranslator> {
         None,
     )
     .unwrap();
-    Arc::new(OpenAiTranslator::new(client, PromptBuilder::new(3, 20)))
+    Arc::new(OpenAiTranslator::new(
+        client,
+        PromptBuilder::new(3, 20, TranslationStyle::Neutral),
+    ))
 }
 
 #[test]
@@ -206,7 +211,7 @@ fn streaming_and_cache_work_end_to_end() {
         Language::Ja,
         "openai:test",
         "test-model",
-        &PromptBuilder::new(3, 20),
+        &PromptBuilder::new(3, 20, TranslationStyle::Neutral),
     );
     let mut cache = TranslationCache::open(&cache_path, PersistentCacheConfig::default());
     assert_eq!(cache.lookup(&key), Some("Привет"));

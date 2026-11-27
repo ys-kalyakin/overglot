@@ -7,23 +7,27 @@ Defines named per-game configuration overrides, their lifecycle, active selectio
 ## Requirements
 
 ### Requirement: Named per-game profiles
-The system SHALL maintain named profiles that override a fixed set of game-specific settings — subtitle region, source-language mode, target language, game information, and dialogue advance mode — on top of global settings. Provider, credential, OCR models and tuning, capture backend and output, pipeline timing, and overlay appearance SHALL remain global.
+The system SHALL maintain named profiles that override a fixed set of game-specific settings — subtitle region, source-language mode, target language, game information, dialogue advance mode, and translation style — on top of global settings. Provider, credential, OCR models and tuning, capture backend and output, pipeline timing, and overlay appearance SHALL remain global.
 
 #### Scenario: Create a profile
 - **WHEN** the user creates a profile named `Elden Ring`
 - **THEN** the profile becomes selectable, uses the global defaults for its overrides, and starts with an unconfirmed region and language pair
 
 #### Scenario: Apply overrides
-- **WHEN** the active profile sets Japanese-to-Russian, a subtitle region, game notes, and manual advance mode
+- **WHEN** the active profile sets Japanese-to-Russian, a subtitle region, game notes, manual advance mode, and the `fantasy` translation style
 - **THEN** the effective configuration uses those values while the global provider, OCR, capture, timing, and overlay settings stay unchanged
 
 #### Scenario: Global settings are shared
 - **WHEN** the user changes the provider or credential while one profile is active
 - **THEN** the change applies to every profile and does not create a per-profile copy
 
+#### Scenario: Different styles per profile
+- **WHEN** profile A selects `gangster` and profile B selects `military`
+- **THEN** each profile keeps its own style and switching between them changes the style used for subsequent translations
+
 #### Scenario: New profile starts from defaults
 - **WHEN** the user creates a profile without duplicating another
-- **THEN** it does not inherit the previous profile's game information, language pair, or region confirmation
+- **THEN** it does not inherit the previous profile's game information, language pair, translation style, or region confirmation
 
 ### Requirement: Profile lifecycle
 The system SHALL let the user create, duplicate, rename, delete, and select profiles. Duplicating SHALL copy the source profile's overrides and setup confirmations. Renaming SHALL preserve the profile's overrides, confirmations, and active selection. The `default` profile SHALL NOT be deletable; deleting the active profile SHALL select `default`.
@@ -53,11 +57,11 @@ The system SHALL persist profiles as owner-only TOML files under the XDG configu
 
 #### Scenario: Restart restores the active profile
 - **WHEN** the application restarts after selecting a profile
-- **THEN** that profile is active and its region, languages, game information, and advance mode are restored
+- **THEN** that profile is active and its region, languages, game information, advance mode, and translation style are restored
 
 #### Scenario: Migrate a version-1 configuration
 - **WHEN** the application loads a configuration written before profiles existed
-- **THEN** its region, languages, game information, advance mode, and setup confirmations become the `default` profile, and the global settings are preserved
+- **THEN** its region, languages, game information, advance mode, and setup confirmations become the `default` profile with the `neutral` translation style, and the global settings are preserved
 
 #### Scenario: Corrupt active profile at startup
 - **WHEN** the active profile cannot be read or parsed at startup
@@ -95,14 +99,14 @@ Selecting a profile SHALL apply its overrides through the running instance witho
 
 #### Scenario: Switch while running
 - **WHEN** the user selects profile B while profile A is translating a line
-- **THEN** the pipeline resets, B's region, languages, game information, and advance mode apply, and the application does not restart
+- **THEN** the pipeline resets, B's region, languages, game information, advance mode, and translation style apply, and the application does not restart
 
 #### Scenario: In-flight result from the previous profile
 - **WHEN** a translation requested under profile A arrives after switching to profile B
 - **THEN** the result is discarded and is not displayed
 
 #### Scenario: Cache survives the switch
-- **WHEN** the user switches from A to B and later back to A and recognizes a line with the same context
+- **WHEN** the user switches from A to B and later back to A and recognizes a line with the same context and style
 - **THEN** the earlier translation is reused without a provider request
 
 #### Scenario: Invalid profile at runtime

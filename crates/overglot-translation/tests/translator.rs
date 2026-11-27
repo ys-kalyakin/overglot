@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use overglot_core::{
-    ContextLine, SecretString, TranslationContext, TranslationRequest, Translator,
+    ContextLine, SecretString, TranslationContext, TranslationRequest, TranslationStyle, Translator,
 };
 use overglot_translation::client::{OpenAiClient, OpenAiClientConfig};
 use overglot_translation::prompt::PromptBuilder;
@@ -41,7 +41,8 @@ async fn translator_streams_ordered_deltas_when_enabled() {
         Some(SecretString::new("sk-test")),
     )
     .unwrap();
-    let translator = OpenAiTranslator::new(client, PromptBuilder::new(3, 20));
+    let translator =
+        OpenAiTranslator::new(client, PromptBuilder::new(3, 20, TranslationStyle::Neutral));
     let request = TranslationRequest::new(
         "こんにちは",
         TranslationContext::new(Vec::new(), "", "ru").unwrap(),
@@ -82,7 +83,8 @@ async fn translator_sends_context_and_returns_the_text() {
         Some(SecretString::new("sk-test")),
     )
     .unwrap();
-    let translator = OpenAiTranslator::new(client, PromptBuilder::new(3, 20));
+    let translator =
+        OpenAiTranslator::new(client, PromptBuilder::new(3, 20, TranslationStyle::Neutral));
 
     let context = TranslationContext::new(
         vec![

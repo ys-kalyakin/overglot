@@ -1,4 +1,6 @@
-use overglot_core::{ContextLine, Language, TranslationContext, TranslationRequest};
+use overglot_core::{
+    ContextLine, Language, TranslationContext, TranslationRequest, TranslationStyle,
+};
 use overglot_translation::cache::{CacheKey, PersistentCacheConfig, TranslationCache, cache_key};
 use overglot_translation::prompt::PromptBuilder;
 
@@ -25,7 +27,7 @@ fn key(
 
 #[test]
 fn cache_hits_and_misses() {
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let mut cache = TranslationCache::new(16);
     let req = request("こんにちは", vec![], "", "ru");
     let cache_key_value = key(&req, &prompt);
@@ -40,7 +42,7 @@ fn cache_hits_and_misses() {
 
 #[test]
 fn cache_key_round_trip_and_fingerprint() {
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let key = key(&request("こんにちは", vec![], "", "ru"), &prompt);
 
     let serialized = serde_json::to_string(&key).expect("cache key serializes");
@@ -63,7 +65,7 @@ fn persistent_cache_defaults_match_the_design() {
 
 #[test]
 fn normalized_text_shares_a_key() {
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let plain = request("ABC", vec![], "", "ru");
     let full_width = request("ＡＢＣ", vec![], "", "ru");
     let spaced = request("  ABC  ", vec![], "", "ru");
@@ -73,7 +75,7 @@ fn normalized_text_shares_a_key() {
 
 #[test]
 fn context_change_invalidates_the_key() {
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let without = request("こんにちは", vec![], "", "ru");
     let with = request(
         "こんにちは",
@@ -92,7 +94,7 @@ fn context_change_invalidates_the_key() {
 
 #[test]
 fn game_notes_target_language_provider_and_model_invalidate_the_key() {
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let base = request("こんにちは", vec![], "", "ru");
     let notes = request("こんにちは", vec![], "Glossary: 魔晄 = mako", "ru");
     let target = request("こんにちは", vec![], "", "de");
@@ -108,14 +110,45 @@ fn game_notes_target_language_provider_and_model_invalidate_the_key() {
 #[test]
 fn prompt_options_change_invalidates_the_key() {
     let req = request("こんにちは", vec![], "", "ru");
-    let narrow = PromptBuilder::new(1, 20);
-    let wide = PromptBuilder::new(3, 20);
+    let narrow = PromptBuilder::new(1, 20, TranslationStyle::Neutral);
+    let wide = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     assert_ne!(key(&req, &narrow), key(&req, &wide));
 }
 
 #[test]
+fn styles_have_separate_keys_and_keep_both_entries_in_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("translations.jsonl");
+    let req = request("こんにちは", vec![], "", "ru");
+    let neutral = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let gangster = PromptBuilder::new(3, 20, TranslationStyle::Gangster);
+
+    let neutral_key = key(&req, &neutral);
+    let gangster_key = key(&req, &gangster);
+    assert_ne!(neutral_key, gangster_key);
+    assert_eq!(neutral_key, key(&req, &neutral), "the same style is stable");
+
+    {
+        let mut cache = TranslationCache::open(&path, PersistentCacheConfig::default());
+        cache.store_at(neutral_key.clone(), "Привет".into(), 10);
+        cache.store_at(gangster_key.clone(), "Здарова".into(), 20);
+        cache.flush();
+        assert_eq!(cache.persistent_len(), 2);
+    }
+
+    let mut reopened = TranslationCache::open(&path, PersistentCacheConfig::default());
+    assert_eq!(reopened.lookup_at(&neutral_key, 30), Some("Привет"));
+    assert_eq!(reopened.lookup_at(&gangster_key, 40), Some("Здарова"));
+    assert_eq!(
+        reopened.persistent_len(),
+        2,
+        "a style change must not clear or rewrite the journal"
+    );
+}
+
+#[test]
 fn late_results_are_not_cached() {
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let mut cache = TranslationCache::new(16);
     let req = request("こんにちは", vec![], "", "ru");
     let cache_key_value = key(&req, &prompt);
@@ -129,7 +162,7 @@ fn late_results_are_not_cached() {
 
 #[test]
 fn clear_removes_everything() {
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let mut cache = TranslationCache::new(16);
     cache.store(
         key(&request("こんにちは", vec![], "", "ru"), &prompt),
@@ -142,7 +175,7 @@ fn clear_removes_everything() {
 
 #[test]
 fn hits_refresh_hot_lru_order() {
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let mut cache = TranslationCache::new(2);
     let first = key(&request("first text", vec![], "", "ru"), &prompt);
     let second = key(&request("second text", vec![], "", "ru"), &prompt);
@@ -161,7 +194,7 @@ fn hits_refresh_hot_lru_order() {
 
 #[test]
 fn capacity_evicts_the_oldest_entry() {
-    let prompt = PromptBuilder::new(3, 20);
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let mut cache = TranslationCache::new(2);
     let first = key(&request("first text", vec![], "", "ru"), &prompt);
     let second = key(&request("second text", vec![], "", "ru"), &prompt);

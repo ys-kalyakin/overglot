@@ -6,7 +6,7 @@ use std::{
 
 use overglot_core::{
     AdvanceMode, GeometryError, OverlayPlacement, OverlayStyle, PlaceholderMode, Region, Rgba,
-    SecretString, SourceLanguage,
+    SecretString, SourceLanguage, TranslationStyle,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -69,6 +69,7 @@ pub struct GeneralConfig {
     pub source_language: SourceLanguage,
     pub target_language: String,
     pub game_notes: String,
+    pub translation_style: TranslationStyle,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -226,6 +227,7 @@ impl Default for GeneralConfig {
             source_language: SourceLanguage::Auto,
             target_language: "ru".to_owned(),
             game_notes: String::new(),
+            translation_style: TranslationStyle::Neutral,
         }
     }
 }
@@ -311,6 +313,14 @@ impl Config {
                 &raw.general.target_language,
             );
             default.general.target_language.clone()
+        });
+        let translation_style = raw.general.translation_style.parse().unwrap_or_else(|_| {
+            warn(
+                &mut warnings,
+                "translation_style",
+                &raw.general.translation_style,
+            );
+            default.general.translation_style
         });
 
         let backend = match raw.capture.backend.as_str() {
@@ -669,6 +679,7 @@ impl Config {
                 source_language,
                 target_language,
                 game_notes: raw.general.game_notes.trim().to_owned(),
+                translation_style,
             },
             capture: CaptureConfig {
                 backend,
@@ -1067,6 +1078,7 @@ struct RawGeneral {
     source_language: String,
     target_language: String,
     game_notes: String,
+    translation_style: String,
 }
 
 impl Default for RawGeneral {
@@ -1075,6 +1087,7 @@ impl Default for RawGeneral {
             source_language: "auto".into(),
             target_language: "ru".into(),
             game_notes: String::new(),
+            translation_style: "neutral".into(),
         }
     }
 }
