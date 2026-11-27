@@ -650,7 +650,10 @@ mod tests {
 
     #[test]
     fn scaled_style_scales_layout_units() {
-        let style = OverlayStyle::default();
+        let style = OverlayStyle {
+            font_family: Some("Noto Sans".into()),
+            ..OverlayStyle::default()
+        };
         let scaled = scaled_style(&style, 2.0);
         assert_eq!(scaled.font_size, style.font_size * 2.0);
         assert_eq!(scaled.padding, style.padding * 2.0);
@@ -658,6 +661,7 @@ mod tests {
         assert_eq!(scaled.max_width_px, style.max_width_px * 2);
         assert_eq!(scaled.placement, style.placement);
         assert_eq!(scaled.gap_px, style.gap_px);
+        assert_eq!(scaled.font_family, style.font_family);
     }
 
     #[test]

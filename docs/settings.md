@@ -15,6 +15,13 @@ command exits. A standalone `overglot settings` opens its own window when no
 instance is running; a standalone `overglot pick-region` opens the picker
 itself.
 
+The running instance opens settings as a separate process and applies saved
+changes through the control socket. Closing that window ends only the settings
+process: capture, translation, the overlay, and the tray keep running. Opening
+settings again starts a fresh window, so it can be closed and reopened as often
+as needed without restarting the application. A standalone `overglot settings`
+window exits when closed and is not tied to a running instance.
+
 First launch opens settings automatically on the Setup page because the setup
 checklist is incomplete. The pipeline stays idle until every required item is
 complete.
@@ -40,6 +47,12 @@ On wide windows the Overlay page uses two columns: a preview on the left and a
 scrollable inspector on the right. On narrow windows the inspector moves below
 the preview and the page scrolls as one column. The setup entry disappears once
 setup is complete; Overview then reports that setup is complete.
+
+The window opens at 1280×860 logical pixels and can be resized down to 860×620.
+Vertical scrollbars reserve their own layout space instead of floating over the
+content, so right-aligned numeric readouts stay fully visible and keep a clear
+gap to the bar. The pages keep the enlarged base type scale at every supported
+window size.
 
 ## Config file
 
@@ -158,9 +171,16 @@ capture permission, a region, or a running pipeline exists.
   value switches the indicator to **Custom**.
 - Controls are grouped into Position, Text, Panel, History, Pending, and
   Behavior. The **Сброс** card resets each group or the whole Overlay page.
+- The Text group includes a **Шрифт** picker with a **Поиск шрифта** field.
+  **Системный** uses the system sans-serif default; any installed family can
+  be selected. A saved family that is no longer installed stays visible with a
+  fallback warning until another family or the system default is chosen.
+- Font presets preserve the selected family. Resetting the Text group or the
+  whole Overlay page restores the system default.
 - All values map to the existing `overlay.*` keys plus
-  `dialogue.advance_mode` and `dialogue.min_visible_ms`. Changes reach the live
-  overlay after the normal auto-save.
+  `overlay.font_family`, `dialogue.advance_mode`, and
+  `dialogue.min_visible_ms`. Changes reach the live overlay after the normal
+  auto-save.
 
 ## Dialogue panel and pacing
 
@@ -292,8 +312,10 @@ masking, setup checklist transitions, model UI transitions, tray status/menu
 actions, and the control socket protocol/permissions. Settings tests also
 cover page availability and default pages, save-state derivation, error-field
 mapping, preview content and rendering, preset values and matching, group and
-section resets, preview placement/focus, opacity conversion, and manual-mode
-disabling. The KDE visual checks (tray menu, settings navigation, live preview,
-presets and resets, inline errors, narrow layout, live picker over a fullscreen
-game, focus return, credential masking, model download/remove, and a live
-overlay update after auto-save) are part of the end-to-end verification.
+section resets, preview placement/focus, opacity conversion, manual-mode
+disabling, the readable type scale, the reserved non-floating scrollbar, and the
+default/minimum window sizes. The KDE visual checks (tray menu, settings
+navigation, live preview, presets and resets, inline errors, narrow layout, live
+picker over a fullscreen game, focus return, credential masking, model
+download/remove, and a live overlay update after auto-save) are part of the
+end-to-end verification.

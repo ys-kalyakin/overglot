@@ -1,8 +1,9 @@
 use std::{
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender, TryRecvError},
+        mpsc::{self, Receiver, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -18,7 +19,10 @@ use overglot_overlay::{
     output::query_outputs,
     picker::{PickerOutcome, PickerSession},
 };
-use overglot_settings::{SettingsController, SettingsDraft, SetupFacts, resolve_credential};
+use overglot_settings::{
+    ControlClient, ControlCommand, SettingsController, SettingsDraft, SetupFacts,
+    resolve_credential,
+};
 
 use crate::{
     models::ModelUi,
@@ -41,6 +45,36 @@ pub enum UiCommand {
     Quit,
 }
 
+/// Sends settings-window intents to the running runtime over its control
+/// socket. The settings window is a separate process so closing it never
+/// stops capture, translation, the overlay, or the tray.
+pub struct CommandSink {
+    socket: PathBuf,
+}
+
+impl CommandSink {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    fn send(&self, command: UiCommand) {
+        let _ = ControlClient::send(&self.socket, control_command(command));
+    }
+}
+
+fn control_command(command: UiCommand) -> ControlCommand {
+    match command {
+        UiCommand::SettingsChanged => ControlCommand::SettingsChanged,
+        UiCommand::RequestCapture => ControlCommand::Capture,
+        UiCommand::Pause => ControlCommand::Pause,
+        UiCommand::Resume => ControlCommand::Resume,
+        UiCommand::PickRegion => ControlCommand::PickRegion,
+        UiCommand::Quit => ControlCommand::Quit,
+    }
+}
+
 enum ModelEvent {
     Progress {
         file: String,
@@ -53,10 +87,11 @@ enum ModelEvent {
 /// Shared handles the settings window observes and uses to steer the runtime.
 pub struct SettingsHandles {
     pub picker: SharedPickerUiState,
-    pub commands: Sender<UiCommand>,
+    pub commands: CommandSink,
     pub capture_granted: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
     pub controls_enabled: bool,
+    pub runtime_picker: bool,
     pub runtime_status: Arc<Mutex<String>>,
 }
 
@@ -166,6 +201,17 @@ pub(crate) fn save_state(draft: &SettingsDraft) -> SaveState {
     }
 }
 
+fn settings_viewport() -> egui::ViewportBuilder {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/overglot.png"))
+        .expect("embedded settings icon is a valid PNG");
+    egui::ViewportBuilder::default()
+        .with_inner_size(theme::DEFAULT_WINDOW_SIZE)
+        .with_min_inner_size(theme::MIN_WINDOW_SIZE)
+        .with_title("Overglot settings")
+        .with_app_id("overglot")
+        .with_icon(icon)
+}
+
 /// Opens the settings window on the calling thread. The runtime must keep the
 /// capture session and pipeline on their own threads; the UI observes picker
 /// status and sends commands through a channel.
@@ -174,10 +220,7 @@ pub fn run_settings(
     handles: SettingsHandles,
 ) -> eframe::Result<()> {
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 800.0])
-            .with_min_inner_size([760.0, 540.0])
-            .with_title("Overglot settings"),
+        viewport: settings_viewport(),
         ..Default::default()
     };
     // The runtime owns the main thread. Winit can run its event loop on the
@@ -207,12 +250,15 @@ struct SettingsApp {
     picker_revision: u64,
     picker_message: Option<String>,
     standalone_picker: Option<PickerSession>,
-    commands: Sender<UiCommand>,
+    commands: CommandSink,
     capture_granted: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     controls_enabled: bool,
+    runtime_picker: bool,
     runtime_status: Arc<Mutex<String>>,
     api_key_input: String,
+    font_families: &'static [String],
+    font_filter: String,
     model: ModelUi,
     manager: Option<Arc<ModelManager>>,
     model_events: Option<Receiver<ModelEvent>>,
@@ -252,8 +298,11 @@ impl SettingsApp {
             capture_granted: handles.capture_granted,
             paused: handles.paused,
             controls_enabled: handles.controls_enabled,
+            runtime_picker: handles.runtime_picker,
             runtime_status: handles.runtime_status,
             api_key_input: String::new(),
+            font_families: overglot_overlay::layout::font_families(),
+            font_filter: String::new(),
             model: ModelUi::new(),
             manager,
             model_events: None,
@@ -267,7 +316,7 @@ impl SettingsApp {
     }
 
     fn send(&self, command: UiCommand) {
-        let _ = self.commands.send(command);
+        self.commands.send(command);
     }
 
     fn runtime_status_text(&self) -> String {
@@ -401,7 +450,7 @@ impl SettingsApp {
     }
 
     fn picker_active(&self) -> bool {
-        self.standalone_picker.is_some() || (self.controls_enabled && self.picker_snapshot().active)
+        self.standalone_picker.is_some() || (self.runtime_picker && self.picker_snapshot().active)
     }
 
     fn picker_status(&self) -> Option<String> {
@@ -411,7 +460,7 @@ impl SettingsApp {
                 .clone()
                 .or_else(|| Some("Выделите область субтитров на игровом экране".into()));
         }
-        if self.controls_enabled {
+        if self.runtime_picker {
             let snapshot = self.picker_snapshot();
             snapshot.status.or_else(|| self.picker_message.clone())
         } else {
@@ -435,6 +484,7 @@ impl SettingsApp {
                                 self.draft.apply_saved_region(region);
                                 self.picker_message = Some("Область субтитров сохранена".into());
                                 self.status = Some("Область субтитров сохранена".into());
+                                self.send(UiCommand::SettingsChanged);
                             }
                             Err(error) => {
                                 self.picker_message =
@@ -457,7 +507,7 @@ impl SettingsApp {
             }
         }
 
-        if !self.controls_enabled {
+        if !self.runtime_picker {
             return;
         }
         let snapshot = self.picker_snapshot();
@@ -489,7 +539,7 @@ impl SettingsApp {
         if was_dirty {
             self.send(UiCommand::SettingsChanged);
         }
-        if self.controls_enabled {
+        if self.runtime_picker {
             self.send(UiCommand::PickRegion);
             self.picker_message = Some("Открываю выбор области на игровом экране…".into());
             return;
@@ -693,7 +743,7 @@ impl SettingsApp {
             for page in available_pages(self.setup_incomplete()) {
                 let selected = self.page == page;
                 let response = ui.add_sized(
-                    [ui.available_width(), 34.0],
+                    [ui.available_width(), 38.0],
                     Button::new(RichText::new(page.label()).color(if selected {
                         theme::TEXT
                     } else {
@@ -741,29 +791,29 @@ impl SettingsApp {
     }
 
     fn app_mark(&self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(7), theme::SURFACE);
-        let left = rect.left() + 6.0;
-        let right = rect.right() - 6.0;
+        painter.rect_filled(rect, CornerRadius::same(8), theme::SURFACE);
+        let left = rect.left() + 7.0;
+        let right = rect.right() - 7.0;
         painter.line_segment(
             [
-                egui::pos2(left, rect.top() + 8.0),
-                egui::pos2(right, rect.top() + 8.0),
+                egui::pos2(left, rect.top() + 9.0),
+                egui::pos2(right, rect.top() + 9.0),
             ],
             Stroke::new(2.0, theme::TEXT),
         );
         painter.line_segment(
             [
-                egui::pos2(left, rect.top() + 13.0),
-                egui::pos2(left + 10.0, rect.top() + 13.0),
+                egui::pos2(left, rect.top() + 15.0),
+                egui::pos2(left + 12.0, rect.top() + 15.0),
             ],
             Stroke::new(2.0, theme::TEXT),
         );
         painter.line_segment(
             [
-                egui::pos2(left, rect.top() + 18.0),
-                egui::pos2(right - 2.0, rect.top() + 18.0),
+                egui::pos2(left, rect.top() + 21.0),
+                egui::pos2(right - 2.0, rect.top() + 21.0),
             ],
             Stroke::new(2.0, theme::ACCENT),
         );
@@ -889,6 +939,18 @@ mod tests {
     }
 
     #[test]
+    fn settings_viewport_uses_the_application_identity_and_icon() {
+        let viewport = settings_viewport();
+        assert_eq!(viewport.app_id.as_deref(), Some("overglot"));
+        assert!(viewport.icon.is_some());
+        assert_eq!(viewport.title.as_deref(), Some("Overglot settings"));
+        assert_eq!(
+            viewport.inner_size.map(|size| [size.x, size.y]),
+            Some(theme::DEFAULT_WINDOW_SIZE)
+        );
+    }
+
+    #[test]
     fn settings_pages_include_setup_only_while_incomplete() {
         let incomplete = available_pages(true);
         assert_eq!(incomplete.first(), Some(&SettingsPage::Setup));
@@ -926,6 +988,25 @@ mod tests {
             Some(SettingsPage::Setup)
         );
         assert_eq!(page_for_field("version"), None);
+    }
+
+    #[test]
+    fn ui_commands_map_to_control_commands() {
+        assert_eq!(
+            control_command(UiCommand::SettingsChanged),
+            ControlCommand::SettingsChanged
+        );
+        assert_eq!(
+            control_command(UiCommand::RequestCapture),
+            ControlCommand::Capture
+        );
+        assert_eq!(control_command(UiCommand::Pause), ControlCommand::Pause);
+        assert_eq!(control_command(UiCommand::Resume), ControlCommand::Resume);
+        assert_eq!(
+            control_command(UiCommand::PickRegion),
+            ControlCommand::PickRegion
+        );
+        assert_eq!(control_command(UiCommand::Quit), ControlCommand::Quit);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use overglot_core::{OverlayError, OverlayStyle, PanelContent, PanelEntry, PlaceholderMode, Rgba};
 use overglot_overlay::layout::{
-    PanelLayout, RenderedOverlay, TextRenderer, render_panel, render_text,
+    PanelLayout, RenderedOverlay, TextRenderer, font_families, render_panel, render_text,
 };
 
 fn style() -> OverlayStyle {
@@ -53,6 +53,47 @@ fn alpha_in_slot(out: &RenderedOverlay, layout: &PanelLayout, slot: u32) -> u8 {
         }
     }
     max
+}
+
+#[test]
+fn selected_font_family_changes_shaping() {
+    let Some(mono) = font_families()
+        .iter()
+        .find(|name| name.to_lowercase().contains("mono"))
+        .cloned()
+    else {
+        return;
+    };
+    let default = OverlayStyle {
+        font_family: None,
+        slot_lines: 1,
+        ..style()
+    };
+    let selected = OverlayStyle {
+        font_family: Some(mono),
+        ..default.clone()
+    };
+    let default_out = render_text("WWWWWWWWWW", &default, 1920).unwrap();
+    let selected_out = render_text("WWWWWWWWWW", &selected, 1920).unwrap();
+    assert!(text_pixels(&selected_out) > 0);
+    assert_ne!(default_out.text_width, selected_out.text_width);
+}
+
+#[test]
+fn unknown_font_family_falls_back_to_readable_text() {
+    let default = OverlayStyle {
+        font_family: None,
+        ..style()
+    };
+    let fallback = OverlayStyle {
+        font_family: Some("Overglot Missing Font".into()),
+        ..default.clone()
+    };
+    let default_out = render_text("Привет, мир!", &default, 1920).unwrap();
+    let fallback_out = render_text("Привет, мир!", &fallback, 1920).unwrap();
+    assert!(text_pixels(&fallback_out) > 0);
+    assert_eq!(fallback_out.width, default_out.width);
+    assert_eq!(fallback_out.height, default_out.height);
 }
 
 #[test]

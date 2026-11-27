@@ -316,3 +316,118 @@ The settings window SHALL automatically save valid edits after a short debounce 
 #### Scenario: Save failure
 - **WHEN** the configuration cannot be written
 - **THEN** the window shows an error state and the previous configuration file remains unchanged
+
+### Requirement: Readable settings typography
+The settings window SHALL render body and button text at no less than 15 logical pixels, helper and caption text at no less than 13 logical pixels, and numeric readouts at no less than 14 logical pixels at the default UI scale. Text SHALL NOT be clipped by its control at those sizes.
+
+#### Scenario: Body and helper text sizes
+- **WHEN** the settings window opens at the default UI scale
+- **THEN** body and button labels are at least 15 logical pixels tall, helper text is at least 13 logical pixels, and numeric readouts are at least 14 logical pixels
+
+#### Scenario: No clipped labels
+- **WHEN** a page shows labels, help text, or numeric values at the increased sizes
+- **THEN** each label is fully visible inside its row without vertical or horizontal clipping
+
+### Requirement: Comfortable control sizing
+The settings window SHALL provide an interaction height of at least 32 logical pixels for buttons, text fields, combo boxes, and sliders, and SHALL use spacing and card padding that keep adjacent controls visually separated at the increased text sizes.
+
+#### Scenario: Widgets are easy to target
+- **WHEN** the user interacts with a settings page
+- **THEN** buttons, text fields, combo boxes, and slider tracks expose at least 32 logical pixels of vertical interaction area
+
+#### Scenario: Controls do not crowd each other
+- **WHEN** a card contains multiple rows of controls
+- **THEN** consecutive rows and widgets remain visually separated and no label touches the next control
+
+### Requirement: Larger default window
+The settings window SHALL open with an inner size of at least 1200 by 840 logical pixels and SHALL remain usable when resized down to its minimum size without horizontal scrolling.
+
+#### Scenario: Default opening size
+- **WHEN** the user opens the settings window
+- **THEN** the initial inner size is at least 1200 by 840 logical pixels
+
+#### Scenario: Minimum size
+- **WHEN** the user narrows the settings window to its minimum size
+- **THEN** navigation stays usable, content remains reachable with vertical scrolling, and no horizontal scrollbar appears
+
+### Requirement: Non-overlapping vertical scrollbar
+The settings window SHALL use a vertical scrollbar that reserves its own layout space instead of floating over the content. A visible gap SHALL separate the content edge from the scrollbar, and no label, control, or numeric value SHALL be painted underneath the bar.
+
+#### Scenario: Right-aligned values stay visible
+- **WHEN** a scrollable settings page shows a right-aligned numeric readout or value row
+- **THEN** the full value is visible and at least 4 logical pixels separate it from the scrollbar
+
+#### Scenario: Overlay inspector scrolling
+- **WHEN** the Overlay page uses its two-column layout and the inspector scrolls
+- **THEN** slider readouts and other right-aligned values in the inspector are not covered by the scrollbar
+
+#### Scenario: Scrollbar visibility toggles
+- **WHEN** page content grows enough to show the vertical scrollbar or shrinks enough to hide it
+- **THEN** the content reflows without any value becoming obscured or clipped
+
+### Requirement: Overlay font family control
+
+The Overlay page SHALL provide a font family picker with a System default option and the installed font families. It SHALL show a saved family even when that family is not installed, SHALL update the live preview immediately on selection, and SHALL persist valid selections through the normal auto-save flow.
+
+#### Scenario: Picker contents
+
+- **WHEN** the user opens the font family picker
+- **THEN** it offers a System default option and the installed font families, with the current selection indicated
+
+#### Scenario: System default selected
+
+- **WHEN** the user selects the System default option
+- **THEN** the overlay setting no longer names a specific family and preview and live overlay use the system sans-serif default
+
+#### Scenario: Installed family selected
+
+- **WHEN** the user selects an installed font family
+- **THEN** the preview updates immediately, the selection is auto-saved, and the live overlay uses it without a restart
+
+#### Scenario: Saved family is not installed
+
+- **WHEN** the configuration names a family that is not installed on this system
+- **THEN** the picker still shows that name, explains that a fallback font is in use, and allows selecting another family or the System default
+
+### Requirement: Settings window close and reopen
+
+The settings window opened from the running application SHALL run as a separate process, so closing it SHALL NOT stop capture, translation, the overlay, or the tray. A later open request SHALL open a fresh settings window without restarting the application. Saved settings SHALL apply to the running application through its control channel. The standalone settings command SHALL exit when its window closes.
+
+#### Scenario: Close runtime settings
+
+- **WHEN** the user closes a settings window opened from the tray
+- **THEN** only that window and its process end, while capture, translation, the overlay, and the tray continue
+
+#### Scenario: Reopen runtime settings
+
+- **WHEN** the user opens settings again from the tray after closing it
+- **THEN** a new settings window opens with the current configuration and the application does not restart
+
+#### Scenario: Apply a saved change
+
+- **WHEN** the user changes the overlay font in a settings window opened from the tray
+- **THEN** the running overlay receives the saved change without restarting
+
+#### Scenario: Standalone command
+
+- **WHEN** `overglot settings` was started directly with no running application and its window closes
+- **THEN** the command exits
+
+### Requirement: Font family preset and reset behavior
+
+Overlay presets SHALL preserve the selected font family. The Text group reset and the full Overlay reset SHALL restore the system default family, and the preview SHALL reflect the result immediately.
+
+#### Scenario: Preset keeps the font
+
+- **WHEN** the user applies an overlay preset while a custom font family is selected
+- **THEN** the preset values apply and the font family remains selected
+
+#### Scenario: Text group reset
+
+- **WHEN** the user resets the Text group
+- **THEN** the font family returns to the system default along with the text size and color defaults
+
+#### Scenario: Full overlay reset
+
+- **WHEN** the user resets the whole Overlay section
+- **THEN** the font family returns to the system default and the preview shows the default text rendering

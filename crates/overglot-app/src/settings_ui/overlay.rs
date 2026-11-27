@@ -34,7 +34,6 @@ impl SettingsApp {
                             .id_salt("overlay_inspector")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.set_width(inspector_width);
                                 self.overlay_inspector(ui);
                             });
                     },
@@ -170,6 +169,8 @@ impl SettingsApp {
         ui.add_space(12.0);
         theme::card(ui, |ui| {
             theme::section_title(ui, "Текст", None);
+            self.font_family_picker(ui);
+            ui.add_space(4.0);
             self.draft.edit_if_changed(|config| {
                 let mut changed = false;
                 let mut size = config.overlay.style.font_size;
@@ -362,6 +363,70 @@ impl SettingsApp {
         });
     }
 
+    fn font_family_picker(&mut self, ui: &mut egui::Ui) {
+        let installed = self.font_families;
+        let mut selected = self.draft.config().overlay.style.font_family.clone();
+        let mut filter = std::mem::take(&mut self.font_filter);
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Шрифт").color(theme::MUTED));
+            egui::ComboBox::from_id_salt("overlay_font_family")
+                .selected_text(selected.as_deref().unwrap_or("Системный"))
+                .width(260.0)
+                .height(320.0)
+                .show_ui(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut filter)
+                            .hint_text("Поиск шрифта")
+                            .desired_width(240.0),
+                    );
+                    ui.add_space(4.0);
+                    if let Some(saved) = selected.as_deref()
+                        && !installed.iter().any(|name| name == saved)
+                    {
+                        ui.label(
+                            RichText::new(format!("{saved} (не установлен)")).color(theme::WARNING),
+                        );
+                        ui.separator();
+                    }
+                    if ui
+                        .selectable_label(selected.is_none(), "Системный")
+                        .clicked()
+                    {
+                        selected = None;
+                        changed = true;
+                    }
+                    for name in filtered_font_families(installed, &filter) {
+                        if ui
+                            .selectable_label(selected.as_deref() == Some(name.as_str()), name)
+                            .clicked()
+                        {
+                            selected = Some(name.clone());
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+        self.font_filter = filter;
+        if changed {
+            self.draft
+                .edit(|config| config.overlay.style.font_family = selected.clone());
+        }
+        if let Some(saved) = self.draft.config().overlay.style.font_family.as_deref()
+            && !installed.iter().any(|name| name == saved)
+        {
+            theme::help_text(
+                ui,
+                &format!(
+                    "Шрифт «{saved}» не установлен; используется системный fallback. \
+                     Выберите установленный шрифт или «Системный»."
+                ),
+            );
+        }
+    }
+
     fn preview_output(&self) -> OutputInfo {
         let selected = self.draft.config().capture.output.as_deref();
         self.outputs
@@ -426,6 +491,14 @@ pub(crate) fn use_wide_layout(content_width: f32) -> bool {
     content_width >= 820.0
 }
 
+pub(crate) fn filtered_font_families<'a>(families: &'a [String], query: &str) -> Vec<&'a String> {
+    let query = query.trim().to_lowercase();
+    families
+        .iter()
+        .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,6 +508,21 @@ mod tests {
         assert!(!use_wide_layout(536.0));
         assert!(use_wide_layout(820.0));
         assert!(use_wide_layout(900.0));
+    }
+
+    #[test]
+    fn font_family_filter_is_case_insensitive_and_trimmed() {
+        let families = vec![
+            "Noto Sans".to_owned(),
+            "DejaVu Sans".to_owned(),
+            "Adwaita Mono".to_owned(),
+        ];
+        assert_eq!(
+            filtered_font_families(&families, "  sans "),
+            vec![&families[0], &families[1]]
+        );
+        assert_eq!(filtered_font_families(&families, "").len(), 3);
+        assert!(filtered_font_families(&families, "missing").is_empty());
     }
 
     #[test]

@@ -168,7 +168,7 @@ impl OverlayPreview {
             region_screen.left_top() + vec2(2.0, -3.0),
             Align2::LEFT_BOTTOM,
             "Регион субтитров",
-            FontId::proportional(9.0),
+            FontId::proportional(11.0),
             theme::ACCENT,
         );
 
@@ -234,7 +234,7 @@ impl OverlayPreview {
             canvas.center(),
             Align2::CENTER_CENTER,
             text,
-            FontId::proportional(11.0),
+            FontId::proportional(13.0),
             theme::WARNING,
         );
     }
@@ -391,6 +391,8 @@ fn dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, dash: f32, gap: f32, s
 
 #[cfg(test)]
 mod tests {
+    use overglot_overlay::layout::font_families;
+
     use super::*;
 
     fn output() -> OutputInfo {
@@ -505,6 +507,29 @@ mod tests {
         assert_eq!(rendered.width, style.max_width_px.min(1920));
         assert!(rendered.height > 0);
         assert!(rendered.pixels.iter().any(|byte| *byte != 0));
+    }
+
+    #[test]
+    fn render_preview_reflects_the_selected_font_family() {
+        let Some(mono) = font_families()
+            .iter()
+            .find(|name| name.to_lowercase().contains("mono"))
+            .cloned()
+        else {
+            return;
+        };
+        let default = OverlayStyle::default();
+        let selected = OverlayStyle {
+            font_family: Some(mono),
+            ..default.clone()
+        };
+        let mut renderer = TextRenderer::new();
+        let default_out =
+            render_preview(&mut renderer, &default, 1920, PreviewState::default()).unwrap();
+        let selected_out =
+            render_preview(&mut renderer, &selected, 1920, PreviewState::default()).unwrap();
+        assert!(selected_out.pixels.iter().any(|byte| *byte != 0));
+        assert_ne!(default_out.pixels, selected_out.pixels);
     }
 
     #[test]

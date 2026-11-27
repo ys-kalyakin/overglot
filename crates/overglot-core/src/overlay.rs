@@ -201,6 +201,10 @@ pub struct OverlayStyle {
     pub placement: OverlayPlacement,
     pub gap_px: i32,
     pub font_size: f32,
+    /// Installed font family used for overlay text. `None` selects the system
+    /// sans-serif default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
     pub max_width_px: u32,
     /// Previous lines kept above the current line. Total slots are
     /// `history_slots + 1`.
@@ -222,6 +226,7 @@ impl Default for OverlayStyle {
             placement: OverlayPlacement::Below,
             gap_px: 24,
             font_size: 28.0,
+            font_family: None,
             max_width_px: 900,
             history_slots: 2,
             slot_lines: 2,
@@ -242,6 +247,15 @@ impl OverlayStyle {
         }
         if !self.font_size.is_finite() || self.font_size <= 0.0 {
             return Err(OverlayError::InvalidStyle { field: "font_size" });
+        }
+        if let Some(font_family) = &self.font_family
+            && (font_family.trim().is_empty()
+                || font_family.chars().count() > 128
+                || font_family.chars().any(char::is_control))
+        {
+            return Err(OverlayError::InvalidStyle {
+                field: "font_family",
+            });
         }
         if self.max_width_px == 0 {
             return Err(OverlayError::InvalidStyle {

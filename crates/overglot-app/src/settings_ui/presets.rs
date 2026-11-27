@@ -119,6 +119,7 @@ pub(crate) fn reset_style_group(style: &mut OverlayStyle, group: OverlayGroup) {
         }
         OverlayGroup::Text => {
             style.font_size = default.font_size;
+            style.font_family = default.font_family;
             style.text_color = default.text_color;
         }
         OverlayGroup::Panel => {
@@ -197,6 +198,35 @@ mod tests {
         OverlayPreset::Cinema.apply(&mut style);
         style.font_size = 25.0;
         assert_eq!(current(&style), None);
+    }
+
+    #[test]
+    fn presets_preserve_and_ignore_the_selected_font_family() {
+        let mut style = OverlayStyle {
+            font_family: Some("Noto Sans".into()),
+            ..OverlayStyle::default()
+        };
+        OverlayPreset::Cinema.apply(&mut style);
+        assert_eq!(style.font_family.as_deref(), Some("Noto Sans"));
+        assert_eq!(current(&style), Some(OverlayPreset::Cinema));
+    }
+
+    #[test]
+    fn text_group_reset_clears_the_font_family() {
+        let mut style = OverlayStyle {
+            font_family: Some("Noto Sans".into()),
+            ..OverlayStyle::default()
+        };
+        reset_style_group(&mut style, OverlayGroup::Text);
+        assert_eq!(style.font_family, None);
+    }
+
+    #[test]
+    fn section_reset_clears_the_font_family() {
+        let mut config = Config::default();
+        config.overlay.style.font_family = Some("Noto Sans".into());
+        reset_overlay_section(&mut config);
+        assert_eq!(config.overlay.style.font_family, None);
     }
 
     #[test]

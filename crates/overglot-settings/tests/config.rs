@@ -26,6 +26,7 @@ fn defaults_match_the_design() {
     assert_eq!(config.dialogue.max_pending_lines, 12);
     assert_eq!(config.overlay.backend, OverlayBackendKind::Auto);
     assert_eq!(config.overlay.style.placement, OverlayPlacement::Below);
+    assert_eq!(config.overlay.style.font_family, None);
     assert_eq!(config.overlay.style.history_slots, 2);
     assert_eq!(config.overlay.style.slot_lines, 2);
     assert_eq!(config.overlay.style.previous_alpha, 0.5);
@@ -366,6 +367,65 @@ max_in_flight = 5
         PlaceholderMode::None
     );
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+}
+
+#[test]
+fn overlay_font_family_roundtrips_and_is_omitted_when_unset() {
+    let (mut config, warnings) = Config::parse_str(
+        r#"
+[overlay]
+font_family = "  Noto Sans  "
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        config.overlay.style.font_family.as_deref(),
+        Some("Noto Sans")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+    config.save(&path).unwrap();
+    let loaded = Config::load(&path);
+    assert_eq!(
+        loaded.config.overlay.style.font_family.as_deref(),
+        Some("Noto Sans")
+    );
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+    config.overlay.style.font_family = None;
+    let toml = config.to_toml_string().unwrap();
+    assert!(!toml.contains("font_family"), "{toml}");
+}
+
+#[test]
+fn blank_overlay_font_family_means_system_default() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+[overlay]
+font_family = "   "
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.overlay.style.font_family, None);
+}
+
+#[test]
+fn invalid_overlay_font_family_warns_and_falls_back() {
+    let (config, warnings) = Config::parse_str(&format!(
+        "[overlay]\nfont_family = \"{}\"\n",
+        "x".repeat(129)
+    ))
+    .unwrap();
+    assert_eq!(config.overlay.style.font_family, None);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("overlay.font_family")),
+        "{warnings:?}"
+    );
 }
 
 #[test]

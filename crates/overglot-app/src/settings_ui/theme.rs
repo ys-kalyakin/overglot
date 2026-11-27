@@ -23,8 +23,10 @@ pub const ERROR: Color32 = Color32::from_rgb(0xFB, 0x71, 0x85);
 
 pub const CARD_RADIUS: u8 = 10;
 pub const CONTROL_RADIUS: u8 = 6;
-pub const SIDEBAR_WIDTH: f32 = 176.0;
-pub const PAGE_PADDING: f32 = 24.0;
+pub const SIDEBAR_WIDTH: f32 = 188.0;
+pub const PAGE_PADDING: f32 = 28.0;
+pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1280.0, 860.0];
+pub const MIN_WINDOW_SIZE: [f32; 2] = [860.0, 620.0];
 
 pub fn configure(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -82,22 +84,24 @@ pub fn configure(ctx: &egui::Context) {
 
     style.visuals = visuals;
     style.animation_time = 0.12;
-    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(12.0, 7.0);
-    style.spacing.interact_size = Vec2::new(32.0, 28.0);
-    style.spacing.slider_width = 180.0;
-    style.spacing.combo_width = 140.0;
-    style.spacing.text_edit_width = 260.0;
-    style.spacing.indent = 16.0;
-    style.spacing.scroll.bar_width = 8.0;
-    style.spacing.scroll.handle_min_length = 24.0;
-    style.spacing.scroll.floating = true;
+    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+    style.spacing.button_padding = Vec2::new(14.0, 9.0);
+    style.spacing.interact_size = Vec2::new(36.0, 32.0);
+    style.spacing.slider_width = 220.0;
+    style.spacing.combo_width = 160.0;
+    style.spacing.text_edit_width = 280.0;
+    style.spacing.indent = 18.0;
+    style.spacing.scroll.floating = false;
+    style.spacing.scroll.bar_width = 12.0;
+    style.spacing.scroll.bar_inner_margin = 6.0;
+    style.spacing.scroll.bar_outer_margin = 4.0;
+    style.spacing.scroll.handle_min_length = 28.0;
     style.text_styles = [
-        (TextStyle::Heading, FontId::proportional(22.0)),
-        (TextStyle::Body, FontId::proportional(13.5)),
-        (TextStyle::Button, FontId::proportional(13.5)),
-        (TextStyle::Small, FontId::proportional(11.5)),
-        (TextStyle::Monospace, FontId::monospace(12.0)),
+        (TextStyle::Heading, FontId::proportional(26.0)),
+        (TextStyle::Body, FontId::proportional(15.5)),
+        (TextStyle::Button, FontId::proportional(15.0)),
+        (TextStyle::Small, FontId::proportional(13.0)),
+        (TextStyle::Monospace, FontId::monospace(14.0)),
     ]
     .into();
 
@@ -109,7 +113,7 @@ pub fn card_frame() -> Frame {
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::same(18))
 }
 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -132,8 +136,8 @@ pub fn help_text(ui: &mut Ui, text: &str) {
 }
 
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(22.0).strong().color(TEXT));
-    ui.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(MUTED)).wrap());
+    ui.label(RichText::new(title).size(26.0).strong().color(TEXT));
+    ui.add(egui::Label::new(RichText::new(subtitle).size(14.0).color(MUTED)).wrap());
 }
 
 pub fn primary_button(ui: &mut Ui, text: impl Into<String>) -> Response {
@@ -236,6 +240,7 @@ where
         ui.horizontal(|ui| {
             ui.label(RichText::new(label).color(MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("{value}{suffix}"))
                         .monospace()
@@ -257,7 +262,65 @@ pub fn value_row(ui: &mut Ui, label: &str, value: impl Into<String>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).color(MUTED));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(4.0);
             ui.label(RichText::new(value.into()).monospace().color(TEXT));
         });
     });
+}
+
+/// A progress bar that never asks the layout for an infinite width.
+pub fn progress_bar(ui: &mut Ui, value: f32) {
+    let width = (ui.available_width() - 2.0).max(80.0);
+    ui.add(
+        egui::ProgressBar::new(value)
+            .desired_width(width)
+            .show_percentage(),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_keeps_text_legible_and_scrollbars_out_of_the_content() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let style = ctx.style_of(egui::Theme::Dark);
+        let text_size = |text_style: TextStyle| style.text_styles[&text_style].size;
+
+        assert!(text_size(TextStyle::Heading) >= 26.0);
+        assert!(text_size(TextStyle::Body) >= 15.5);
+        assert!(text_size(TextStyle::Button) >= 15.0);
+        assert!(text_size(TextStyle::Small) >= 13.0);
+        assert!(text_size(TextStyle::Monospace) >= 14.0);
+
+        assert!(style.spacing.item_spacing.x >= 10.0);
+        assert!(style.spacing.item_spacing.y >= 10.0);
+        assert!(style.spacing.button_padding.x >= 14.0);
+        assert!(style.spacing.button_padding.y >= 9.0);
+        assert!(style.spacing.interact_size.x >= 36.0);
+        assert!(style.spacing.interact_size.y >= 32.0);
+        assert!(style.spacing.slider_width >= 220.0);
+        assert!(style.spacing.combo_width >= 160.0);
+        assert!(style.spacing.text_edit_width >= 280.0);
+
+        assert!(SIDEBAR_WIDTH >= 188.0);
+        assert!(PAGE_PADDING >= 28.0);
+        assert!(card_frame().inner_margin.left >= 18);
+
+        assert_eq!(DEFAULT_WINDOW_SIZE, [1280.0, 860.0]);
+        assert_eq!(MIN_WINDOW_SIZE, [860.0, 620.0]);
+        assert!(DEFAULT_WINDOW_SIZE[0] >= 1200.0);
+        assert!(DEFAULT_WINDOW_SIZE[1] >= 840.0);
+        assert!(DEFAULT_WINDOW_SIZE[0] > MIN_WINDOW_SIZE[0]);
+        assert!(DEFAULT_WINDOW_SIZE[1] > MIN_WINDOW_SIZE[1]);
+
+        let scroll = style.spacing.scroll;
+        assert!(!scroll.floating);
+        assert!(scroll.bar_width >= 12.0);
+        assert!(scroll.bar_inner_margin >= 4.0);
+        assert!(scroll.bar_outer_margin >= 4.0);
+        assert!(scroll.allocated_width() >= 20.0);
+    }
 }

@@ -16,12 +16,20 @@ install -Dm755 "$BINARY" "$BINDIR/overglot"
 install -Dm644 "$ROOT/packaging/overglot.desktop" "$DATADIR/applications/overglot.desktop"
 install -Dm644 "$ROOT/packaging/icons/hicolor/scalable/apps/overglot.svg" \
     "$DATADIR/icons/hicolor/scalable/apps/overglot.svg"
+# A user-local hicolor tree needs the theme index for icon caches to pick up
+# newly installed application icons.
+if [ -f /usr/share/icons/hicolor/index.theme ]; then
+    install -Dm644 /usr/share/icons/hicolor/index.theme "$DATADIR/icons/hicolor/index.theme"
+fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$DATADIR/applications" >/dev/null 2>&1 || true
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    gtk-update-icon-cache -q "$DATADIR/icons/hicolor" >/dev/null 2>&1 || true
+    gtk-update-icon-cache -f -t -q "$DATADIR/icons/hicolor" >/dev/null 2>&1 || true
+fi
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+    kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 fi
 
 cat <<MSG

@@ -1,4 +1,6 @@
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
+use std::{collections::HashSet, sync::OnceLock};
+
+use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, fontdb};
 use overglot_core::{
     OverlayError, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind, PlaceholderMode,
 };
@@ -6,6 +8,35 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 /// Extra space between slots, relative to the font size.
 pub const SLOT_GAP_RATIO: f32 = 0.3;
+
+/// Installed font families available to the overlay, sorted case-insensitively
+/// and deduplicated. The list is cached because installing fonts during a
+/// session is rare and building a font database is expensive.
+pub fn font_families() -> &'static [String] {
+    static FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
+    FAMILIES.get_or_init(|| {
+        let font_system = FontSystem::new();
+        normalize_families(
+            font_system
+                .db()
+                .faces()
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
+        )
+    })
+}
+
+fn normalize_families<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut families: Vec<String> = names
+        .into_iter()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .filter(|name| seen.insert(name.to_lowercase()))
+        .map(str::to_owned)
+        .collect();
+    families.sort_by_key(|name| name.to_lowercase());
+    families
+}
 
 /// A rendered premultiplied RGBA panel ready for a Wayland shared-memory
 /// buffer. The width is fixed by the panel style; the height follows the
@@ -331,8 +362,9 @@ impl TextRenderer {
         available_width: f32,
         max_lines: usize,
     ) -> Result<(Buffer, usize, f32), OverlayError> {
+        let family = resolved_family(&self.font_system, style);
         let metrics = Metrics::new(style.font_size, style.font_size * 1.25);
-        let mut buffer = self.shape(text, metrics, available_width);
+        let mut buffer = self.shape(text, metrics, available_width, family);
         let (lines, width) = measure(&buffer);
         if lines <= max_lines {
             return Ok((buffer, lines, width));
@@ -345,7 +377,7 @@ impl TextRenderer {
         while low <= high {
             let mid = (low + high) / 2;
             let candidate = truncate_with_ellipsis(&chars, mid);
-            let shaped = self.shape(&candidate, metrics, available_width);
+            let shaped = self.shape(&candidate, metrics, available_width, family);
             if measure(&shaped).0 <= max_lines {
                 best = mid;
                 low = mid + 1;
@@ -355,23 +387,39 @@ impl TextRenderer {
         }
         let best = best.max(1);
         let candidate = truncate_with_ellipsis(&chars, best);
-        let shaped = self.shape(&candidate, metrics, available_width);
+        let shaped = self.shape(&candidate, metrics, available_width, family);
         let (lines, width) = measure(&shaped);
         buffer = shaped;
         Ok((buffer, lines, width))
     }
 
-    fn shape(&mut self, text: &str, metrics: Metrics, available_width: f32) -> Buffer {
+    fn shape(
+        &mut self,
+        text: &str,
+        metrics: Metrics,
+        available_width: f32,
+        family: Family<'_>,
+    ) -> Buffer {
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(Some(available_width), None);
-        buffer.set_text(
-            text,
-            &Attrs::new().family(Family::SansSerif),
-            Shaping::Advanced,
-            None,
-        );
+        buffer.set_text(text, &Attrs::new().family(family), Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
+    }
+}
+
+fn resolved_family<'a>(font_system: &FontSystem, style: &'a OverlayStyle) -> Family<'a> {
+    let Some(name) = style.font_family.as_deref() else {
+        return Family::SansSerif;
+    };
+    let query = fontdb::Query {
+        families: &[Family::Name(name)],
+        ..Default::default()
+    };
+    if font_system.db().query(&query).is_some() {
+        Family::Name(name)
+    } else {
+        Family::SansSerif
     }
 }
 
@@ -424,6 +472,41 @@ pub fn render_panel(
     output_width: u32,
 ) -> Result<RenderedOverlay, OverlayError> {
     TextRenderer::new().render_panel(panel, style, output_width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_families_are_deduplicated_case_insensitively_and_sorted() {
+        assert_eq!(
+            normalize_families([
+                "Noto Sans",
+                "  noto sans  ",
+                "Arial",
+                "",
+                "ARIAL",
+                "DejaVu Sans",
+            ]),
+            vec![
+                "Arial".to_owned(),
+                "DejaVu Sans".to_owned(),
+                "Noto Sans".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn system_font_families_are_listed_once_and_sorted() {
+        let families = font_families();
+        assert!(!families.is_empty());
+        assert!(
+            families
+                .windows(2)
+                .all(|pair| { pair[0].to_lowercase() < pair[1].to_lowercase() })
+        );
+    }
 }
 
 fn rounded_rect(width: f32, height: f32, radius: f32) -> Option<tiny_skia::Path> {

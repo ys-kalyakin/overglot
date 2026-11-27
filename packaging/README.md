@@ -21,6 +21,23 @@ packaging/install.sh
 `PREFIX`, `BINDIR`, and `DATADIR` can be overridden. `BINARY` selects a
 different built binary.
 
+The settings window identifies itself with the Wayland application id
+`overglot`. Re-run `packaging/install.sh` after changing the desktop entry or
+icon so the compositor can associate the window with `overglot.desktop`; a
+build-tree run without the installed entry keeps the compositor's fallback
+icon. The installer adds the hicolor theme index, forces the icon cache, and
+rebuilds KDE's service cache. If Plasma had already cached a missing icon,
+restart Plasma or log in again once after reinstalling.
+
+The application embeds a 256×256 PNG copy of the icon for platforms that accept
+a window icon directly. Regenerate it from the canonical SVG after changing the
+artwork:
+
+```sh
+magick -background none packaging/icons/hicolor/scalable/apps/overglot.svg \
+    -resize 256x256 crates/overglot-app/assets/overglot.png
+```
+
 Runtime dependencies are documented in [../docs/capture.md](../docs/capture.md)
 and summarized here:
 

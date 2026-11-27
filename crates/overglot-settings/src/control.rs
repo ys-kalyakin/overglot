@@ -17,6 +17,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
     OpenSettings,
+    SettingsChanged,
     Capture,
     Pause,
     Resume,
@@ -29,6 +30,7 @@ impl ControlCommand {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OpenSettings => "open-settings",
+            Self::SettingsChanged => "settings-changed",
             Self::Capture => "capture",
             Self::Pause => "pause",
             Self::Resume => "resume",
@@ -41,6 +43,7 @@ impl ControlCommand {
     pub fn parse(input: &str) -> Result<Self, ControlError> {
         match input.trim() {
             "open-settings" => Ok(Self::OpenSettings),
+            "settings-changed" => Ok(Self::SettingsChanged),
             "capture" => Ok(Self::Capture),
             "pause" => Ok(Self::Pause),
             "resume" => Ok(Self::Resume),

@@ -91,10 +91,11 @@ impl ksni::Tray for OverglotTray {
     }
 
     fn status(&self) -> ksni::Status {
+        // Plasma hides passive StatusNotifierItems from the tray. The app is a
+        // long-running tray application, so Idle and Paused must stay Active;
+        // otherwise pausing makes the icon (and the Resume action) disappear.
         if self.status.is_error() {
             ksni::Status::NeedsAttention
-        } else if self.status.is_paused() || self.status == TrayStatus::Idle {
-            ksni::Status::Passive
         } else {
             ksni::Status::Active
         }
@@ -247,6 +248,16 @@ mod tests {
         tray.status = TrayStatus::Error("capture lost".into());
         assert_eq!(tray.status(), ksni::Status::NeedsAttention);
         assert!(tray.title().contains("capture lost"));
+    }
+
+    #[test]
+    fn idle_and_paused_items_stay_visible() {
+        let (sender, _receiver) = mpsc::channel();
+        let mut tray = OverglotTray::new(sender);
+        assert_eq!(tray.status(), ksni::Status::Active);
+
+        tray.status = TrayStatus::Paused;
+        assert_eq!(tray.status(), ksni::Status::Active);
     }
 
     #[test]

@@ -10,3 +10,4 @@ Terminal=false
 Categories=Utility;Accessibility;
 Keywords=subtitle;translation;ocr;game;japanese;
 StartupNotify=false
+StartupWMClass=overglot

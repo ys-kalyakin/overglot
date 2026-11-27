@@ -416,6 +416,20 @@ impl Config {
             warn(&mut warnings, "overlay.font_size", raw.overlay.font_size);
             style.font_size
         };
+        style.font_family = match raw.overlay.font_family {
+            Some(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control) {
+                    warn(&mut warnings, "overlay.font_family", &name);
+                    style.font_family.clone()
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            None => style.font_family.clone(),
+        };
         style.max_width_px = if (100..=10_000).contains(&raw.overlay.max_width_px) {
             raw.overlay.max_width_px
         } else {
@@ -1021,6 +1035,7 @@ struct RawOverlay {
     placement: String,
     gap_px: i32,
     font_size: f32,
+    font_family: Option<String>,
     max_width_px: u32,
     /// Deprecated: replaced by `slot_lines`.
     max_lines: Option<u32>,
@@ -1042,6 +1057,7 @@ impl Default for RawOverlay {
             placement: "below".into(),
             gap_px: style.gap_px,
             font_size: style.font_size,
+            font_family: style.font_family,
             max_width_px: style.max_width_px,
             max_lines: None,
             history_slots: style.history_slots,

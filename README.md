@@ -129,6 +129,7 @@ backend = "auto"           # auto | layer-shell
 placement = "below"        # below | above
 gap_px = 24
 font_size = 28
+# font_family = "Noto Sans" # installed family; omit for the system default
 max_width_px = 900
 history_slots = 2          # previous lines above the current one; 0..=4
 slot_lines = 2             # text lines per slot; 1..=4

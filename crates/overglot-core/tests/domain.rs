@@ -244,6 +244,30 @@ fn output_and_overlay_request_validate_geometry() {
 }
 
 #[test]
+fn overlay_style_validates_optional_font_family() {
+    let mut style = OverlayStyle::default();
+    assert_eq!(style.font_family, None);
+
+    style.font_family = Some("Noto Sans".into());
+    assert_eq!(style.validate(), Ok(()));
+
+    for invalid in [
+        String::new(),
+        "   ".into(),
+        "Bad\nFont".into(),
+        "x".repeat(129),
+    ] {
+        style.font_family = Some(invalid);
+        assert_eq!(
+            style.validate(),
+            Err(OverlayError::InvalidStyle {
+                field: "font_family"
+            })
+        );
+    }
+}
+
+#[test]
 fn capture_backend_and_frame_source_are_trait_objects() {
     struct FakeSource {
         info: CaptureInfo,

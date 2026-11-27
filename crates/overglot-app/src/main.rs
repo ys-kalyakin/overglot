@@ -6,14 +6,20 @@
 
 use std::{
     error::Error,
-    sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
 use overglot_app::{
     logging,
     region_picker::{new_picker_state, picker_request},
     runtime::{Runtime, control_socket_path},
-    settings_ui::{SettingsHandles, run_settings},
+    settings_ui::{CommandSink, SettingsHandles, run_settings},
 };
 use overglot_capture::{crop::crop_region, mapping::calibrate, portal::PortalBackend};
 use overglot_core::{CaptureBackend, CaptureRequest, Frame, RedactionRegistry};
@@ -22,7 +28,7 @@ use overglot_overlay::{
     picker::{PickerOutcome, PickerSession},
 };
 use overglot_settings::{
-    ControlClient, ControlCommand, ControlError, ControlServer, SettingsController,
+    ControlClient, ControlCommand, ControlError, ControlReply, ControlServer, SettingsController,
     default_config_path, resolve_credential,
 };
 
@@ -32,7 +38,14 @@ fn main() {
         Some("--help" | "-h") => print_help(),
         Some("--version" | "-V") => println!("overglot {}", overglot_core::VERSION),
         Some("settings") => {
-            if let Err(error) = open_settings_command() {
+            let (client, config_path) = match settings_options(&arguments[1..]) {
+                Ok(options) => options,
+                Err(error) => {
+                    eprintln!("overglot: {error}");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(error) = open_settings_command(client, config_path) {
                 eprintln!("overglot: {error}");
                 std::process::exit(1);
             }
@@ -142,28 +155,96 @@ fn capture_command() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn open_settings_command() -> Result<(), Box<dyn Error>> {
+fn settings_options(args: &[String]) -> Result<(bool, Option<PathBuf>), String> {
+    let mut client = false;
+    let mut config = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--client" => client = true,
+            "--config" => {
+                index += 1;
+                let Some(path) = args.get(index) else {
+                    return Err("--config requires a path".into());
+                };
+                config = Some(PathBuf::from(path));
+            }
+            other => return Err(format!("unknown settings option `{other}`")),
+        }
+        index += 1;
+    }
+    Ok((client, config))
+}
+
+fn open_settings_command(client: bool, config_path: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
     let socket = control_socket_path();
-    if ControlClient::send(&socket, ControlCommand::OpenSettings).is_ok() {
-        println!("overglot is running; opened settings in the running instance");
+    if !client && ControlClient::send(&socket, ControlCommand::OpenSettings).is_ok() {
+        println!("overglot is running; opened settings");
         return Ok(());
     }
 
-    let controller = load_controller();
+    let controller = match config_path {
+        Some(path) => SettingsController::load(path),
+        None => load_controller(),
+    };
     let _redactions = init_logging(&controller);
-    let (_ui_tx, _ui_rx) = mpsc::channel();
+    let paused = Arc::new(AtomicBool::new(false));
+    let capture_granted = Arc::new(AtomicBool::new(false));
+    let runtime_status = Arc::new(Mutex::new("idle".into()));
+    if client {
+        spawn_status_poller(
+            socket.clone(),
+            Arc::clone(&paused),
+            Arc::clone(&capture_granted),
+            Arc::clone(&runtime_status),
+        );
+    }
     run_settings(
         controller,
         SettingsHandles {
             picker: new_picker_state(),
-            commands: _ui_tx,
-            capture_granted: Arc::new(AtomicBool::new(false)),
-            paused: Arc::new(AtomicBool::new(false)),
-            controls_enabled: false,
-            runtime_status: Arc::new(Mutex::new("idle".into())),
+            commands: CommandSink::new(socket),
+            capture_granted,
+            paused,
+            controls_enabled: client,
+            runtime_picker: false,
+            runtime_status,
         },
     )?;
     Ok(())
+}
+
+fn spawn_status_poller(
+    socket: PathBuf,
+    paused: Arc<AtomicBool>,
+    capture_granted: Arc<AtomicBool>,
+    runtime_status: Arc<Mutex<String>>,
+) {
+    let _ = thread::Builder::new()
+        .name("overglot-settings-status".into())
+        .spawn(move || {
+            loop {
+                let (is_paused, granted, status) =
+                    match ControlClient::send(&socket, ControlCommand::Status) {
+                        Ok(ControlReply::Status(status)) => {
+                            let granted = matches!(
+                                status.as_str(),
+                                "Capturing" | "Translating" | "Showing translation"
+                            );
+                            (status == "Paused", granted, status)
+                        }
+                        Ok(_) | Err(_) => (false, false, "overglot не запущен".into()),
+                    };
+                paused.store(is_paused, Ordering::SeqCst);
+                if granted {
+                    capture_granted.store(true, Ordering::SeqCst);
+                }
+                *runtime_status
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = status;
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
 }
 
 fn capture_once_command() -> Result<(), Box<dyn Error>> {

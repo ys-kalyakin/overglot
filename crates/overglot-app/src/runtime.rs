@@ -1,5 +1,6 @@
 use std::{
     path::PathBuf,
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -46,7 +47,6 @@ use crate::{
         ActivePicker, PickerUiState, SharedPickerUiState, mark_picker_active, mark_picker_finished,
         new_picker_state, picker_request,
     },
-    settings_ui::{SettingsHandles, UiCommand, run_settings},
     translation_service::{TranslationEvent, TranslationService},
     tray::{TrayAction, TrayHandle, TrayStatus},
 };
@@ -73,14 +73,12 @@ struct StartedCapture {
 pub struct Runtime {
     commands: Sender<RuntimeCommand>,
     command_rx: Receiver<RuntimeCommand>,
-    ui_tx: Sender<UiCommand>,
-    ui_rx: Receiver<UiCommand>,
     controller: SettingsController,
     redactions: RedactionRegistry,
     manager: Option<ModelManager>,
     capture_granted: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
-    settings_open: Arc<AtomicBool>,
+    settings_child: Option<Child>,
     status_text: Arc<Mutex<String>>,
     tray: Option<TrayHandle>,
     overlay_backend: LayerShellOverlayBackend,
@@ -119,7 +117,6 @@ pub struct Runtime {
 impl Runtime {
     pub fn new(controller: SettingsController, redactions: RedactionRegistry) -> Self {
         let (commands, command_rx) = mpsc::channel();
-        let (ui_tx, ui_rx) = mpsc::channel();
         let manager = match ModelManifest::bundled() {
             Ok(manifest) => Some(ModelManager::new(default_models_root(), manifest)),
             Err(error) => {
@@ -144,14 +141,12 @@ impl Runtime {
         Self {
             commands,
             command_rx,
-            ui_tx,
-            ui_rx,
             controller,
             redactions,
             manager,
             capture_granted,
             paused: Arc::new(AtomicBool::new(false)),
-            settings_open: Arc::new(AtomicBool::new(false)),
+            settings_child: None,
             status_text: Arc::new(Mutex::new("idle".into())),
             tray: None,
             overlay_backend: LayerShellOverlayBackend::new(),
@@ -211,9 +206,6 @@ impl Runtime {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
-            while let Ok(command) = self.ui_rx.try_recv() {
-                self.handle_ui(command);
-            }
             self.poll_services();
             self.poll_capture();
             self.poll_picker();
@@ -249,20 +241,6 @@ impl Runtime {
         }
     }
 
-    fn handle_ui(&mut self, command: UiCommand) {
-        match command {
-            UiCommand::SettingsChanged => self.on_settings_changed(),
-            UiCommand::RequestCapture => {
-                self.capture_failed = false;
-                self.start_capture();
-            }
-            UiCommand::Pause => self.pause(),
-            UiCommand::Resume => self.resume(),
-            UiCommand::PickRegion => self.start_picker(),
-            UiCommand::Quit => self.quit = true,
-        }
-    }
-
     fn handle_tray(&mut self, action: TrayAction) {
         match action {
             TrayAction::OpenSettings => self.open_settings(),
@@ -276,6 +254,7 @@ impl Runtime {
     fn handle_control(&mut self, command: ControlCommand) {
         match command {
             ControlCommand::OpenSettings => self.open_settings(),
+            ControlCommand::SettingsChanged => self.on_settings_changed(),
             ControlCommand::Capture => {
                 self.capture_failed = false;
                 self.start_capture();
@@ -1113,6 +1092,11 @@ impl Runtime {
     }
 
     fn periodic_setup(&mut self) {
+        if let Some(child) = &mut self.settings_child
+            && !matches!(child.try_wait(), Ok(None))
+        {
+            self.settings_child = None;
+        }
         if self.last_setup_check.elapsed() < Duration::from_secs(2) {
             return;
         }
@@ -1224,42 +1208,41 @@ impl Runtime {
     }
 
     fn open_settings(&mut self) {
-        if self.settings_open.swap(true, Ordering::SeqCst) {
-            return;
+        // A Wayland window cannot be raised from another process. Replace any
+        // still-running settings window so a tray click always produces a
+        // visible window instead of silently focusing a hidden one.
+        if let Some(mut child) = self.settings_child.take()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let controller = SettingsController::load(self.controller.path());
-        let picker = self.picker_state.clone();
-        let commands = self.ui_tx.clone();
-        let capture_granted = self.capture_granted.clone();
-        let paused = self.paused.clone();
-        let runtime_status = self.status_text.clone();
-        let flag = self.settings_open.clone();
-        let spawned = thread::Builder::new()
-            .name("overglot-settings".into())
-            .spawn(move || {
-                if let Err(error) = run_settings(
-                    controller,
-                    SettingsHandles {
-                        picker,
-                        commands,
-                        capture_granted,
-                        paused,
-                        controls_enabled: true,
-                        runtime_status,
-                    },
-                ) {
-                    error!("settings window failed: {error}");
-                }
-                flag.store(false, Ordering::SeqCst);
-            });
-        if let Err(error) = spawned {
-            self.settings_open.store(false, Ordering::SeqCst);
-            self.set_error(format!("could not open settings: {error}"));
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.set_error(format!("could not locate overglot: {error}"));
+                return;
+            }
+        };
+        let spawned = Command::new(exe)
+            .arg("settings")
+            .arg("--client")
+            .arg("--config")
+            .arg(self.controller.path())
+            .stdin(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(child) => self.settings_child = Some(child),
+            Err(error) => self.set_error(format!("could not open settings: {error}")),
         }
     }
 
     fn shutdown(&mut self) {
         info!("overglot shutting down");
+        if let Some(mut child) = self.settings_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         self.picker = None;
         if self.pipeline_active {
             self.handle_pipeline(PipelineEvent::Shutdown {

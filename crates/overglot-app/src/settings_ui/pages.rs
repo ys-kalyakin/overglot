@@ -51,11 +51,7 @@ impl SettingsApp {
                         }
                     });
                 });
-                ui.add(
-                    egui::ProgressBar::new(done as f32 / total as f32)
-                        .desired_width(f32::INFINITY)
-                        .show_percentage(),
-                );
+                theme::progress_bar(ui, done as f32 / total as f32);
                 ui.add_space(4.0);
                 let next: Vec<&str> = remaining.iter().map(|item| setup_label(*item)).collect();
                 theme::help_text(ui, &format!("Осталось: {}", next.join(", ")));
@@ -474,23 +470,17 @@ impl SettingsApp {
                 "OCR-модели",
                 Some("PP-OCRv6 распознаёт японский и английский текст локально."),
             );
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(model_label).color(theme::TEXT));
-                if let Some(progress) = model_progress {
-                    ui.add(
-                        egui::ProgressBar::new(progress)
-                            .desired_width(160.0)
-                            .show_percentage(),
-                    );
-                }
-            });
+            ui.label(RichText::new(model_label).color(theme::TEXT));
+            if let Some(progress) = model_progress {
+                theme::progress_bar(ui, progress);
+            }
             if let Some(error) = &model_error {
                 ui.label(RichText::new(error).small().color(theme::ERROR));
             }
             if let Some(location) = &location {
                 theme::value_row(ui, "Расположение", location);
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(can_download, Button::new("Скачать / восстановить"))
                     .clicked()
@@ -702,11 +692,7 @@ impl SettingsApp {
                     theme::status_chip(ui, "Готово", theme::SUCCESS);
                 }
             });
-            ui.add(
-                egui::ProgressBar::new(done as f32 / total as f32)
-                    .desired_width(f32::INFINITY)
-                    .show_percentage(),
-            );
+            theme::progress_bar(ui, done as f32 / total as f32);
             theme::help_text(
                 ui,
                 "Перевод запустится автоматически, когда все шаги будут выполнены.",
@@ -741,11 +727,7 @@ impl SettingsApp {
                 if item == SetupItem::Models
                     && let Some(progress) = self.model.state().progress()
                 {
-                    ui.add(
-                        egui::ProgressBar::new(progress)
-                            .desired_width(f32::INFINITY)
-                            .show_percentage(),
-                    );
+                    theme::progress_bar(ui, progress);
                 }
             });
             ui.add_space(8.0);
@@ -813,11 +795,11 @@ impl SettingsApp {
 }
 
 fn setup_status_mark(ui: &mut egui::Ui, complete: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
     let painter = ui.painter();
     let center = rect.center();
     if complete {
-        painter.circle_filled(center, 9.0, theme::SUCCESS);
+        painter.circle_filled(center, 10.0, theme::SUCCESS);
         painter.line_segment(
             [center + Vec2::new(-4.0, 0.0), center + Vec2::new(-1.0, 3.0)],
             egui::Stroke::new(2.0, theme::ACCENT_INK),
@@ -827,7 +809,7 @@ fn setup_status_mark(ui: &mut egui::Ui, complete: bool) {
             egui::Stroke::new(2.0, theme::ACCENT_INK),
         );
     } else {
-        painter.circle_stroke(center, 8.0, egui::Stroke::new(1.5, theme::BORDER));
+        painter.circle_stroke(center, 9.0, egui::Stroke::new(1.5, theme::BORDER));
     }
 }
 
