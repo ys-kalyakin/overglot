@@ -88,6 +88,11 @@ it is unset, calibration falls back to the portal mapping id; before capture the
 picker uses the only enabled output and refuses to guess when several monitors
 are connected.
 
+The saved region belongs to the active game profile; selecting another profile
+applies that profile's region immediately. `[capture] output` remains global.
+The portal chooses the captured monitor, so a game moved to another monitor
+needs a new grant even when a profile is configured.
+
 The same fractions are applied to:
 
 - the capture buffer, for cropping (`crop_region`);

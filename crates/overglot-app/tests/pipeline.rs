@@ -1294,7 +1294,7 @@ fn settings_change_that_does_not_affect_the_key_preserves_the_cache() {
 }
 
 #[test]
-fn settings_change_clears_the_cache_and_updates_the_next_request() {
+fn settings_change_updates_the_next_request() {
     let mut h = Harness::new();
     h.frame(0);
     h.text("こんにちは世界です");
@@ -1324,6 +1324,40 @@ fn settings_change_clears_the_cache_and_updates_the_next_request() {
         .expect("a fresh translation request");
     assert_eq!(request.context().target_language(), "en");
     assert_eq!(request.context().game_notes(), "GTA: San Andreas glossary");
+}
+
+#[test]
+fn switching_back_to_a_previous_context_reuses_the_cache() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Привет");
+
+    let mut other = config();
+    other.target_language = "en".into();
+    h.settings(other);
+    h.frame(200);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Hello");
+
+    h.settings(config());
+    h.frame(100);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(
+        translate_actions(&actions),
+        0,
+        "the cached translation from the previous context should be reused"
+    );
+    let panel = h.panel(&actions).expect("cached panel");
+    assert!(
+        panel.entries().iter().any(|entry| entry.text() == "Привет"),
+        "{panel:?}"
+    );
 }
 
 #[test]

@@ -56,7 +56,7 @@ The system SHALL include up to the configured number of previous subtitle lines 
 - **THEN** the request uses the available completed context and does not wait for the pending lines
 
 ### Requirement: Translation cache
-The system SHALL cache translations keyed by normalized source text and the active translation context, including provider endpoint, model, languages, prompt, and game notes. It SHALL keep a bounded in-memory layer backed by a bounded persistent store loaded at startup. A cache hit from either layer SHALL return without a provider call. Changing any context component SHALL invalidate both layers. A completed translation SHALL be cached when it arrives, even if its source line is no longer current.
+The system SHALL cache translations keyed by normalized source text and the active translation context, including provider endpoint, model, languages, prompt, and game notes. It SHALL keep a bounded in-memory layer backed by a bounded persistent store loaded at startup. A cache hit from either layer SHALL return without a provider call. Context components SHALL be part of the key; changing a context component SHALL make previous entries unreachable for the new context but SHALL NOT clear the store. Switching game profiles SHALL NOT clear either layer. A completed translation SHALL be cached when it arrives, even if its source line is no longer current.
 
 #### Scenario: Repeated line
 - **WHEN** normalized text identical to a cached entry is recognized under the same context
@@ -64,7 +64,11 @@ The system SHALL cache translations keyed by normalized source text and the acti
 
 #### Scenario: Context change
 - **WHEN** the provider endpoint, model, language pair, prompt, or game information changes
-- **THEN** both the in-memory and persistent caches are cleared and subsequent lines are translated again
+- **THEN** subsequent lookups miss for the new context, earlier entries remain in the bounded store, and the cache is not cleared
+
+#### Scenario: Profile switch
+- **WHEN** the active game profile changes
+- **THEN** the cache is preserved and entries for the previous profile remain available
 
 #### Scenario: Late result is cached
 - **WHEN** a translation completes after its source line stopped being current but the result belongs to a line that is still displayed or queued
@@ -73,6 +77,10 @@ The system SHALL cache translations keyed by normalized source text and the acti
 #### Scenario: Partial stream is not cached
 - **WHEN** a streamed translation has delivered only part of its text
 - **THEN** no cache entry is written until the final cleaned translation arrives
+
+#### Scenario: Switch back
+- **WHEN** the user switches back to a previous profile and recognizes identical text with the same context
+- **THEN** the earlier translation is served without a provider request
 
 ### Requirement: Persistent cache lifecycle
 The system SHALL persist cached translations across application restarts under the XDG cache directory and SHALL bound the store by a fixed maximum number of entries and file size. When a limit is reached, it SHALL evict the least recently used entries. When an existing store exceeds a limit at startup, it SHALL keep only the most recently used entries. The cache directory SHALL be owner-only (`0700`) and the cache file SHALL be owner-only (`0600`).

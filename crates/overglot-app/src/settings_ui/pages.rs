@@ -5,11 +5,12 @@ use std::sync::atomic::Ordering;
 use eframe::egui::{self, Align, Button, Layout, RichText, Sense, TextEdit, Vec2};
 use overglot_core::SourceLanguage;
 use overglot_settings::{
-    CaptureBackendKind, DEEPSEEK_API_KEY_ENV, OcrEngineKind, OverlayBackendKind, ProviderPreset,
-    SetupItem, TRANSLATION_API_KEY_ENV, mask_secret, resolve_credential,
+    CaptureBackendKind, DEEPSEEK_API_KEY_ENV, DEFAULT_PROFILE_SLUG, OcrEngineKind,
+    OverlayBackendKind, ProviderPreset, SettingsDraft, SetupItem, TRANSLATION_API_KEY_ENV,
+    mask_secret, resolve_credential,
 };
 
-use super::{SettingsApp, SettingsPage, theme};
+use super::{SettingsApp, SettingsPage, UiCommand, theme};
 
 impl SettingsApp {
     pub(super) fn overview_page(&mut self, ui: &mut egui::Ui) {
@@ -116,6 +117,7 @@ impl SettingsApp {
         let credential = credential_summary(config);
         theme::card(ui, |ui| {
             theme::section_title(ui, "Текущая конфигурация", None);
+            theme::value_row(ui, "Профиль", self.controller.active_profile_name());
             theme::value_row(ui, "Игровой монитор", monitor);
             theme::value_row(ui, "Область субтитров", region);
             theme::value_row(ui, "Языки", languages);
@@ -146,7 +148,9 @@ impl SettingsApp {
             theme::section_title(
                 ui,
                 "Языки",
-                Some("Исходный язык можно определить автоматически."),
+                Some(
+                    "Исходный язык можно определить автоматически. Языки и информация об игре сохраняются в активном профиле.",
+                ),
             );
             if theme::segmented(
                 ui,
@@ -216,7 +220,9 @@ impl SettingsApp {
             theme::section_title(
                 ui,
                 "Информация об игре",
-                Some("Имена персонажей, термины и глоссарий. Передаётся в каждом запросе."),
+                Some(
+                    "Имена персонажей, термины и глоссарий. Передаётся в каждом запросе и сохраняется в активном профиле.",
+                ),
             );
             changed |= ui
                 .add(
@@ -505,7 +511,9 @@ impl SettingsApp {
             theme::section_title(
                 ui,
                 "Область субтитров",
-                Some("Область хранится в долях монитора и переживает смену разрешения."),
+                Some(
+                    "Область хранится в долях монитора и переживает смену разрешения. Сохраняется в активном профиле.",
+                ),
             );
             theme::value_row(
                 ui,
@@ -819,6 +827,265 @@ impl SettingsApp {
         });
     }
 
+    pub(super) fn profiles_page(&mut self, ui: &mut egui::Ui) {
+        let active_slug = self.controller.active_profile_slug().to_owned();
+        let active_name = self.controller.active_profile_name().to_owned();
+        let setup = self.controller.config().setup.clone();
+        let summaries = self.controller.profile_summaries();
+
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Активный профиль",
+                Some("Регион, языки и информация об игре применяются к выбранной игре."),
+            );
+            theme::value_row(ui, "Название", &active_name);
+            theme::value_row(ui, "Идентификатор", &active_slug);
+            let setup_label = if setup.region_confirmed && setup.languages_confirmed {
+                "Готов"
+            } else {
+                "Регион или языки не подтверждены"
+            };
+            theme::value_row(ui, "Настройка", setup_label);
+        });
+
+        ui.add_space(12.0);
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Все профили",
+                Some("Новый профиль начинает с глобальных значений и требует подтверждения."),
+            );
+            for summary in &summaries {
+                ui.horizontal(|ui| {
+                    let marker = if summary.active { "●" } else { "○" };
+                    ui.label(RichText::new(marker).color(if summary.active {
+                        theme::ACCENT
+                    } else {
+                        theme::MUTED
+                    }));
+                    ui.label(RichText::new(&summary.name).strong().color(theme::TEXT));
+                    ui.label(
+                        RichText::new(format!("({})", summary.slug))
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                    if !summary.valid {
+                        ui.label(RichText::new("ошибка файла").small().color(theme::ERROR));
+                    } else if !summary.setup_complete {
+                        ui.label(
+                            RichText::new("настройка не завершена")
+                                .small()
+                                .color(theme::WARNING),
+                        );
+                    }
+                    if !summary.active
+                        && summary.valid
+                        && theme::secondary_button(ui, "Выбрать").clicked()
+                    {
+                        self.select_profile_from_ui(&summary.slug);
+                    }
+                });
+            }
+        });
+
+        ui.add_space(12.0);
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Переименовать активный профиль",
+                Some("Идентификатор профиля не меняется."),
+            );
+            ui.add(
+                TextEdit::singleline(&mut self.profile_rename_input)
+                    .desired_width(320.0)
+                    .hint_text("Название профиля"),
+            );
+            if theme::secondary_button(ui, "Переименовать").clicked() {
+                self.rename_active_profile_from_ui();
+            }
+        });
+
+        ui.add_space(12.0);
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Новый профиль",
+                Some("Создать пустой профиль или копию активного."),
+            );
+            ui.add(
+                TextEdit::singleline(&mut self.profile_name_input)
+                    .desired_width(320.0)
+                    .hint_text("Название игры"),
+            );
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "Создать").clicked() {
+                    self.create_profile_from_ui();
+                }
+                if theme::secondary_button(ui, "Дублировать активный").clicked()
+                {
+                    self.duplicate_active_profile_from_ui();
+                }
+            });
+        });
+
+        if active_slug != DEFAULT_PROFILE_SLUG {
+            ui.add_space(12.0);
+            if theme::secondary_button(ui, "Удалить активный профиль…").clicked()
+            {
+                self.profile_delete = Some(active_slug.clone());
+            }
+        }
+        if let Some(slug) = self.profile_delete.clone() {
+            let name = summaries
+                .iter()
+                .find(|summary| summary.slug == slug)
+                .map(|summary| summary.name.clone())
+                .unwrap_or_else(|| slug.clone());
+            theme::card(ui, |ui| {
+                theme::section_title(
+                    ui,
+                    "Удалить профиль?",
+                    Some("Это действие нельзя отменить."),
+                );
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, "Удалить").clicked() {
+                        self.delete_profile_from_ui(&slug);
+                    }
+                    if theme::secondary_button(ui, "Отмена").clicked() {
+                        self.profile_delete = None;
+                    }
+                });
+                theme::help_text(ui, &format!("Профиль «{name}» будет удалён."));
+            });
+        }
+
+        if let Some(error) = &self.profile_error {
+            ui.add_space(8.0);
+            theme::banner(ui, error, theme::ERROR);
+            if self.controller.active_profile_slug() != self.draft.profile_slug()
+                && theme::secondary_button(ui, "Перезагрузить настройки").clicked()
+            {
+                self.reload_after_external_profile_change();
+            }
+        }
+        if let Some(notice) = &self.profile_notice {
+            ui.add_space(8.0);
+            theme::banner(ui, notice, theme::SUCCESS);
+        }
+    }
+
+    fn save_draft_before_profile_action(&mut self) -> bool {
+        if !self.draft.is_dirty() {
+            return true;
+        }
+        if self.draft.save(&mut self.controller) {
+            self.send(UiCommand::SettingsChanged);
+            true
+        } else {
+            self.profile_error = Some(
+                "Исправьте настройки перед сменой профиля. Если профиль изменился извне, перезагрузите окно."
+                    .into(),
+            );
+            false
+        }
+    }
+
+    fn after_profile_change(&mut self, message: &str) {
+        self.draft = SettingsDraft::new(self.controller.config());
+        self.profile_rename_input = self.controller.active_profile_name().to_owned();
+        self.profile_name_input.clear();
+        self.profile_delete = None;
+        self.profile_error = None;
+        self.profile_notice = Some(message.to_owned());
+        self.status = Some(message.to_owned());
+        self.send(UiCommand::SettingsChanged);
+    }
+
+    fn select_profile_from_ui(&mut self, slug: &str) {
+        if !self.save_draft_before_profile_action() {
+            return;
+        }
+        match self.controller.select_profile(slug) {
+            Ok(()) => {
+                let name = self.controller.active_profile_name().to_owned();
+                self.after_profile_change(&format!("Профиль выбран: {name}"));
+            }
+            Err(error) => self.profile_error = Some(error.to_string()),
+        }
+    }
+
+    fn create_profile_from_ui(&mut self) {
+        let name = self.profile_name_input.trim().to_owned();
+        if name.is_empty() {
+            self.profile_error = Some("Введите название профиля".into());
+            return;
+        }
+        if !self.save_draft_before_profile_action() {
+            return;
+        }
+        match self.controller.create_profile(&name) {
+            Ok(_) => self.after_profile_change(&format!("Профиль создан: {name}")),
+            Err(error) => self.profile_error = Some(error.to_string()),
+        }
+    }
+
+    fn duplicate_active_profile_from_ui(&mut self) {
+        let name = self.profile_name_input.trim().to_owned();
+        if name.is_empty() {
+            self.profile_error = Some("Введите название профиля".into());
+            return;
+        }
+        let source = self.controller.active_profile_slug().to_owned();
+        if !self.save_draft_before_profile_action() {
+            return;
+        }
+        match self.controller.duplicate_profile(&source, &name) {
+            Ok(_) => self.after_profile_change(&format!("Профиль создан: {name}")),
+            Err(error) => self.profile_error = Some(error.to_string()),
+        }
+    }
+
+    fn rename_active_profile_from_ui(&mut self) {
+        let slug = self.controller.active_profile_slug().to_owned();
+        let name = self.profile_rename_input.trim().to_owned();
+        if name.is_empty() {
+            self.profile_error = Some("Введите название профиля".into());
+            return;
+        }
+        if !self.save_draft_before_profile_action() {
+            return;
+        }
+        match self.controller.rename_profile(&slug, &name) {
+            Ok(()) => self.after_profile_change(&format!("Профиль переименован: {name}")),
+            Err(error) => self.profile_error = Some(error.to_string()),
+        }
+    }
+
+    fn delete_profile_from_ui(&mut self, slug: &str) {
+        if slug == DEFAULT_PROFILE_SLUG {
+            self.profile_error = Some("Профиль default нельзя удалить".into());
+            return;
+        }
+        if !self.save_draft_before_profile_action() {
+            return;
+        }
+        match self.controller.delete_profile(slug) {
+            Ok(()) => self.after_profile_change("Профиль удалён; активен default"),
+            Err(error) => self.profile_error = Some(error.to_string()),
+        }
+    }
+
+    fn reload_after_external_profile_change(&mut self) {
+        self.controller.reload();
+        self.draft = SettingsDraft::new(self.controller.config());
+        self.profile_rename_input = self.controller.active_profile_name().to_owned();
+        self.profile_delete = None;
+        self.profile_error = None;
+        self.profile_notice = Some("Настройки перезагружены".into());
+        self.send(UiCommand::SettingsChanged);
+    }
+
     pub(super) fn setup_page(&mut self, ui: &mut egui::Ui) {
         let facts = self.setup_facts();
         let remaining = facts.remaining();
@@ -841,6 +1108,11 @@ impl SettingsApp {
                 "Перевод запустится автоматически, когда все шаги будут выполнены.",
             );
         });
+
+        theme::help_text(
+            ui,
+            "Регион и языковая пара сохраняются в активном профиле; ключ и OCR-модели общие для всех профилей.",
+        );
 
         ui.add_space(12.0);
         for item in SetupItem::ALL {

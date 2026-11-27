@@ -98,6 +98,7 @@ pub struct SettingsHandles {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsPage {
     Overview,
+    Profiles,
     Overlay,
     Translation,
     Capture,
@@ -109,6 +110,7 @@ impl SettingsPage {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Overview => "Обзор",
+            Self::Profiles => "Профили",
             Self::Overlay => "Оверлей",
             Self::Translation => "Перевод",
             Self::Capture => "Захват",
@@ -120,6 +122,7 @@ impl SettingsPage {
     pub(crate) fn subtitle(self) -> &'static str {
         match self {
             Self::Overview => "Состояние приложения и быстрые действия",
+            Self::Profiles => "Игровые профили и переключение",
             Self::Overlay => "Внешний вид и поведение панели перевода",
             Self::Translation => "Языки, контекст и OpenAI-совместимый провайдер",
             Self::Capture => "Монитор, регион субтитров и OCR-модели",
@@ -130,12 +133,13 @@ impl SettingsPage {
 }
 
 pub(crate) fn available_pages(setup_incomplete: bool) -> Vec<SettingsPage> {
-    let mut pages = Vec::with_capacity(6);
+    let mut pages = Vec::with_capacity(7);
     if setup_incomplete {
         pages.push(SettingsPage::Setup);
     }
     pages.extend([
         SettingsPage::Overview,
+        SettingsPage::Profiles,
         SettingsPage::Overlay,
         SettingsPage::Translation,
         SettingsPage::Capture,
@@ -153,6 +157,9 @@ pub(crate) fn initial_page(setup_incomplete: bool) -> SettingsPage {
 }
 
 pub(crate) fn page_for_field(field: &str) -> Option<SettingsPage> {
+    if field.starts_with("profile.") {
+        return Some(SettingsPage::Profiles);
+    }
     if field == "overlay.style"
         || field.starts_with("overlay.style.")
         || field == "dialogue.advance_mode"
@@ -262,6 +269,12 @@ struct SettingsApp {
     runtime_picker: bool,
     runtime_status: Arc<Mutex<String>>,
     api_key_input: String,
+    profile_name_input: String,
+    profile_rename_input: String,
+    profile_delete: Option<String>,
+    profile_error: Option<String>,
+    profile_notice: Option<String>,
+    last_profile_check: Instant,
     font_families: &'static [String],
     font_filter: String,
     model: ModelUi,
@@ -289,6 +302,7 @@ impl SettingsApp {
             ),
             Err(error) => (None, Some(error.to_string())),
         };
+        let active_profile_name = controller.active_profile_name().to_owned();
         let mut app = Self {
             draft: SettingsDraft::new(controller.config()),
             page: SettingsPage::Overview,
@@ -306,6 +320,12 @@ impl SettingsApp {
             runtime_picker: handles.runtime_picker,
             runtime_status: handles.runtime_status,
             api_key_input: String::new(),
+            profile_name_input: String::new(),
+            profile_rename_input: active_profile_name,
+            profile_delete: None,
+            profile_error: None,
+            profile_notice: None,
+            last_profile_check: Instant::now(),
             font_families: overglot_overlay::layout::font_families(),
             font_filter: String::new(),
             model: ModelUi::new(),
@@ -588,6 +608,26 @@ impl SettingsApp {
         }
     }
 
+    fn poll_profile_changes(&mut self) {
+        if self.last_profile_check.elapsed() < Duration::from_millis(750) {
+            return;
+        }
+        self.last_profile_check = Instant::now();
+        self.controller.reload();
+        if self.controller.active_profile_slug() != self.draft.profile_slug() {
+            if self.draft.is_dirty() {
+                self.profile_error = Some(
+                    "Активный профиль изменён извне. Сохраните настройки или перезагрузите окно."
+                        .into(),
+                );
+            } else {
+                self.draft = SettingsDraft::new(self.controller.config());
+                self.profile_rename_input = self.controller.active_profile_name().to_owned();
+                self.status = Some("Активный профиль изменён".into());
+            }
+        }
+    }
+
     fn status_badge(&self) -> (String, Color32) {
         if self.paused.load(Ordering::SeqCst) {
             return ("Пауза".into(), theme::WARNING);
@@ -627,6 +667,10 @@ impl SettingsApp {
                 theme::page_header(ui, title, subtitle);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let profile = self.controller.active_profile_name().to_owned();
+                if !profile.is_empty() {
+                    theme::status_chip(ui, &format!("Профиль: {profile}"), theme::ACCENT);
+                }
                 match &state {
                     SaveState::Saved => theme::status_chip(ui, "Сохранено", theme::SUCCESS),
                     SaveState::Saving => theme::status_chip(ui, "Сохранение…", theme::WARNING),
@@ -843,6 +887,7 @@ impl SettingsApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match page {
                         SettingsPage::Overview => self.overview_page(ui),
+                        SettingsPage::Profiles => self.profiles_page(ui),
                         SettingsPage::Translation => self.translation_page(ui),
                         SettingsPage::Capture => self.capture_page(ui),
                         SettingsPage::Advanced => self.advanced_page(ui),
@@ -859,6 +904,7 @@ impl eframe::App for SettingsApp {
         let ctx = ui.ctx().clone();
         self.poll_models();
         self.poll_picker(&ctx);
+        self.poll_profile_changes();
         if self.draft.auto_save(&mut self.controller, Instant::now()) {
             self.send(UiCommand::SettingsChanged);
         }
@@ -960,11 +1006,13 @@ mod tests {
     fn settings_pages_include_setup_only_while_incomplete() {
         let incomplete = available_pages(true);
         assert_eq!(incomplete.first(), Some(&SettingsPage::Setup));
-        assert_eq!(incomplete.len(), 6);
+        assert_eq!(incomplete.len(), 7);
+        assert!(incomplete.contains(&SettingsPage::Profiles));
 
         let complete = available_pages(false);
         assert!(!complete.contains(&SettingsPage::Setup));
-        assert_eq!(complete.len(), 5);
+        assert_eq!(complete.len(), 6);
+        assert!(complete.contains(&SettingsPage::Profiles));
     }
 
     #[test]
@@ -992,6 +1040,11 @@ mod tests {
         assert_eq!(
             page_for_field("setup.languages_confirmed"),
             Some(SettingsPage::Setup)
+        );
+        assert_eq!(page_for_field("profile.name"), Some(SettingsPage::Profiles));
+        assert_eq!(
+            page_for_field("profile.active"),
+            Some(SettingsPage::Profiles)
         );
         assert_eq!(page_for_field("version"), None);
     }

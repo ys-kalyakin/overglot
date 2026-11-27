@@ -4,7 +4,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -54,6 +54,8 @@ use crate::{
 enum RuntimeCommand {
     Tray(TrayAction),
     Control(ControlCommand),
+    /// A control command whose caller waits for the result of applying it.
+    ControlSync(ControlCommand, SyncSender<ControlReply>),
     CaptureStarted(Result<StartedCapture, CaptureError>),
     OcrLoaded(Result<OcrService, OcrError>),
     TranslationLoaded(Box<Result<TranslationService, String>>),
@@ -235,6 +237,10 @@ impl Runtime {
         match command {
             RuntimeCommand::Tray(action) => self.handle_tray(action),
             RuntimeCommand::Control(command) => self.handle_control(command),
+            RuntimeCommand::ControlSync(command, reply) => {
+                let result = self.handle_control_sync(command);
+                let _ = reply.send(result);
+            }
             RuntimeCommand::CaptureStarted(result) => self.on_capture_started(result),
             RuntimeCommand::OcrLoaded(result) => self.on_ocr_loaded(result),
             RuntimeCommand::TranslationLoaded(result) => self.on_translation_loaded(*result),
@@ -247,6 +253,11 @@ impl Runtime {
             TrayAction::Pause => self.pause(),
             TrayAction::Resume => self.resume(),
             TrayAction::PickRegion => self.start_picker(),
+            TrayAction::SelectProfile(name) => {
+                if let Err(error) = self.apply_profile(&name) {
+                    self.set_error(format!("could not switch profile: {error}"));
+                }
+            }
             TrayAction::Quit => self.quit = true,
         }
     }
@@ -264,7 +275,36 @@ impl Runtime {
             ControlCommand::PickRegion => self.start_picker(),
             ControlCommand::Quit => self.quit = true,
             ControlCommand::Status => {}
+            ControlCommand::Profile(name) => {
+                if let Err(error) = self.apply_profile(&name) {
+                    self.set_error(format!("could not switch profile: {error}"));
+                }
+            }
         }
+    }
+
+    fn handle_control_sync(&mut self, command: ControlCommand) -> ControlReply {
+        match command {
+            ControlCommand::Profile(name) => match self.apply_profile(&name) {
+                Ok(()) => ControlReply::Ok,
+                Err(error) => ControlReply::Error(error),
+            },
+            other => {
+                self.handle_control(other);
+                ControlReply::Ok
+            }
+        }
+    }
+
+    /// Applies a profile through the controller and the existing settings
+    /// reload path. The previous profile stays active on any error.
+    fn apply_profile(&mut self, name: &str) -> Result<(), String> {
+        self.controller
+            .select_profile(name)
+            .map_err(|error| error.to_string())?;
+        self.on_settings_changed();
+        self.refresh_tray_profiles();
+        Ok(())
     }
 
     fn pause(&mut self) {
@@ -1127,7 +1167,17 @@ impl Runtime {
         self.destroy_overlay();
         self.calibration_error = None;
         self.recalibrate();
+        self.refresh_tray_profiles();
         self.ensure_ready();
+    }
+
+    fn refresh_tray_profiles(&self) {
+        if let Some(tray) = &self.tray {
+            tray.set_profiles(
+                self.controller.profile_summaries(),
+                self.controller.active_profile_name().to_owned(),
+            );
+        }
     }
 
     fn refresh_models_ready(&mut self) {
@@ -1181,6 +1231,7 @@ impl Runtime {
         match TrayHandle::spawn(tray_tx) {
             Ok(tray) => {
                 self.tray = Some(tray);
+                self.refresh_tray_profiles();
                 let commands = self.commands.clone();
                 thread::Builder::new()
                     .name("overglot-tray-actions".into())
@@ -1219,6 +1270,25 @@ impl Runtime {
                                         .unwrap_or_else(|error| error.into_inner())
                                         .clone();
                                     let _ = connection.reply(&ControlReply::Status(text));
+                                }
+                                Ok(ControlCommand::Profile(name)) => {
+                                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                                    let sent = commands
+                                        .send(RuntimeCommand::ControlSync(
+                                            ControlCommand::Profile(name),
+                                            reply_tx,
+                                        ))
+                                        .is_ok();
+                                    let reply = if sent {
+                                        reply_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(
+                                            ControlReply::Error(
+                                                "the runtime did not apply the profile".into(),
+                                            ),
+                                        )
+                                    } else {
+                                        ControlReply::Error("runtime stopped".into())
+                                    };
+                                    let _ = connection.reply(&reply);
                                 }
                                 Ok(command) => {
                                     let sent =
@@ -1336,6 +1406,7 @@ mod tests {
         TranslationError, TranslationRequest, Translator,
     };
     use overglot_overlay::picker::PickerError;
+    use overglot_settings::DEFAULT_PROFILE_SLUG;
 
     use super::*;
     use crate::pipeline::state::{Pipeline, PipelineConfig, PipelineEvent, PipelineState};
@@ -1496,6 +1567,31 @@ mod tests {
             PipelineState::Paused
         );
         assert_eq!(runtime.translation.as_ref().unwrap().in_flight(), 0);
+    }
+
+    #[test]
+    fn applying_a_profile_switches_the_active_profile_and_reports_errors() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        let region = Region::new(0.2, 0.7, 0.6, 0.2).expect("region");
+        runtime.controller.set_region(region).unwrap();
+        runtime.controller.confirm_languages().unwrap();
+        let slug = runtime.controller.create_profile("Game B").unwrap();
+        assert_eq!(runtime.controller.active_profile_slug(), slug);
+
+        runtime.apply_profile("default").unwrap();
+        assert_eq!(
+            runtime.controller.active_profile_slug(),
+            DEFAULT_PROFILE_SLUG
+        );
+        assert_eq!(runtime.pipeline_config().target_language, "ru");
+
+        let before = runtime.controller.active_profile_slug().to_owned();
+        assert!(runtime.apply_profile("missing").is_err());
+        assert_eq!(runtime.controller.active_profile_slug(), before);
+        assert!(matches!(
+            runtime.handle_control_sync(ControlCommand::Profile("missing".into())),
+            ControlReply::Error(_)
+        ));
     }
 
     #[test]

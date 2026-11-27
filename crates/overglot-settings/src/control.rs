@@ -14,7 +14,7 @@ use thiserror::Error;
 const MAX_LINE: u64 = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
     OpenSettings,
     SettingsChanged,
@@ -24,24 +24,36 @@ pub enum ControlCommand {
     PickRegion,
     Quit,
     Status,
+    /// Select a game profile by display name or slug. The runtime replies with
+    /// `Ok` only after the profile has been applied.
+    Profile(String),
 }
 
 impl ControlCommand {
-    pub fn as_str(self) -> &'static str {
+    pub fn encode(&self) -> String {
         match self {
-            Self::OpenSettings => "open-settings",
-            Self::SettingsChanged => "settings-changed",
-            Self::Capture => "capture",
-            Self::Pause => "pause",
-            Self::Resume => "resume",
-            Self::PickRegion => "pick-region",
-            Self::Quit => "quit",
-            Self::Status => "status",
+            Self::OpenSettings => "open-settings".to_owned(),
+            Self::SettingsChanged => "settings-changed".to_owned(),
+            Self::Capture => "capture".to_owned(),
+            Self::Pause => "pause".to_owned(),
+            Self::Resume => "resume".to_owned(),
+            Self::PickRegion => "pick-region".to_owned(),
+            Self::Quit => "quit".to_owned(),
+            Self::Status => "status".to_owned(),
+            Self::Profile(name) => format!("profile {name}"),
         }
     }
 
     pub fn parse(input: &str) -> Result<Self, ControlError> {
-        match input.trim() {
+        let input = input.trim();
+        if let Some(name) = input.strip_prefix("profile ") {
+            let name = name.trim();
+            if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+                return Err(ControlError::Protocol("invalid profile name".into()));
+            }
+            return Ok(Self::Profile(name.to_owned()));
+        }
+        match input {
             "open-settings" => Ok(Self::OpenSettings),
             "settings-changed" => Ok(Self::SettingsChanged),
             "capture" => Ok(Self::Capture),
@@ -202,7 +214,7 @@ impl ControlClient {
         let mut stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
-        stream.write_all(command.as_str().as_bytes())?;
+        stream.write_all(command.encode().as_bytes())?;
         stream.write_all(b"\n")?;
         stream.flush()?;
 
@@ -240,9 +252,18 @@ mod tests {
             ControlCommand::PickRegion,
             ControlCommand::Quit,
             ControlCommand::Status,
+            ControlCommand::Profile("Elden Ring".into()),
         ] {
-            assert_eq!(ControlCommand::parse(command.as_str()).unwrap(), command);
+            assert_eq!(ControlCommand::parse(&command.encode()).unwrap(), command);
         }
+        assert!(matches!(
+            ControlCommand::parse("profile "),
+            Err(ControlError::Protocol(_))
+        ));
+        assert!(matches!(
+            ControlCommand::parse("profile bad\nname"),
+            Err(ControlError::Protocol(_))
+        ));
         assert_eq!(ControlReply::parse("ok\n").unwrap(), ControlReply::Ok);
         assert_eq!(
             ControlReply::parse("status:showing\n").unwrap(),

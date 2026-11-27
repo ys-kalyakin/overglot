@@ -7,21 +7,25 @@
 | Portal capture | Monitor frames | No |
 | Region crop | RGBA pixels | No |
 | OCR | Cropped pixels, recognized text | No |
-| Translation request | Subtitle text, target language, up to 3 previous lines, game notes | Yes, to DeepSeek |
+| Translation request | Subtitle text, target language, up to 3 previous lines, game notes | Yes, to the configured provider |
 | Translation cache | Recognized subtitle text, translations, game notes | No, local owner-only journal |
+| Game profiles | Region, languages, game notes, setup confirmations | No, local owner-only files |
 | Overlay | Translated text | No |
 | Model download | HTTPS GET of pinned model files | Inbound only |
 | Portal token / API key | Local config, portal D-Bus | No |
 
-No image data is encoded, attached, or uploaded. The DeepSeek request body is
+No image data is encoded, attached, or uploaded. The provider request body is
 plain chat messages; `crates/overglot-translation/tests/deepseek.rs` asserts
 that the body has only `messages`/`content` and no image, image URL, attachment,
 or file fields.
 
 ## Secrets
 
-- `DEEPSEEK_API_KEY` takes precedence over `[translation.deepseek].api_key`.
-- The config file is created mode `0600`; the directory is mode `0700`.
+- `OVERGLOT_TRANSLATION_API_KEY` takes precedence over the configured key;
+  `DEEPSEEK_API_KEY` remains a legacy fallback.
+- The global config file is created mode `0600`; its directory is mode `0700`.
+  Profile files are also mode `0600` in a mode `0700` directory and contain
+  game notes but never credentials.
 - The API key and portal restore token use `SecretString`, which redacts
   `Debug`/`Display`.
 - The process-wide logger wraps stderr with `RedactionRegistry`; every
@@ -43,7 +47,7 @@ delimiter boundary in `crates/overglot-translation/tests/prompt.rs`.
 
 ## Network
 
-- Only the DeepSeek chat endpoint and the HTTPS model host are contacted.
+- Only the configured chat endpoint and the HTTPS model host are contacted.
 - Model files are pinned by size and SHA-256; a mismatch is rejected and the
   temporary file is removed.
 - The model host is Hugging Face (`https://huggingface.co/PaddlePaddle/...`).

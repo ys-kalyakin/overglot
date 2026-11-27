@@ -9,12 +9,14 @@ pub mod control;
 mod controller;
 pub mod credentials;
 pub mod paths;
+mod profile;
 pub mod setup;
 
 pub use config::{
     CONFIG_VERSION, CaptureBackendKind, CaptureConfig, Config, ConfigError, DialogueConfig,
-    GeneralConfig, LoadedConfig, OcrConfig, OcrEngineKind, OpenAiConfig, OverlayBackendKind,
-    OverlayConfig, PipelineConfig, ProviderPreset, SetupConfig, TranslationConfig,
+    GeneralConfig, LEGACY_CONFIG_VERSION, LoadedConfig, OcrConfig, OcrEngineKind, OpenAiConfig,
+    OverlayBackendKind, OverlayConfig, PipelineConfig, ProviderPreset, SetupConfig,
+    TranslationConfig, is_valid_slug,
 };
 pub use control::{
     ControlClient, ControlCommand, ControlConnection, ControlError, ControlReply, ControlServer,
@@ -27,6 +29,10 @@ pub use credentials::{
 pub use paths::{
     config_path_from, default_config_path, default_translation_cache_path,
     translation_cache_path_from,
+};
+pub use profile::{
+    DEFAULT_PROFILE_SLUG, PROFILE_VERSION, Profile, ProfileStore, ProfileSummary, slugify,
+    validate_name,
 };
 pub use setup::{SetupFacts, SetupItem};
 

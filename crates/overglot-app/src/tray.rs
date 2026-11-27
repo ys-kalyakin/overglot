@@ -2,14 +2,16 @@ use std::sync::mpsc::Sender;
 
 use crate::pipeline::state::PipelineState;
 use ksni::blocking::Handle;
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{MenuItem, StandardItem, SubMenu};
+use overglot_settings::ProfileSummary;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayAction {
     OpenSettings,
     Pause,
     Resume,
     PickRegion,
+    SelectProfile(String),
     Quit,
 }
 
@@ -61,6 +63,8 @@ impl From<&PipelineState> for TrayStatus {
 /// so menu callbacks never block the D-Bus thread.
 pub struct OverglotTray {
     status: TrayStatus,
+    profiles: Vec<ProfileSummary>,
+    active_profile: String,
     actions: Sender<TrayAction>,
 }
 
@@ -68,6 +72,8 @@ impl OverglotTray {
     pub fn new(actions: Sender<TrayAction>) -> Self {
         Self {
             status: TrayStatus::Idle,
+            profiles: Vec::new(),
+            active_profile: String::new(),
             actions,
         }
     }
@@ -83,7 +89,15 @@ impl ksni::Tray for OverglotTray {
     }
 
     fn title(&self) -> String {
-        format!("overglot — {}", self.status.label())
+        if self.active_profile.is_empty() {
+            format!("overglot — {}", self.status.label())
+        } else {
+            format!(
+                "overglot — {} — {}",
+                self.active_profile,
+                self.status.label()
+            )
+        }
     }
 
     fn icon_name(&self) -> String {
@@ -102,9 +116,14 @@ impl ksni::Tray for OverglotTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
+        let description = if self.active_profile.is_empty() {
+            self.status.label()
+        } else {
+            format!("Profile: {}\n{}", self.active_profile, self.status.label())
+        };
         ksni::ToolTip {
             title: "overglot".into(),
-            description: self.status.label(),
+            description,
             ..Default::default()
         }
     }
@@ -139,6 +158,37 @@ impl ksni::Tray for OverglotTray {
                     label: "Pause".into(),
                     icon_name: "media-playback-pause".into(),
                     activate: Box::new(|tray: &mut Self| tray.send(TrayAction::Pause)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if !self.profiles.is_empty() {
+            let submenu = self
+                .profiles
+                .iter()
+                .map(|profile| {
+                    let label = if profile.active {
+                        format!("✓ {}", profile.name)
+                    } else {
+                        profile.name.clone()
+                    };
+                    let slug = profile.slug.clone();
+                    StandardItem {
+                        label,
+                        icon_name: "user-identity".into(),
+                        activate: Box::new(move |tray: &mut Self| {
+                            tray.send(TrayAction::SelectProfile(slug.clone()))
+                        }),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect();
+            items.push(
+                SubMenu {
+                    label: "Profiles".into(),
+                    submenu,
                     ..Default::default()
                 }
                 .into(),
@@ -193,6 +243,13 @@ impl TrayHandle {
         let _ = self.handle.update(|tray| tray.status = status);
     }
 
+    pub fn set_profiles(&self, profiles: Vec<ProfileSummary>, active_profile: String) {
+        let _ = self.handle.update(|tray| {
+            tray.profiles = profiles;
+            tray.active_profile = active_profile;
+        });
+    }
+
     pub fn shutdown(&self) {
         self.handle.shutdown().wait();
     }
@@ -215,6 +272,69 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn profile_labels(tray: &OverglotTray) -> Vec<String> {
+        tray.menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(submenu) if submenu.label == "Profiles" => Some(
+                    submenu
+                        .submenu
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            MenuItem::Standard(item) => Some(item.label),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn profiles_are_listed_in_a_submenu_with_the_active_one_marked() {
+        let (sender, receiver) = mpsc::channel();
+        let mut tray = OverglotTray::new(sender);
+        tray.profiles = vec![
+            ProfileSummary {
+                slug: "default".into(),
+                name: "Default".into(),
+                active: false,
+                setup_complete: true,
+                valid: true,
+                error: None,
+            },
+            ProfileSummary {
+                slug: "elden-ring".into(),
+                name: "Elden Ring".into(),
+                active: true,
+                setup_complete: true,
+                valid: true,
+                error: None,
+            },
+        ];
+        tray.active_profile = "Elden Ring".into();
+        assert_eq!(
+            profile_labels(&tray),
+            vec!["Default".to_owned(), "✓ Elden Ring".to_owned()]
+        );
+        let submenu = tray
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(submenu) if submenu.label == "Profiles" => Some(submenu),
+                _ => None,
+            })
+            .expect("profiles submenu");
+        if let MenuItem::Standard(item) = &submenu.submenu[1] {
+            (item.activate)(&mut tray);
+        }
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            TrayAction::SelectProfile("elden-ring".into())
+        );
     }
 
     #[test]

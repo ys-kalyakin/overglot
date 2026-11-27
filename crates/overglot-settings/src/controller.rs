@@ -1,4 +1,5 @@
 use std::{
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -6,15 +7,20 @@ use std::{
 use overglot_core::{Region, SecretString};
 
 use crate::{
-    Config, ConfigError,
+    CONFIG_VERSION, Config, ConfigError, LEGACY_CONFIG_VERSION,
     credentials::{ResolvedCredential, resolve_credential},
     paths::default_config_path,
+    profile::{DEFAULT_PROFILE_SLUG, Profile, ProfileStore, ProfileSummary},
 };
 
-/// Owns the current config and persists only validated changes. Invalid edits
-/// leave the old config and the file untouched and surface an error for the UI.
+/// Owns the merged configuration and persists only validated changes. The
+/// global document keeps the machine-wide settings and the defaults for new
+/// profiles; the active profile file keeps the game-specific values.
 pub struct SettingsController {
     path: PathBuf,
+    profiles: ProfileStore,
+    global: Config,
+    profile: Profile,
     config: Config,
     warnings: Vec<String>,
     last_error: Option<String>,
@@ -27,17 +33,40 @@ impl SettingsController {
 
     pub fn load(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
+        let profiles = ProfileStore::new(profiles_dir(&path));
         let loaded = Config::load(&path);
+        let mut warnings = loaded.warnings;
+        let mut global = loaded.config;
+
+        if global.version == LEGACY_CONFIG_VERSION
+            && path.is_file()
+            && let Err(error) = migrate_legacy(&path, &profiles, &mut global)
+        {
+            warnings.push(format!(
+                "profile migration: {error}; it will be retried on the next start"
+            ));
+        }
+
+        let (profile, active_slug) = load_active_profile(&profiles, &global, &mut warnings);
+        global.active_profile = active_slug;
+        let config = merged(&global, &profile);
         Self {
             path,
-            config: loaded.config,
-            warnings: loaded.warnings,
+            profiles,
+            global,
+            profile,
+            config,
+            warnings,
             last_error: None,
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn profiles_dir(&self) -> &Path {
+        self.profiles.dir()
     }
 
     pub fn config(&self) -> &Config {
@@ -52,24 +81,73 @@ impl SettingsController {
         self.last_error.as_deref()
     }
 
+    pub fn active_profile_slug(&self) -> &str {
+        &self.global.active_profile
+    }
+
+    pub fn active_profile_name(&self) -> &str {
+        &self.profile.name
+    }
+
+    pub fn profile_summaries(&self) -> Vec<ProfileSummary> {
+        let active = self.global.active_profile.as_str();
+        self.profiles
+            .list()
+            .into_iter()
+            .map(|mut summary| {
+                summary.active = summary.slug == active;
+                summary
+            })
+            .collect()
+    }
+
     /// Applies an edit and saves it only when the whole config validates.
+    /// Profile-owned fields go to the active profile file; global fields go to
+    /// the global file. The global file keeps its own values for the profile
+    /// fields as defaults for new profiles.
     pub fn update(&mut self, edit: impl FnOnce(&mut Config)) -> Result<(), ConfigError> {
+        let result = self.try_update(edit);
+        if let Err(error) = &result {
+            self.last_error = Some(error.to_string());
+        }
+        result
+    }
+
+    fn try_update(&mut self, edit: impl FnOnce(&mut Config)) -> Result<(), ConfigError> {
         let mut candidate = self.config.clone();
         edit(&mut candidate);
-        if let Err(error) = candidate.validate() {
-            self.last_error = Some(error.to_string());
-            return Err(error);
-        }
-        if let Err(error) = candidate.save(&self.path) {
-            self.last_error = Some(error.to_string());
-            return Err(error);
-        }
-        self.config = candidate;
+        candidate.validate()?;
+
+        let profile_candidate = Profile {
+            name: self.profile.name.clone(),
+            general: candidate.general.clone(),
+            region: candidate.region,
+            setup: candidate.setup.clone(),
+            advance_mode: candidate.dialogue.advance_mode,
+        };
+        profile_candidate.validate()?;
+
+        let mut global_candidate = candidate.clone();
+        global_candidate.version = CONFIG_VERSION;
+        global_candidate.active_profile = self.global.active_profile.clone();
+        global_candidate.general = self.global.general.clone();
+        global_candidate.region = self.global.region;
+        global_candidate.setup = self.global.setup.clone();
+        global_candidate.dialogue.advance_mode = self.global.dialogue.advance_mode;
+        global_candidate.validate()?;
+
+        self.profiles
+            .save(&self.global.active_profile, &profile_candidate)?;
+        global_candidate.save(&self.path)?;
+        self.global = global_candidate;
+        self.profile = profile_candidate;
+        self.config = merged(&self.global, &self.profile);
         self.last_error = None;
         Ok(())
     }
 
-    /// Saves the picker result and marks the region as confirmed.
+    /// Saves the picker result into the active profile and marks the region as
+    /// confirmed there.
     pub fn set_region(&mut self, region: Region) -> Result<(), ConfigError> {
         self.update(|config| {
             config.region = region;
@@ -77,8 +155,7 @@ impl SettingsController {
         })
     }
 
-    /// Marks the language pair reviewed. The UI calls this when the user
-    /// accepts the section, even if the defaults were left unchanged.
+    /// Marks the active profile's language pair as reviewed.
     pub fn confirm_languages(&mut self) -> Result<(), ConfigError> {
         self.update(|config| config.setup.languages_confirmed = true)
     }
@@ -99,12 +176,192 @@ impl SettingsController {
         resolve_credential(self.config.translation.openai.api_key.as_ref())
     }
 
+    pub fn resolve_profile(&self, name_or_slug: &str) -> Result<String, ConfigError> {
+        self.profiles.resolve(name_or_slug)
+    }
+
+    /// Selects a profile, persists the selection, and reloads the merged
+    /// configuration. The previous profile stays active if the target is
+    /// missing, invalid, or cannot be written.
+    pub fn select_profile(&mut self, name_or_slug: &str) -> Result<(), ConfigError> {
+        let slug = self.profiles.resolve(name_or_slug)?;
+        let (profile, profile_warnings) = if slug == DEFAULT_PROFILE_SLUG
+            && !self.profiles.path_for(DEFAULT_PROFILE_SLUG).is_file()
+        {
+            (
+                Profile::from_config(&self.global, "Default", true),
+                Vec::new(),
+            )
+        } else {
+            self.profiles.load(&slug)?
+        };
+        profile.validate()?;
+
+        let mut global_candidate = self.global.clone();
+        global_candidate.version = CONFIG_VERSION;
+        global_candidate.active_profile = slug;
+        global_candidate.validate()?;
+        global_candidate.save(&self.path)?;
+
+        self.global = global_candidate;
+        self.profile = profile;
+        self.config = merged(&self.global, &self.profile);
+        self.warnings.extend(profile_warnings);
+        self.last_error = None;
+        Ok(())
+    }
+
+    pub fn create_profile(&mut self, name: &str) -> Result<String, ConfigError> {
+        let profile = Profile::from_config(&self.global, name, false);
+        let slug = self.profiles.create(profile)?;
+        self.select_profile(&slug)?;
+        Ok(slug)
+    }
+
+    pub fn duplicate_profile(&mut self, source: &str, name: &str) -> Result<String, ConfigError> {
+        let source_slug = self.profiles.resolve(source)?;
+        let mut profile = self.profile_for_edit(&source_slug)?;
+        profile.name = name.to_owned();
+        let slug = self.profiles.create(profile)?;
+        self.select_profile(&slug)?;
+        Ok(slug)
+    }
+
+    pub fn rename_profile(
+        &mut self,
+        name_or_slug: &str,
+        new_name: &str,
+    ) -> Result<(), ConfigError> {
+        let slug = self.profiles.resolve(name_or_slug)?;
+        let mut profile = self.profile_for_edit(&slug)?;
+        profile.name = new_name.to_owned();
+        self.profiles.save_with_name(&slug, &profile)?;
+        if slug == self.global.active_profile {
+            self.profile = profile;
+            self.config = merged(&self.global, &self.profile);
+        }
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Loads a profile for editing. A missing default profile is synthesized
+    /// from the global defaults so renaming or duplicating it preserves them
+    /// even before the first save creates the file.
+    fn profile_for_edit(&self, slug: &str) -> Result<Profile, ConfigError> {
+        if slug == DEFAULT_PROFILE_SLUG && !self.profiles.path_for(DEFAULT_PROFILE_SLUG).is_file() {
+            Ok(Profile::from_config(&self.global, "Default", true))
+        } else {
+            self.profiles.load(slug).map(|(profile, _)| profile)
+        }
+    }
+
+    pub fn delete_profile(&mut self, name_or_slug: &str) -> Result<(), ConfigError> {
+        let slug = self.profiles.resolve(name_or_slug)?;
+        self.profiles.delete(&slug)?;
+        if slug == self.global.active_profile {
+            self.select_profile(DEFAULT_PROFILE_SLUG)?;
+        }
+        self.last_error = None;
+        Ok(())
+    }
+
     pub fn reload(&mut self) {
-        let loaded = Config::load(&self.path);
-        self.config = loaded.config;
-        self.warnings = loaded.warnings;
+        let reloaded = Self::load(self.path.clone());
+        self.profiles = reloaded.profiles;
+        self.global = reloaded.global;
+        self.profile = reloaded.profile;
+        self.config = reloaded.config;
+        self.warnings = reloaded.warnings;
         self.last_error = None;
     }
+}
+
+fn profiles_dir(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("profiles")
+}
+
+fn backup_path(config_path: &Path) -> PathBuf {
+    let name = config_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    config_path.with_file_name(format!("{name}.v1.bak"))
+}
+
+#[cfg(unix)]
+fn restrict_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_file(_path: &Path) {}
+
+fn migrate_legacy(
+    path: &Path,
+    profiles: &ProfileStore,
+    global: &mut Config,
+) -> Result<(), ConfigError> {
+    if path.is_file() {
+        let backup = backup_path(path);
+        fs::copy(path, &backup).map_err(ConfigError::Io)?;
+        restrict_file(&backup);
+    }
+    if !profiles.path_for(DEFAULT_PROFILE_SLUG).is_file() {
+        let profile = Profile::from_config(global, "Default", true);
+        profiles.save(DEFAULT_PROFILE_SLUG, &profile)?;
+    }
+    global.version = CONFIG_VERSION;
+    global.active_profile = DEFAULT_PROFILE_SLUG.to_owned();
+    global.save(path)
+}
+
+fn default_profile(profiles: &ProfileStore, global: &Config) -> (Profile, Vec<String>) {
+    if profiles.path_for(DEFAULT_PROFILE_SLUG).is_file() {
+        profiles.load(DEFAULT_PROFILE_SLUG).unwrap_or_else(|error| {
+            (
+                Profile::from_config(global, "Default", true),
+                vec![format!("profile `default`: {error}; using defaults")],
+            )
+        })
+    } else {
+        (Profile::from_config(global, "Default", true), Vec::new())
+    }
+}
+
+fn load_active_profile(
+    profiles: &ProfileStore,
+    global: &Config,
+    warnings: &mut Vec<String>,
+) -> (Profile, String) {
+    let requested = global.active_profile.clone();
+    if requested == DEFAULT_PROFILE_SLUG {
+        let (profile, profile_warnings) = default_profile(profiles, global);
+        warnings.extend(profile_warnings);
+        return (profile, DEFAULT_PROFILE_SLUG.to_owned());
+    }
+    match profiles.load(&requested) {
+        Ok((profile, profile_warnings)) => {
+            warnings.extend(profile_warnings);
+            (profile, requested)
+        }
+        Err(error) => {
+            warnings.push(format!("profile `{requested}`: {error}; using default"));
+            let (profile, profile_warnings) = default_profile(profiles, global);
+            warnings.extend(profile_warnings);
+            (profile, DEFAULT_PROFILE_SLUG.to_owned())
+        }
+    }
+}
+
+fn merged(global: &Config, profile: &Profile) -> Config {
+    let mut config = global.clone();
+    profile.apply_to(&mut config);
+    config.active_profile = global.active_profile.clone();
+    config
 }
 
 /// How long the settings window waits after the last edit before writing.
@@ -115,6 +372,7 @@ pub const AUTO_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// elapsed.
 pub struct SettingsDraft {
     draft: Config,
+    profile_slug: String,
     dirty: bool,
     last_edit: Option<Instant>,
     last_error: Option<ConfigError>,
@@ -124,6 +382,7 @@ impl SettingsDraft {
     pub fn new(config: &Config) -> Self {
         Self {
             draft: config.clone(),
+            profile_slug: config.active_profile.clone(),
             dirty: false,
             last_edit: None,
             last_error: None,
@@ -132,6 +391,10 @@ impl SettingsDraft {
 
     pub fn config(&self) -> &Config {
         &self.draft
+    }
+
+    pub fn profile_slug(&self) -> &str {
+        &self.profile_slug
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -185,12 +448,22 @@ impl SettingsDraft {
     ///
     /// The capture restore token is owned by the runtime, not by the settings
     /// window, so it is refreshed from disk before saving. This prevents a
-    /// token stored after the window loaded from being overwritten.
+    /// token stored after the window loaded from being overwritten. A draft
+    /// loaded for a different active profile is refused instead of overwriting
+    /// the newly selected profile.
     pub fn save(&mut self, controller: &mut SettingsController) -> bool {
         controller.reload();
+        if controller.active_profile_slug() != self.profile_slug {
+            self.last_error = Some(ConfigError::InvalidValue {
+                field: "profile.active",
+                message: "the active profile changed; reload the settings window".into(),
+            });
+            return false;
+        }
         self.draft.capture.restore_token = controller.config().capture.restore_token.clone();
         match controller.update(|config| *config = self.draft.clone()) {
             Ok(()) => {
+                self.profile_slug = controller.active_profile_slug().to_owned();
                 self.dirty = false;
                 self.last_edit = None;
                 self.last_error = None;
@@ -214,6 +487,7 @@ impl SettingsDraft {
 
     pub fn revert(&mut self, controller: &SettingsController) {
         self.draft = controller.config().clone();
+        self.profile_slug = controller.config().active_profile.clone();
         self.dirty = false;
         self.last_edit = None;
         self.last_error = None;

@@ -7,7 +7,8 @@ The install layout follows the XDG base directory specification:
 | `$PREFIX/bin/overglot` | Application binary |
 | `$PREFIX/share/applications/overglot.desktop` | Desktop entry |
 | `$PREFIX/share/icons/hicolor/scalable/apps/overglot.svg` | Icon |
-| `$XDG_CONFIG_HOME/overglot/config.toml` | User config (created on first save, mode 0600) |
+| `$XDG_CONFIG_HOME/overglot/config.toml` | Global config (created on first save, mode 0600) |
+| `$XDG_CONFIG_HOME/overglot/profiles/<slug>.toml` | Game profiles (mode 0600; directory 0700) |
 | `$XDG_DATA_HOME/overglot/models` | Verified OCR models |
 | `$XDG_RUNTIME_DIR/overglot/control.sock` | Single-instance control socket |
 

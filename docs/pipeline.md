@@ -248,10 +248,10 @@ stored in the config).
 - `RegionChanged` increments the generation, cancels, clears, resets the gate,
   and watches the new region.
 - `SettingsChanged` updates the config and prompt and performs the same reset.
-  It clears the translation cache only when a key-affecting field changed:
-  provider, model, target language, game notes, context line count, or minimum
-  context length. Advance mode, overlay layout, and concurrency changes keep
-  cached translations.
+  The translation cache is not cleared: context components are part of its
+  key, so old entries become unreachable for the new context but remain
+  available if the context returns. The persistent journal's LRU bounds prune
+  old entries. A profile switch uses this path.
 - `Shutdown` flushes the persistent cache, cancels, clears, hides, and emits
   `DestroyOverlay`; the runtime destroys the layer surface and joins its
   thread.
@@ -305,3 +305,16 @@ not block others.
 
 Frame gating has its own tests in `tests/frame_gate.rs`. Concurrent scheduling
 at the service level is covered by `translation_service` unit tests.
+
+## Profile switches
+
+Selecting a game profile is a configuration reset. The runtime applies the new
+region, source and target languages, game information, and advance mode, bumps
+the session generation, cancels in-flight translation requests, clears the line
+table, display queue, and conversational context, resets the frame gate, and
+hides the overlay. Results tagged with the previous generation are discarded
+and are not displayed or cached.
+
+The translation cache is not cleared. Its keys already include the provider,
+model, target language, game information, and prompt context, so entries for
+the previous profile remain available and a switch back can reuse them.

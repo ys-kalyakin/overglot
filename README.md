@@ -70,6 +70,15 @@ cargo run -p overglot-app -- capture
 # Choose the subtitle region directly on the game screen.
 cargo run -p overglot-app -- pick-region
 
+# List game profiles and mark the active one.
+cargo run -p overglot-app -- profiles
+
+# Select a profile in a running instance.
+cargo run -p overglot-app -- profile "Elden Ring"
+
+# Activate a profile and launch a game (installed binary, e.g. in Steam).
+overglot launch --profile "Elden Ring" -- %command%
+
 # Validate the OCR fixture set.
 python3 tests/fixtures/ocr/validate.py
 ```
@@ -89,8 +98,12 @@ The application will read
 is versioned, validated, and written atomically with owner-only permissions.
 
 ```toml
-version = 1
+version = 2
+active_profile = "default"
 
+# general, region, and dialogue.advance_mode are defaults for new profiles.
+# setup is retained for the default-profile migration. The active profile's
+# values live in profiles/<slug>.toml and override them.
 [general]
 source_language = "auto"   # auto | ja | en
 target_language = "ru"
@@ -172,11 +185,36 @@ warnings and replaced by defaults; a malformed file is preserved for inspection
 and the application still starts. The old `overlay.max_lines` field is ignored
 with a deprecation warning; `overlay.slot_lines` replaces it.
 
-`advance_mode` is an explicit choice. Use `manual` when the game waits for the
-player and `auto` when dialogue advances on its own. The mode is never inferred
-from subtitle timing. In auto mode a ready translation stays visible for
-`min_visible_ms` before the history scrolls, and lines that arrive faster than
-translation wait in a bounded queue.
+### Game profiles
+
+A profile is a named, game-specific override stored in
+`$XDG_CONFIG_HOME/overglot/profiles/<slug>.toml` with mode `0600` (the
+directory is `0700`). It owns the subtitle region, source language, target
+language, game information, dialogue advance mode, and the region/language
+setup confirmations. Provider, credentials, OCR models and tuning, capture
+backend and output, pipeline timing, and overlay appearance remain global.
+
+The active profile is stored in `active_profile` in `config.toml`. Existing
+version-1 configurations are migrated into a `default` profile and a
+`config.toml.v1.bak` backup is kept. Profiles are selected from the settings
+window, the tray, the `overglot profile` command, or a launcher wrapper:
+
+```sh
+# Steam launch options
+overglot launch --profile "Elden Ring" -- %command%
+```
+
+The wrapper activates the profile, starts Overglot in a detached process if it
+is not running, ensures capture is resumed, and then executes the game. An
+unknown profile fails before the game starts. A game on another monitor still
+needs a new portal grant: the portal chooses the captured monitor, and profiles
+do not change that source.
+
+`advance_mode` is an explicit, per-profile choice. Use `manual` when the game
+waits for the player and `auto` when dialogue advances on its own. The mode is
+never inferred from subtitle timing. In auto mode a ready translation stays
+visible for `min_visible_ms` before the history scrolls, and lines that arrive
+faster than translation wait in a bounded queue.
 
 `pipeline.min_text_chars` (default 15) drops recognized source text shorter than
 the configured character count before it can create a line, request a
@@ -201,10 +239,14 @@ file mode `0600`. The hot layer keeps 1,024 entries, and the journal is bounded
 to 20,000 entries and 32 MiB with least-recently-used pruning and automatic
 compaction.
 
-Only changes to the provider endpoint, model, target language, game notes, or
-context settings clear the cache. To reset it manually, stop the application and delete
-the journal; the next run starts empty and recreates the file. Deleting it is
-safe and is the rollback path for the persistent cache.
+Context components are part of the cache key. Changing the provider endpoint,
+model, target language, game notes, or context settings makes earlier entries
+unreachable for the new context, but it does not clear the journal; switching
+game profiles also preserves the cache, so returning to a profile can reuse its
+translations. The journal's existing entry and size bounds prune old entries.
+To reset it manually, stop the application and delete the journal; the next run
+starts empty and recreates the file. Deleting it is safe and is the rollback
+path for the persistent cache.
 
 ### Models
 

@@ -6,13 +6,13 @@
 
 use std::{
     error::Error,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use overglot_app::{
@@ -68,6 +68,32 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("profiles") => {
+            if let Err(error) = profiles_command() {
+                eprintln!("overglot: {error}");
+                std::process::exit(1);
+            }
+        }
+        Some("profile") => {
+            let Some(name) = arguments.get(1) else {
+                eprintln!("overglot: profile requires a name");
+                std::process::exit(2);
+            };
+            if arguments.len() > 2 {
+                eprintln!("overglot: unexpected arguments after the profile name");
+                std::process::exit(2);
+            }
+            if let Err(error) = profile_command(name) {
+                eprintln!("overglot: {error}");
+                std::process::exit(1);
+            }
+        }
+        Some("launch") => {
+            if let Err(error) = launch_command(&arguments[1..]) {
+                eprintln!("overglot: {error}");
+                std::process::exit(1);
+            }
+        }
         Some(other) => {
             eprintln!("overglot: unknown command `{other}`");
             print_help();
@@ -91,6 +117,10 @@ fn print_help() {
          overglot capture      ask the running instance to start capture\n  \
          overglot capture-once grant capture, save a 10 s sample, and store the token\n  \
          overglot pick-region  choose the subtitle area directly on the game screen\n  \
+         overglot profiles     list game profiles and mark the active one\n  \
+         overglot profile NAME select a game profile through the running instance\n  \
+         overglot launch --profile NAME -- COMMAND...\n  \
+                              activate the profile, start overglot if needed, then run COMMAND\n  \
          overglot --version    print the version\n\n\
          Environment:\n  \
          OVERGLOT_TRANSLATION_API_KEY  translation credential (overrides the config)\n  \
@@ -154,6 +184,192 @@ fn capture_command() -> Result<(), Box<dyn Error>> {
         .map_err(|error| format!("could not start capture: {error}"))?;
     println!("capture start requested");
     Ok(())
+}
+
+fn profiles_command() -> Result<(), Box<dyn Error>> {
+    let controller = load_controller();
+    for warning in controller.warnings() {
+        eprintln!("overglot: warning: {warning}");
+    }
+    for summary in controller.profile_summaries() {
+        let marker = if summary.active { "*" } else { " " };
+        let state = if !summary.valid {
+            " [invalid]"
+        } else if !summary.setup_complete {
+            " [setup incomplete]"
+        } else {
+            ""
+        };
+        println!("{marker} {} ({}){state}", summary.name, summary.slug);
+    }
+    Ok(())
+}
+
+fn profile_command(name: &str) -> Result<(), Box<dyn Error>> {
+    let socket = control_socket_path();
+    match ControlClient::send(&socket, ControlCommand::Profile(name.to_owned())) {
+        Ok(ControlReply::Ok) => {
+            println!("profile selected: {name}");
+            Ok(())
+        }
+        Ok(ControlReply::Error(error)) => Err(format!("could not select profile: {error}").into()),
+        Ok(ControlReply::Status(_)) => Err("unexpected status reply from overglot".into()),
+        Err(error) => Err(format!("overglot is not running: {error}").into()),
+    }
+}
+
+fn launch_command(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let (profile, command) = parse_launch_args(args)?;
+
+    // Resolve against the on-disk configuration so a typo fails before the
+    // game starts. The runtime validates again when the control command is
+    // applied.
+    let controller = load_controller();
+    let slug = controller.resolve_profile(&profile).map_err(|error| {
+        let available = controller
+            .profile_summaries()
+            .into_iter()
+            .map(|summary| format!("{} ({})", summary.name, summary.slug))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("unknown profile: {error}. Available profiles: {available}")
+    })?;
+
+    let socket = control_socket_path();
+    let first = ControlClient::send(&socket, ControlCommand::Profile(slug.clone()));
+    let reply = match first {
+        Ok(reply) => Some(reply),
+        Err(ControlError::Io(_)) => {
+            match start_background_instance().and_then(|()| wait_for_profile(&socket, &slug)) {
+                Ok(reply) => Some(reply),
+                Err(error) => {
+                    eprintln!("overglot: {error}; launching the game without profile activation");
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            return Err(format!("could not contact the running instance: {error}").into());
+        }
+    };
+
+    if let Some(reply) = reply {
+        match reply {
+            ControlReply::Ok => {}
+            ControlReply::Error(error) => {
+                let available = controller
+                    .profile_summaries()
+                    .into_iter()
+                    .map(|summary| format!("{} ({})", summary.name, summary.slug))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "could not select profile: {error}. Available profiles: {available}"
+                )
+                .into());
+            }
+            ControlReply::Status(_) => {
+                return Err("unexpected status reply from overglot".into());
+            }
+        }
+        let _ = ControlClient::send(&socket, ControlCommand::Resume);
+        let _ = ControlClient::send(&socket, ControlCommand::Capture);
+    }
+
+    exec_command(&command)
+}
+
+fn parse_launch_args(args: &[String]) -> Result<(String, Vec<String>), String> {
+    let mut profile = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--profile" => {
+                index += 1;
+                let Some(name) = args.get(index) else {
+                    return Err("--profile requires a name".into());
+                };
+                profile = Some(name.clone());
+            }
+            "--" => {
+                index += 1;
+                break;
+            }
+            other => {
+                return Err(format!(
+                    "unknown launch option `{other}`; expected --profile <name> -- <command...>"
+                ));
+            }
+        }
+        index += 1;
+    }
+    let Some(profile) = profile else {
+        return Err("--profile is required".into());
+    };
+    if index >= args.len() {
+        return Err("a command is required after --".into());
+    }
+    Ok((profile, args[index..].to_vec()))
+}
+
+fn start_background_instance() -> Result<(), String> {
+    let exe =
+        std::env::current_exe().map_err(|error| format!("could not locate overglot: {error}"))?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Move the application out of the game's process group so Steam does
+        // not terminate it when the game exits.
+        unsafe {
+            command.pre_exec(|| {
+                rustix::process::setsid()
+                    .map(|_| ())
+                    .map_err(std::io::Error::from)
+            });
+        }
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("could not start overglot: {error}"))
+}
+
+fn wait_for_profile(socket: &Path, slug: &str) -> Result<ControlReply, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match ControlClient::send(socket, ControlCommand::Profile(slug.to_owned())) {
+            Ok(reply) => return Ok(reply),
+            Err(ControlError::Io(_)) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => {
+                return Err(format!("overglot did not become reachable: {error}"));
+            }
+        }
+    }
+}
+
+fn exec_command(command: &[String]) -> Result<(), Box<dyn Error>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .exec();
+        Err(format!("could not execute `{}`: {error}", command[0]).into())
+    }
+    #[cfg(not(unix))]
+    {
+        let status = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
 }
 
 fn settings_options(args: &[String]) -> Result<(bool, Option<PathBuf>), String> {
@@ -389,4 +605,49 @@ fn write_ppm(path: &str, frame: &Frame) -> std::io::Result<()> {
         bytes.extend_from_slice(&pixel[..3]);
     }
     std::fs::write(path, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn launch_args_require_a_profile_and_a_command() {
+        assert!(parse_launch_args(&args(&[])).is_err());
+        assert!(parse_launch_args(&args(&["--profile", "Default"])).is_err());
+        assert!(parse_launch_args(&args(&["--profile", "Default", "--"])).is_err());
+    }
+
+    #[test]
+    fn launch_args_pass_the_command_through_unchanged() {
+        let (profile, command) = parse_launch_args(&args(&[
+            "--profile",
+            "Elden Ring",
+            "--",
+            "/usr/bin/game",
+            "--fullscreen",
+            "arg with spaces",
+        ]))
+        .unwrap();
+        assert_eq!(profile, "Elden Ring");
+        assert_eq!(
+            command,
+            vec![
+                "/usr/bin/game".to_owned(),
+                "--fullscreen".to_owned(),
+                "arg with spaces".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_args_reject_unknown_options() {
+        assert!(
+            parse_launch_args(&args(&["--profile", "Default", "--bad", "--", "game"])).is_err()
+        );
+    }
 }

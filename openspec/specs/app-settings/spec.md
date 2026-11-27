@@ -7,11 +7,11 @@ Persists user configuration and lets the user choose the monitor, subtitle regio
 ## Requirements
 
 ### Requirement: Persistent configuration
-The system SHALL persist configuration in a user-editable plain-text file under the XDG configuration directory and SHALL apply documented defaults for missing values. Invalid values SHALL be reported and replaced by defaults without preventing startup. Persisted settings SHALL include the dialogue advance mode, history slots, per-slot line capacity, placeholder mode, previous-line dimming, minimum visible time, minimum recognized-text length, maximum concurrent translation requests, translation endpoint, model, streaming enablement, settle time, and growth settle time.
+The system SHALL persist global configuration and named game profiles in user-editable TOML files under the XDG configuration directory and SHALL apply documented defaults for missing values. The active profile SHALL be persisted in the global configuration. Invalid values SHALL be reported and replaced by defaults without preventing startup. Persisted settings SHALL include the dialogue advance mode, history slots, per-slot line capacity, placeholder mode, previous-line dimming, minimum visible time, minimum recognized-text length, maximum concurrent translation requests, translation endpoint, model, streaming enablement, settle time, and growth settle time.
 
 #### Scenario: Restart
 - **WHEN** the application restarts after a successful setup
-- **THEN** the monitor, region, languages, provider settings, overlay appearance, advance mode, dialogue history settings, and minimum text length are restored
+- **THEN** the active profile, monitor, region, languages, provider settings, overlay appearance, advance mode, dialogue history settings, and minimum text length are restored
 
 #### Scenario: Missing minimum text length
 - **WHEN** an existing configuration file has no minimum recognized-text length
@@ -33,8 +33,12 @@ The system SHALL persist configuration in a user-editable plain-text file under 
 - **WHEN** no translation endpoint is configured
 - **THEN** the DeepSeek preset and its default model are used
 
+#### Scenario: Invalid profile file
+- **WHEN** a profile file cannot be parsed
+- **THEN** the system reports the problem, does not prevent startup, and keeps the other profiles usable
+
 ### Requirement: Explicit dialogue advance mode
-The settings UI SHALL expose an explicit dialogue advance mode with `manual` and `auto` values, SHALL persist it, and SHALL apply it to the running pipeline. When the value is unset, the system SHALL use `auto`. The system SHALL NOT infer or change the mode from observed subtitle timing.
+The settings UI SHALL expose an explicit dialogue advance mode with `manual` and `auto` values, SHALL persist it in the active game profile, and SHALL apply it to the running pipeline. When the value is unset, the system SHALL use `auto`. The system SHALL NOT infer or change the mode from observed subtitle timing.
 
 #### Scenario: Select manual
 - **WHEN** the user selects `manual`
@@ -55,6 +59,10 @@ The settings UI SHALL expose an explicit dialogue advance mode with `manual` and
 #### Scenario: Apply while running
 - **WHEN** the user changes the advance mode while capture is running
 - **THEN** the new mode applies to subsequent lines without restarting the application
+
+#### Scenario: Profile switch
+- **WHEN** the active profile changes
+- **THEN** the new profile's advance mode applies to subsequent lines without restarting the application
 
 ### Requirement: Dialogue panel and pacing settings
 The settings UI SHALL expose the number of history slots, per-slot line capacity, placeholder mode (`source`, `dots`, or `none`), previous-line dimming, minimum visible time, minimum recognized-text length, maximum concurrent translation requests, settle time, and growth settle time. Values outside supported ranges SHALL be rejected or replaced by defaults, and valid changes SHALL apply without a restart where the pipeline can update live.
@@ -116,7 +124,7 @@ The settings UI SHALL expose a minimum recognized-text length in characters with
 
 ### Requirement: Region picker
 
-The settings UI SHALL let the user start the fullscreen on-screen region picker from the subtitle-region section and SHALL show the saved region, whether it is confirmed, whether a picker is running, and any picker error. The settings window SHALL NOT render a captured-frame preview or offer a still-screenshot fallback. A confirmed region SHALL be saved and used immediately; cancellation SHALL keep the previous region.
+The settings UI SHALL let the user start the fullscreen on-screen region picker from the subtitle-region section and SHALL show the saved region, whether it is confirmed, whether a picker is running, and any picker error. The settings window SHALL NOT render a captured-frame preview or offer a still-screenshot fallback. A confirmed region SHALL be saved into the active profile and used immediately; cancellation SHALL keep the previous region.
 
 #### Scenario: Start on-screen selection
 
@@ -126,7 +134,7 @@ The settings UI SHALL let the user start the fullscreen on-screen region picker 
 #### Scenario: Draw and confirm
 
 - **WHEN** the user draws a rectangle over the live game and confirms
-- **THEN** the region is saved, `setup.region_confirmed` is set, and the pipeline uses the region immediately
+- **THEN** the active profile's region is saved, the profile's `setup.region_confirmed` is set, and the pipeline uses the region immediately
 
 #### Scenario: Cancel
 
@@ -148,6 +156,11 @@ The settings UI SHALL let the user start the fullscreen on-screen region picker 
 - **WHEN** capture permission has not been granted and no captured frame exists
 - **THEN** the on-screen picker still opens and does not require a preview frame
 
+#### Scenario: Profile isolation
+
+- **WHEN** the user confirms a region for the active profile
+- **THEN** another profile's saved region is unchanged
+
 ### Requirement: Region picker entry points
 
 The system SHALL let the user start the on-screen region picker from the settings region section, the first-run checklist, the tray, and an `overglot pick-region` command. When an instance is already running, the command SHALL be forwarded to that instance instead of starting a second picker.
@@ -168,15 +181,23 @@ The system SHALL let the user start the on-screen region picker from the setting
 - **THEN** no second picker surface is created
 
 ### Requirement: Language and context settings
-The system SHALL let the user choose the source mode (`auto`, `ja`, `en`), the target language, defaulting to Russian, the context size, and free-text game information. Changes SHALL apply to subsequent translations and SHALL invalidate the translation cache.
+The system SHALL let the user choose the per-profile source mode (`auto`, `ja`, `en`), target language (default Russian), and free-text game information, and the global context size. Changes SHALL apply to subsequent translations, and per-profile values SHALL apply to the active profile. Cache entries SHALL be separated by the active context instead of requiring the cache to be cleared.
 
 #### Scenario: Target language change
-- **WHEN** the user changes the target language
-- **THEN** the cache is cleared and subsequent subtitles are translated into the new language
+- **WHEN** the user changes the active profile's target language
+- **THEN** subsequent subtitles are translated into the new language and the cache is not cleared
 
 #### Scenario: Game information
-- **WHEN** the user provides a game description or glossary
-- **THEN** it is included in subsequent translation requests
+- **WHEN** the user provides a game description or glossary for the active profile
+- **THEN** it is included in subsequent translation requests for that profile
+
+#### Scenario: Context size
+- **WHEN** the user changes the global context size
+- **THEN** subsequent requests use the new size, the cache is not cleared, and earlier entries remain available
+
+#### Scenario: Profile switch
+- **WHEN** the active profile changes
+- **THEN** the new profile's languages and game information apply without restarting the application
 
 ### Requirement: Credential handling
 The system SHALL read the provider credential from the environment or the configuration when the endpoint requires one, and SHALL allow a credential-free endpoint. It SHALL NOT display the credential in full, log it, or include it in diagnostics.
@@ -217,7 +238,7 @@ The settings UI SHALL show OCR model state (missing, downloading, ready, error),
 - **THEN** the user can trigger a repair that replaces it and re-enables OCR after verification
 
 ### Requirement: Tray controls and status
-The application SHALL provide a tray entry with pause or resume, select subtitle region, open settings, and quit actions, and SHALL expose the current status: capturing, translating, paused, or error. The status SHALL reflect the actual pipeline state.
+The application SHALL provide a tray entry with pause or resume, select subtitle region, a Profiles submenu, open settings, and quit actions, and SHALL expose the current status: capturing, translating, paused, or error, plus the active profile. The status SHALL reflect the actual pipeline state.
 
 #### Scenario: Pause and resume
 - **WHEN** the user chooses pause and later resume from the tray
@@ -225,7 +246,11 @@ The application SHALL provide a tray entry with pause or resume, select subtitle
 
 #### Scenario: Select subtitle region
 - **WHEN** the user chooses to select the subtitle region from the tray
-- **THEN** the on-screen picker opens on the game monitor and a confirmed region is saved and applied
+- **THEN** the on-screen picker opens on the game monitor and a confirmed region is saved to the active profile and applied
+
+#### Scenario: Select profile
+- **WHEN** the user chooses a profile from the tray's Profiles submenu
+- **THEN** the profile becomes active, the submenu marks it, and the status shows its name
 
 #### Scenario: Error status
 - **WHEN** capture, OCR, or translation fails
@@ -236,7 +261,7 @@ The application SHALL provide a tray entry with pause or resume, select subtitle
 - **THEN** capture stops, requests are cancelled, and the overlay is removed
 
 ### Requirement: First-run setup
-On first run the system SHALL guide the user through capture permission, on-screen region selection, language pair, translation provider selection, optional credential entry, and OCR models in a dedicated Setup page. The Setup entry SHALL be visible only while at least one required item is incomplete. Translation SHALL NOT start until all required items are complete. A credential-free local endpoint SHALL NOT require a key. Region selection SHALL be available before capture permission is granted.
+On first run and whenever a profile with an incomplete setup becomes active, the system SHALL guide the user through capture permission, on-screen region selection, language pair, translation provider selection, optional credential entry, and OCR models in a dedicated Setup page. Capture permission, credential, and OCR models are global; region and language pair are per profile. The Setup entry SHALL be visible only while at least one required item is incomplete. Translation SHALL NOT start until all required items for the active profile are complete. A credential-free local endpoint SHALL NOT require a key. Region selection SHALL be available before capture permission is granted.
 
 #### Scenario: Completed setup
 - **WHEN** the user completes the required first-run steps
@@ -258,16 +283,36 @@ On first run the system SHALL guide the user through capture permission, on-scre
 - **WHEN** the user selects a remote endpoint that requires a key and leaves it empty
 - **THEN** setup reports the missing credential and translation does not start
 
+#### Scenario: New profile setup
+- **WHEN** a new profile is created
+- **THEN** the Setup page shows its unconfirmed region and languages while global items remain complete
+
+#### Scenario: Duplicate profile setup
+- **WHEN** a complete profile is duplicated
+- **THEN** the new profile's Setup page has no remaining items
+
+#### Scenario: Switch to incomplete profile
+- **WHEN** the active profile has an incomplete setup
+- **THEN** the pipeline stays idle and the Setup page reports the remaining items when settings is opened
+
 ### Requirement: Settings navigation
-The settings window SHALL provide persistent navigation between Overview, Overlay, Translation, Capture, and Advanced sections. Every user-editable persisted setting SHALL remain reachable, and overlay appearance SHALL be a first-class page rather than a collapsed subsection of a technical section.
+The settings window SHALL provide persistent navigation between Overview, Profiles, Overlay, Translation, Capture, and Advanced sections. Every user-editable persisted setting SHALL remain reachable, and overlay appearance SHALL be a first-class page rather than a collapsed subsection of a technical section.
 
 #### Scenario: Overlay is a first-class page
 - **WHEN** the settings window opens
 - **THEN** Overlay is visible in the navigation and selecting it shows the overlay appearance and behavior controls without expanding a technical section
 
+#### Scenario: Profiles page
+- **WHEN** the settings window opens
+- **THEN** Profiles is visible in the navigation and selecting it shows the profile list and management actions
+
+#### Scenario: Active profile visible
+- **WHEN** a profile is active
+- **THEN** the navigation or page header shows its name
+
 #### Scenario: All settings remain reachable
 - **WHEN** the user visits the navigation sections
-- **THEN** every user-editable persisted overlay, dialogue, capture, translation, OCR, and credential setting has a control
+- **THEN** every user-editable persisted overlay, dialogue, capture, translation, OCR, credential, and profile setting has a control
 
 #### Scenario: Narrow window
 - **WHEN** the settings window is narrowed toward its minimum size
@@ -498,3 +543,38 @@ The settings UI SHALL expose the OpenAI-compatible base URL, model, optional API
 #### Scenario: Optional key
 - **WHEN** the user leaves the API key empty for a credential-free endpoint
 - **THEN** the setting saves and translation can start without an authorization header
+
+### Requirement: Profile management UI
+The settings window SHALL provide a Profiles section that lists all profiles, marks the active one, and offers create, duplicate, rename, delete, and select actions. It SHALL prevent deleting the `default` profile and SHALL require confirmation before deleting any other profile. It SHALL indicate which settings are per-profile and which are global.
+
+#### Scenario: Create a profile
+- **WHEN** the user creates a profile
+- **THEN** it appears in the list, starts from the global defaults with an unconfirmed region and languages, and becomes active
+
+#### Scenario: Duplicate a profile
+- **WHEN** the user duplicates the active profile
+- **THEN** the new profile copies its overrides and confirmations and appears in the list
+
+#### Scenario: Rename a profile
+- **WHEN** the user renames a profile
+- **THEN** the list and active-profile label update while the profile's values are preserved
+
+#### Scenario: Delete a profile
+- **WHEN** the user deletes a non-default profile
+- **THEN** it is removed, and if it was active the `default` profile becomes active
+
+#### Scenario: Delete the default profile
+- **WHEN** the user attempts to delete the `default` profile
+- **THEN** the action is disabled or rejected
+
+#### Scenario: Save before switching
+- **WHEN** the user selects another profile while the draft has unsaved valid edits
+- **THEN** the draft is saved before the switch; if the draft is invalid the switch is blocked with an explanation
+
+#### Scenario: Per-profile indication
+- **WHEN** the user edits a per-profile setting
+- **THEN** the UI indicates that the change applies to the active profile
+
+#### Scenario: External switch
+- **WHEN** the active profile changes while the settings window is open
+- **THEN** the window shows the new active profile and reloads its values, or explains which unsaved edits block the reload

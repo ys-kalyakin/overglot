@@ -304,7 +304,9 @@ impl SettingsApp {
             theme::section_title(
                 ui,
                 "Поведение",
-                Some("Ручной режим подходит для игр, которые ждут подтверждения."),
+                Some(
+                    "Ручной режим подходит для игр, которые ждут подтверждения. Режим сохраняется в активном профиле.",
+                ),
             );
             self.draft.edit_if_changed(|config| {
                 let mut changed = false;

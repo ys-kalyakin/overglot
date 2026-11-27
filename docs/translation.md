@@ -171,10 +171,13 @@ the application keeps the in-memory cache only. The directory is created mode
 
 ### Invalidation and late results
 
-Changing the provider, model, target language, game notes, context line count,
-or minimum context length clears both tiers, because those fields are part of
-the key. Changing other settings (advance mode, overlay layout, concurrency
-limit) keeps the cache. Pause, resume, and region changes also keep it.
+Changing the provider endpoint, model, target language, game notes, context
+line count, or minimum context length changes the key. Earlier entries become
+unreachable for the new context, but both tiers are preserved; switching back
+can reuse them. The persistent journal's entry and size bounds prune old
+entries. Switching game profiles also preserves the cache. Changing other
+settings (advance mode, overlay layout, concurrency limit) keeps the cache.
+Pause, resume, and region changes also keep it.
 
 A result is accepted and cached when it arrives even if its line has already
 left the current slot, as long as the session generation still matches. Results

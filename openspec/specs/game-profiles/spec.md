@@ -1,0 +1,164 @@
+# game-profiles Specification
+
+## Purpose
+
+Defines named per-game configuration overrides, their lifecycle, active selection, migration, and launch-time activation.
+
+## Requirements
+
+### Requirement: Named per-game profiles
+The system SHALL maintain named profiles that override a fixed set of game-specific settings — subtitle region, source-language mode, target language, game information, and dialogue advance mode — on top of global settings. Provider, credential, OCR models and tuning, capture backend and output, pipeline timing, and overlay appearance SHALL remain global.
+
+#### Scenario: Create a profile
+- **WHEN** the user creates a profile named `Elden Ring`
+- **THEN** the profile becomes selectable, uses the global defaults for its overrides, and starts with an unconfirmed region and language pair
+
+#### Scenario: Apply overrides
+- **WHEN** the active profile sets Japanese-to-Russian, a subtitle region, game notes, and manual advance mode
+- **THEN** the effective configuration uses those values while the global provider, OCR, capture, timing, and overlay settings stay unchanged
+
+#### Scenario: Global settings are shared
+- **WHEN** the user changes the provider or credential while one profile is active
+- **THEN** the change applies to every profile and does not create a per-profile copy
+
+#### Scenario: New profile starts from defaults
+- **WHEN** the user creates a profile without duplicating another
+- **THEN** it does not inherit the previous profile's game information, language pair, or region confirmation
+
+### Requirement: Profile lifecycle
+The system SHALL let the user create, duplicate, rename, delete, and select profiles. Duplicating SHALL copy the source profile's overrides and setup confirmations. Renaming SHALL preserve the profile's overrides, confirmations, and active selection. The `default` profile SHALL NOT be deletable; deleting the active profile SHALL select `default`.
+
+#### Scenario: Duplicate a profile
+- **WHEN** the user duplicates a complete profile
+- **THEN** the new profile has the same overrides and confirmed region and languages, and the source profile is unchanged
+
+#### Scenario: Rename a profile
+- **WHEN** the user renames a profile
+- **THEN** its display name changes while its overrides, confirmations, and active selection are preserved
+
+#### Scenario: Delete the active profile
+- **WHEN** the user deletes the active profile
+- **THEN** the profile is removed and `default` becomes active
+
+#### Scenario: Delete the default profile
+- **WHEN** the user attempts to delete `default`
+- **THEN** the action is rejected and no profile is removed
+
+#### Scenario: Select a profile
+- **WHEN** the user selects a profile
+- **THEN** it becomes active and remains active after a restart
+
+### Requirement: Profile persistence and migration
+The system SHALL persist profiles as owner-only TOML files under the XDG configuration directory and SHALL persist the active profile in the global configuration. It SHALL migrate an existing version-1 configuration into a `default` profile without losing values. An unreadable or invalid profile SHALL be reported and SHALL NOT prevent startup.
+
+#### Scenario: Restart restores the active profile
+- **WHEN** the application restarts after selecting a profile
+- **THEN** that profile is active and its region, languages, game information, and advance mode are restored
+
+#### Scenario: Migrate a version-1 configuration
+- **WHEN** the application loads a configuration written before profiles existed
+- **THEN** its region, languages, game information, advance mode, and setup confirmations become the `default` profile, and the global settings are preserved
+
+#### Scenario: Corrupt active profile at startup
+- **WHEN** the active profile cannot be read or parsed at startup
+- **THEN** the application reports the problem, starts with `default`, and does not overwrite the unreadable file
+
+#### Scenario: Invalid profile selected at runtime
+- **WHEN** a profile fails validation while another profile is active
+- **THEN** the previous profile stays active, the error is reported, and the application keeps running
+
+#### Scenario: Owner-only storage
+- **WHEN** a profile file and its directory are created
+- **THEN** the file has mode `0600` and the directory has mode `0700`
+
+### Requirement: Per-profile setup state
+The system SHALL keep region and language confirmation per profile while credential and OCR-model readiness remain global. A new profile SHALL start with unconfirmed region and languages; a duplicate SHALL inherit its source's confirmations.
+
+#### Scenario: New profile setup
+- **WHEN** a new profile is created while the global credential and OCR models are ready
+- **THEN** the Setup page reports only the region and language pair as incomplete for that profile
+
+#### Scenario: Duplicate inherits confirmation
+- **WHEN** a complete profile is duplicated
+- **THEN** the new profile's region and languages are confirmed
+
+#### Scenario: Global credential
+- **WHEN** a profile is active and the credential is configured globally
+- **THEN** the profile does not need its own credential and the Setup page does not ask for it
+
+#### Scenario: Switch to an incomplete profile
+- **WHEN** the user selects a profile whose region or languages are unconfirmed
+- **THEN** the pipeline stays idle, the overlay is hidden, and the missing setup items are reported; opening settings shows the Setup page
+
+### Requirement: Atomic runtime profile switch
+Selecting a profile SHALL apply its overrides through the running instance without restarting the application. The switch SHALL reset the active dialogue session, cancel work belonging to the previous session, hide the overlay, and continue with the new profile. The translation cache SHALL NOT be cleared. An invalid profile SHALL leave the previous profile active.
+
+#### Scenario: Switch while running
+- **WHEN** the user selects profile B while profile A is translating a line
+- **THEN** the pipeline resets, B's region, languages, game information, and advance mode apply, and the application does not restart
+
+#### Scenario: In-flight result from the previous profile
+- **WHEN** a translation requested under profile A arrives after switching to profile B
+- **THEN** the result is discarded and is not displayed
+
+#### Scenario: Cache survives the switch
+- **WHEN** the user switches from A to B and later back to A and recognizes a line with the same context
+- **THEN** the earlier translation is reused without a provider request
+
+#### Scenario: Invalid profile at runtime
+- **WHEN** the selected profile fails validation
+- **THEN** the previous profile remains active and the error is reported
+
+#### Scenario: Active profile is visible
+- **WHEN** a profile is active
+- **THEN** its name is visible in the tray and in the settings window
+
+### Requirement: Launch-time profile activation
+The system SHALL provide `overglot launch --profile <name> -- <command...>`. It SHALL activate the profile, ensure capture is running, and then execute the command. It SHALL start the application detached when no instance is running. An unknown profile SHALL fail before the command is executed; an application startup failure SHALL warn and still execute the command.
+
+#### Scenario: Running instance
+- **WHEN** `overglot launch --profile "Elden Ring" -- %command%` runs while an instance is active
+- **THEN** the instance switches to the profile, resumes capture, and the game command is executed
+
+#### Scenario: No running instance
+- **WHEN** the launch wrapper runs with no active instance
+- **THEN** it starts the application in a detached process, waits for the control channel, applies the profile, and executes the game
+
+#### Scenario: Unknown profile
+- **WHEN** the named profile does not exist
+- **THEN** the wrapper prints the available profiles, exits non-zero, and does not execute the game
+
+#### Scenario: Application startup failure
+- **WHEN** the application cannot be started
+- **THEN** the wrapper prints a warning and still executes the game
+
+#### Scenario: Detached lifetime
+- **WHEN** the game exits
+- **THEN** the application remains running instead of being terminated with the game's process group
+
+#### Scenario: Command passthrough
+- **WHEN** the game command contains arguments or environment variables
+- **THEN** the wrapper passes them through unchanged
+
+### Requirement: Profile selection entry points
+The system SHALL let the user select a profile from the tray, the CLI, and the settings window. `overglot profiles` SHALL list profiles and mark the active one, and `overglot profile <name>` SHALL select a profile through a running instance. The settings window SHALL show the active profile.
+
+#### Scenario: Tray selection
+- **WHEN** the user selects a profile from the tray submenu
+- **THEN** the profile becomes active and the submenu marks it
+
+#### Scenario: CLI selection with a running instance
+- **WHEN** `overglot profile "Elden Ring"` runs while an instance is active
+- **THEN** the instance switches to that profile and the command exits successfully
+
+#### Scenario: CLI selection without a running instance
+- **WHEN** `overglot profile "Elden Ring"` runs with no active instance
+- **THEN** the command reports that no instance is running and exits non-zero without creating one
+
+#### Scenario: CLI listing
+- **WHEN** `overglot profiles` runs
+- **THEN** it prints the profile names and marks the active one
+
+#### Scenario: Settings selection
+- **WHEN** the user selects a profile in the settings window
+- **THEN** the window reloads the active profile's values and the running instance applies the switch

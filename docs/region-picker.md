@@ -3,7 +3,8 @@
 The region picker chooses the subtitle rectangle directly on the game monitor.
 It dims the live game, leaves the selected area bright, and stores the rectangle
 as fractions of the output. It does **not** need an active capture session, the
-portal permission dialog, a captured frame, or a screenshot.
+portal permission dialog, a captured frame, or a screenshot. The confirmed
+rectangle is stored in the active game profile.
 
 ## Opening the picker
 

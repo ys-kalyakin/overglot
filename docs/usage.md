@@ -51,6 +51,32 @@ setup is complete, and the pipeline starts automatically. There is no separate
 "start" button. If a required item becomes unavailable later, the Setup entry
 reappears and the pipeline returns to idle.
 
+Region and language confirmation belong to the active profile. Capture
+permission, the translation credential, and the OCR models are global, so a new
+profile reuses them and asks only for its own region and language pair.
+
+## Game profiles
+
+A profile stores the subtitle region, source and target languages, game
+information, and dialogue advance mode for one game. The provider, credential,
+OCR models, capture monitor, pipeline timing, and overlay appearance are global.
+
+- Switch from the tray's **Profiles** submenu, the **Profiles** page in
+  settings, `overglot profile NAME`, or a launcher wrapper.
+- `overglot profiles` lists profiles and marks the active one.
+- Creating a profile starts from the global defaults with an unconfirmed region
+  and languages. Duplicating a profile copies its overrides and confirmations.
+- Switching resets the current dialogue session but keeps the translation
+  cache, so returning to a profile can reuse earlier lines.
+- To launch a game with a profile, set the Steam launch options to
+  `overglot launch --profile "Elden Ring" -- %command%`. The wrapper starts
+  Overglot in a detached process if needed, activates the profile, resumes
+  capture, and then executes the game. An unknown profile fails before the game
+  starts; if Overglot cannot start, the wrapper warns and still launches the
+  game.
+- Profiles do not change the portal's captured monitor. If the game is on a
+  different monitor, grant capture again and re-select the region.
+
 ## Playing
 
 - The overlay is a click-through dialogue panel placed next to the OCR region,
@@ -70,14 +96,19 @@ reappears and the pipeline returns to idle.
 - Recognized text shorter than `pipeline.min_text_chars` (default 15) is treated
   as noise and never reaches translation or the panel. Lower it to 0 on the
   Advanced page when a game has legitimate short interjections.
-- Pause/resume, settings, region selection, and quit are available from the
-  tray icon.
+- Pause/resume, profile selection, settings, region selection, and quit are
+  available from the tray icon.
 - `overglot settings` opens the same settings window; if the app is already
   running, the request is forwarded to that instance.
 - `overglot capture` asks the running instance to start or reconnect capture.
 - `overglot pick-region` asks the running instance to open the on-screen
   region picker. With no running instance it opens the picker directly and
-  saves a confirmed region. See [region-picker.md](region-picker.md).
+  saves a confirmed region in the active profile. See
+  [region-picker.md](region-picker.md).
+- `overglot profiles` lists profiles; `overglot profile NAME` selects one
+  through the running instance. Selecting a profile sets it active in the
+  global config and applies its region, languages, game information, and
+  advance mode immediately.
 - The overlay appearance (placement, gap, font size, width, history slots,
   lines per slot, dimming, placeholder, colors, padding, corner radius) applies
   without restarting. Tune it on the Overlay page: the live preview updates
@@ -85,9 +116,10 @@ reappears and the pipeline returns to idle.
   follows after the 500 ms auto-save. Appearance changes recreate the overlay
   once; line updates resize the existing surface only when the populated slot
   count changes.
-- Changing languages, context, game notes, the provider, or the model clears
-  the translation cache and applies to the next subtitle. Other settings, such
-  as advance mode, overlay layout, or concurrency, keep cached translations.
+- Changing languages, context, game notes, the provider, or the model changes
+  the cache key and applies to the next subtitle. It does not clear the journal;
+  earlier contexts remain available, and switching back can reuse them.
+  Switching profiles also preserves the cache.
 - Translations persist across restarts in
   `$XDG_CACHE_HOME/overglot/translations.jsonl` (fallback
   `~/.cache/overglot/translations.jsonl`). The hot layer keeps 1,024 entries;
@@ -125,19 +157,21 @@ lingers for `pipeline.linger_ms` so the last lines remain readable.
 
 ## Configuration
 
-The config is `$XDG_CONFIG_HOME/overglot/config.toml`. The full schema and
+The global config is `$XDG_CONFIG_HOME/overglot/config.toml`; game profiles are
+in `$XDG_CONFIG_HOME/overglot/profiles/<slug>.toml`. The full schema and
 defaults are listed in the repository README. The settings window is the
-supported editor; it validates the whole file before saving. Settings are
-grouped into Overview, Overlay, Translation, Capture, and Advanced pages, with
-a Setup page while onboarding is incomplete. Valid edits auto-save after 500 ms
-and show `Сохранено`, `Сохранение…`, or an inline error; there is no separate
-Apply button.
+supported editor; it validates the whole document before saving. Settings are
+grouped into Overview, Profiles, Overlay, Translation, Capture, and Advanced
+pages, with a Setup page while onboarding is incomplete. Valid edits auto-save
+after 500 ms and show `Сохранено`, `Сохранение…`, or an inline error; there is
+no separate Apply button.
 
 Key paths:
 
 | Path | Content |
 |---|---|
-| `$XDG_CONFIG_HOME/overglot/config.toml` | Config, mode `0600` |
+| `$XDG_CONFIG_HOME/overglot/config.toml` | Global config, mode `0600` |
+| `$XDG_CONFIG_HOME/overglot/profiles/<slug>.toml` | Game profiles, mode `0600` |
 | `$XDG_DATA_HOME/overglot/models/ppocrv6` | OCR models |
 | `$XDG_RUNTIME_DIR/overglot/control.sock` | Single-instance socket |
 
@@ -255,7 +289,8 @@ downloads are the only other network traffic. Images are never uploaded.
 
 ## Current limitations
 
-- KDE Plasma 6.7+ on Wayland only; one monitor and one subtitle region.
+- KDE Plasma 6.7+ on Wayland only; one captured monitor and one subtitle
+  region per profile. Profiles do not change the portal's captured monitor.
 - Fractional scale alignment has unit coverage but the manual 150/200% check
   is pending.
 - Multi-monitor selection is matched from the portal stream; a manual

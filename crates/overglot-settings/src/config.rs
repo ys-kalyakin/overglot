@@ -11,7 +11,10 @@ use overglot_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
+/// Version written by the previous release. It is read and migrated to
+/// `CONFIG_VERSION`; saving always writes the current version.
+pub const LEGACY_CONFIG_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -47,6 +50,9 @@ pub enum ProviderPreset {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Config {
     pub version: u32,
+    /// Stable slug of the active game profile. The global document stores it;
+    /// the merged runtime view carries the effective value.
+    pub active_profile: String,
     pub general: GeneralConfig,
     pub capture: CaptureConfig,
     pub region: Region,
@@ -200,6 +206,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
+            active_profile: "default".to_owned(),
             general: GeneralConfig::default(),
             capture: CaptureConfig::default(),
             region: Region::default(),
@@ -273,11 +280,11 @@ impl Config {
     pub fn parse_str(input: &str) -> Result<(Self, Vec<String>), ConfigError> {
         let raw: RawConfig =
             toml::from_str(input).map_err(|error| ConfigError::Parse(error.to_string()))?;
-        if raw.version != CONFIG_VERSION {
+        if raw.version != LEGACY_CONFIG_VERSION && raw.version != CONFIG_VERSION {
             return Ok((
                 Self::default(),
                 vec![format!(
-                    "version: unsupported version {}; using defaults (supported: {CONFIG_VERSION})",
+                    "version: unsupported version {}; using defaults (supported: {LEGACY_CONFIG_VERSION}..={CONFIG_VERSION})",
                     raw.version
                 )],
             ));
@@ -656,7 +663,8 @@ impl Config {
         let api_key_required = provider.api_key_required;
 
         let config = Self {
-            version: CONFIG_VERSION,
+            version: raw.version,
+            active_profile: non_empty(&raw.active_profile).unwrap_or_else(|| "default".to_owned()),
             general: GeneralConfig {
                 source_language,
                 target_language,
@@ -718,12 +726,13 @@ impl Config {
     /// disk. `load` already sanitizes user input, but `save` must not write
     /// invalid values.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.version != CONFIG_VERSION {
+        if self.version != LEGACY_CONFIG_VERSION && self.version != CONFIG_VERSION {
             return Err(invalid(
                 "version",
                 format!("unsupported version {}", self.version),
             ));
         }
+        validate_slug("active_profile", &self.active_profile)?;
         if self.general.target_language.trim().is_empty() {
             return Err(invalid("target_language", "must not be empty"));
         }
@@ -841,47 +850,7 @@ impl Config {
     /// filesystem.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
         let text = self.to_toml_string()?;
-        let path = path.as_ref();
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        create_config_dir(parent)?;
-
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("config.toml");
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let temp_path = parent.join(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
-
-        let result = (|| -> Result<(), ConfigError> {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp_path).map_err(ConfigError::Io)?;
-            use std::io::Write;
-            file.write_all(text.as_bytes()).map_err(ConfigError::Io)?;
-            file.sync_all().map_err(ConfigError::Io)?;
-            drop(file);
-            fs::rename(&temp_path, path).map_err(ConfigError::Io)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                    .map_err(ConfigError::Io)?;
-            }
-            Ok(())
-        })();
-
-        if result.is_err() {
-            let _ = fs::remove_file(&temp_path);
-        }
-        result
+        save_toml_atomic(path.as_ref(), &text)
     }
 
     /// Loads a config, falling back to defaults on read/parse errors. The
@@ -967,6 +936,30 @@ fn non_empty(value: &str) -> Option<String> {
     }
 }
 
+/// Profile slugs are stable file stems and control-protocol identifiers.
+/// They are limited to lowercase ASCII letters, digits, and `-`, and may not
+/// begin or end with `-`.
+pub fn is_valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn validate_slug(field: &'static str, slug: &str) -> Result<(), ConfigError> {
+    if is_valid_slug(slug) {
+        Ok(())
+    } else {
+        Err(invalid(
+            field,
+            "must be 1..=64 lowercase ASCII letters, digits, or '-' (not at the ends)",
+        ))
+    }
+}
+
 fn finite_unit(value: f32) -> Option<f32> {
     if value.is_finite() && (0.0..=1.0).contains(&value) {
         Some(value)
@@ -988,10 +981,57 @@ fn create_config_dir(path: &Path) -> Result<(), ConfigError> {
     fs::create_dir_all(path).map_err(ConfigError::Io)
 }
 
+/// Atomically writes a TOML document with owner-only permissions. The
+/// temporary file lives in the destination directory, so `rename` is atomic
+/// on the same filesystem. Shared by the global config and profile files.
+pub(crate) fn save_toml_atomic(path: &Path, text: &str) -> Result<(), ConfigError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    create_config_dir(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp_path = parent.join(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
+
+    let result = (|| -> Result<(), ConfigError> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path).map_err(ConfigError::Io)?;
+        use std::io::Write;
+        file.write_all(text.as_bytes()).map_err(ConfigError::Io)?;
+        file.sync_all().map_err(ConfigError::Io)?;
+        drop(file);
+        fs::rename(&temp_path, path).map_err(ConfigError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .map_err(ConfigError::Io)?;
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 struct RawConfig {
     version: u32,
+    active_profile: String,
     general: RawGeneral,
     capture: RawCapture,
     region: RawRegion,
@@ -1007,6 +1047,7 @@ impl Default for RawConfig {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
+            active_profile: "default".to_owned(),
             general: RawGeneral::default(),
             capture: RawCapture::default(),
             region: RawRegion::default(),

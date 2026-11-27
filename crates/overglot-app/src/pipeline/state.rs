@@ -1160,17 +1160,11 @@ impl Pipeline {
     }
 
     fn settings_changed(&mut self, config: PipelineConfig, actions: &mut Vec<PipelineAction>) {
-        let key_changed = self.config.provider != config.provider
-            || self.config.model != config.model
-            || self.config.target_language != config.target_language
-            || self.config.game_notes != config.game_notes
-            || self.config.context_lines != config.context_lines
-            || self.config.min_context_chars != config.min_context_chars;
+        // Context changes are separated by the cache key. The entries are kept
+        // so switching back to a previous profile can reuse them; the journal
+        // has its own LRU bounds. The dialogue session itself still resets.
         self.config = config;
         self.prompt = PromptBuilder::new(self.config.context_lines, self.config.min_context_chars);
-        if key_changed {
-            self.cache.clear();
-        }
         self.region_changed(actions);
     }
 

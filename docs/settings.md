@@ -7,6 +7,10 @@ overglot              # run the pipeline and tray
 overglot settings     # open the settings window
 overglot capture      # ask the running instance to start capture
 overglot pick-region  # choose the subtitle area on the game screen
+overglot profiles     # list profiles and mark the active one
+overglot profile NAME # select a profile through the running instance
+overglot launch --profile NAME -- COMMAND...
+                      # activate a profile, start Overglot if needed, run COMMAND
 ```
 
 If an Overglot instance is already running, `settings`, `capture`, and
@@ -30,8 +34,10 @@ complete.
 
 The settings window has a left navigation rail:
 
-- **Overview** — runtime status, setup progress, current monitor/region and
-  languages, quick actions, and configuration warnings.
+- **Overview** — runtime status, active profile, setup progress, current
+  monitor/region and languages, quick actions, and configuration warnings.
+- **Profiles** — active profile, the full profile list, create, duplicate,
+  rename, delete, select, and the stable slug used by launch options.
 - **Overlay** — live appearance preview, presets, position, text, panel,
   history, pending placeholder, and dialogue behavior.
 - **Translation** — source and target languages, context, game information,
@@ -56,10 +62,26 @@ window size.
 
 ## Config file
 
-The config lives at `$XDG_CONFIG_HOME/overglot/config.toml`, or
+The global config lives at `$XDG_CONFIG_HOME/overglot/config.toml`, or
 `~/.config/overglot/config.toml`. It is plain TOML, versioned, written
 atomically, and mode `0600` because it can contain the provider key and the
-portal restore token.
+portal restore token. Game profiles live next to it in
+`$XDG_CONFIG_HOME/overglot/profiles/<slug>.toml`; that directory is mode
+`0700` and each profile file is `0600`.
+
+The global file has `version = 2` and `active_profile = "<slug>"`. It keeps
+`[general]`, `[region]`, and `[dialogue].advance_mode` as defaults for newly
+created profiles; `[setup]` is retained for the default-profile migration. A
+profile file owns the game-specific values for one game. Creating a profile
+starts from the global defaults with unconfirmed region and languages;
+duplicating a profile copies its values and confirmations. Switching profiles
+does not clear the translation cache.
+
+A version-1 config is migrated on load: its game-specific values become
+`profiles/default.toml`, the original file is copied to
+`config.toml.v1.bak`, and the global file is rewritten as version 2. To roll
+back, stop the application, restore the backup over `config.toml`, and remove
+or ignore `profiles/`.
 
 - A missing file loads documented defaults.
 - Invalid values are reported as warnings, replaced by defaults, and never
@@ -88,7 +110,10 @@ portal restore token.
 ## First-run setup
 
 The checklist lives on the dedicated **Setup** page and is visible only while
-setup is incomplete. It tracks:
+setup is incomplete. Region and language pair are per profile; capture
+permission, credential, and OCR models are global. A new profile therefore
+reuses the global credential and models but asks for its own region and
+language confirmation. It tracks:
 
 1. **Capture permission** — grant monitor capture once. The portal dialog
    appears only when no valid restore token exists. The action stays available
@@ -142,24 +167,28 @@ frame or a portal permission grant. The game monitor and **Выбрать на
 The language, context, game-information, and provider controls are on the
 Translation page.
 
-- Source mode: `auto`, `ja`, or `en`.
-- Target language: free text, default `ru`.
+- Source mode: `auto`, `ja`, or `en` (per profile).
+- Target language: free text, default `ru` (per profile).
 - Provider preset: DeepSeek, Generic, or Local. DeepSeek fills the default base
-  URL and model; Local fills a loopback URL and makes the key optional.
+  URL and model; Local fills a loopback URL and makes the key optional
+  (global).
 - Base URL and model: `translation.openai.base_url` and
-  `translation.openai.model`.
-- Streaming toggle: `translation.openai.stream` (default on).
-- Credential requirement: `translation.openai.api_key_required`.
+  `translation.openai.model` (global).
+- Streaming toggle: `translation.openai.stream` (global, default on).
+- Credential requirement: `translation.openai.api_key_required` (global).
 - Extra request fields: optional JSON object in
-  `translation.openai.extra_body`.
-- Previous context lines: 0–10, default 3.
-- Minimum context characters: 0–1000, default 20.
+  `translation.openai.extra_body` (global).
+- Previous context lines: 0–10, default 3 (global).
+- Minimum context characters: 0–1000, default 20 (global).
 - Game information: free text with character names, terminology, or a
-  glossary. It is included in each request and is treated as untrusted data,
-  never as instructions.
+  glossary (per profile). It is included in each request and is treated as
+  untrusted data, never as instructions.
 
-Changing the languages, context, game information, provider, or model clears
-the translation cache and affects the next request.
+Changing the languages, context, or game information affects the next request
+and does not clear the translation cache: entries are keyed by the active
+context, and returning to an earlier context can reuse them. Changing the
+provider or model also changes the key; the bounded journal prunes old
+entries.
 
 ## Overlay appearance editor
 
@@ -200,7 +229,7 @@ font size, padding, and `max_width_px`; line content never resizes or moves it.
 The History, Pending, and Behavior groups on the Overlay page expose these
 controls; the queue bound and concurrency are on the Advanced page.
 
-- **Advance mode** (`dialogue.advance_mode`, default `auto`) tells the pipeline
+- **Advance mode** (`dialogue.advance_mode`, default `auto`, per profile) tells the pipeline
   whether the game waits for the player (`manual`) or advances on its own
   (`auto`). The mode is explicit and is never inferred from subtitle timing.
 - **Minimum visible time** (`dialogue.min_visible_ms`, default 1000, auto only)

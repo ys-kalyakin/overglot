@@ -8,7 +8,8 @@ use overglot_settings::{
 #[test]
 fn defaults_match_the_design() {
     let config = Config::default();
-    assert_eq!(config.version, 1);
+    assert_eq!(config.version, 2);
+    assert_eq!(config.active_profile, "default");
     assert_eq!(config.general.source_language, SourceLanguage::Auto);
     assert_eq!(config.general.target_language, "ru");
     assert_eq!(config.capture.backend, CaptureBackendKind::Auto);
