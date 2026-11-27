@@ -136,6 +136,21 @@ pub enum TranslationError {
     Cancelled,
 }
 
+/// Receives partial translation text. The blanket implementation lets callers
+/// pass ordinary closures without adding a Tokio or channel type to the domain.
+pub trait TranslationDeltaSink: Send + Sync {
+    fn send(&self, delta: &str);
+}
+
+impl<F> TranslationDeltaSink for F
+where
+    F: Fn(&str) + Send + Sync,
+{
+    fn send(&self, delta: &str) {
+        self(delta);
+    }
+}
+
 /// A translation provider. The pipeline schedules several requests
 /// concurrently, up to the configured limit.
 #[async_trait]
@@ -143,4 +158,14 @@ pub trait Translator: Send + Sync {
     fn name(&self) -> &str;
 
     async fn translate(&self, request: &TranslationRequest) -> Result<String, TranslationError>;
+
+    /// Translates while forwarding partial text to `sink`. The default keeps
+    /// non-streaming providers working and emits no partial updates.
+    async fn translate_stream(
+        &self,
+        request: &TranslationRequest,
+        _sink: &dyn TranslationDeltaSink,
+    ) -> Result<String, TranslationError> {
+        self.translate(request).await
+    }
 }

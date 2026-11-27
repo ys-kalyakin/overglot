@@ -93,7 +93,8 @@ fn print_help() {
          overglot pick-region  choose the subtitle area directly on the game screen\n  \
          overglot --version    print the version\n\n\
          Environment:\n  \
-         DEEPSEEK_API_KEY    translation credential (overrides the config)\n  \
+         OVERGLOT_TRANSLATION_API_KEY  translation credential (overrides the config)\n  \
+         DEEPSEEK_API_KEY              legacy fallback for the credential\n  \
          RUST_LOG            log filter (default: info)",
         overglot_core::VERSION
     );
@@ -106,7 +107,7 @@ fn load_controller() -> SettingsController {
 fn redactions_for(controller: &SettingsController) -> RedactionRegistry {
     let registry = RedactionRegistry::new();
     if let Some(credential) =
-        resolve_credential(controller.config().translation.deepseek.api_key.as_ref())
+        resolve_credential(controller.config().translation.openai.api_key.as_ref())
     {
         registry.add_secret(credential.secret());
     }

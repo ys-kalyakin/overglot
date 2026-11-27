@@ -22,7 +22,7 @@ pub struct TranslationTag {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineConfig {
     pub settle_ms: u64,
-    pub extra_settle_ms: u64,
+    pub growth_settle_ms: u64,
     pub similarity: f32,
     pub linger_ms: u64,
     pub min_text_chars: usize,
@@ -45,7 +45,7 @@ impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
             settle_ms: 500,
-            extra_settle_ms: 1000,
+            growth_settle_ms: 1000,
             similarity: 0.85,
             linger_ms: 2500,
             min_text_chars: 15,
@@ -114,6 +114,12 @@ pub enum PipelineEvent {
         outcome: Result<OcrOutcome, OcrError>,
         duration_ms: u64,
     },
+    TranslationDelta {
+        now_ms: u64,
+        tag: TranslationTag,
+        text: String,
+        elapsed_ms: u64,
+    },
     TranslationResult {
         now_ms: u64,
         tag: TranslationTag,
@@ -153,6 +159,9 @@ pub struct Diagnostics {
     pub translation_requests: u64,
     pub translation_errors: u64,
     pub last_translation_ms: Option<u64>,
+    pub translation_ttft_ms: Option<u64>,
+    pub translation_partial_updates: u64,
+    pub translation_stream_failures: u64,
     pub cache_hits: u64,
     pub disk_cache_hits: u64,
     pub late_results: u64,
@@ -190,6 +199,7 @@ struct Line {
     confidence: f32,
     state: LineState,
     translation: Option<String>,
+    partial: Option<String>,
     error: Option<String>,
     first_seen_ms: u64,
     last_changed_ms: u64,
@@ -227,6 +237,7 @@ pub struct Pipeline {
     pending_requests: HashMap<(u64, u64), PendingRequest>,
     context: Vec<(u64, ContextLine)>,
     last_shown: Option<PanelContent>,
+    last_partial_refresh_ms: u64,
     source_present: bool,
     linger_deadline: Option<u64>,
     linger_expired: bool,
@@ -261,6 +272,7 @@ impl Pipeline {
             pending_requests: HashMap::new(),
             context: Vec::new(),
             last_shown: None,
+            last_partial_refresh_ms: 0,
             source_present: false,
             linger_deadline: None,
             linger_expired: false,
@@ -301,6 +313,12 @@ impl Pipeline {
                 outcome,
                 duration_ms,
             } => self.on_ocr_result(now_ms, generation, outcome, duration_ms, &mut actions),
+            PipelineEvent::TranslationDelta {
+                now_ms,
+                tag,
+                text,
+                elapsed_ms,
+            } => self.on_translation_delta(now_ms, tag, text, elapsed_ms, &mut actions),
             PipelineEvent::TranslationResult {
                 now_ms,
                 tag,
@@ -513,7 +531,7 @@ impl Pipeline {
         };
         let generation = self.generation;
         let settle_ms = self.config.settle_ms;
-        let extra_settle_ms = self.config.extra_settle_ms;
+        let growth_settle_ms = self.config.growth_settle_ms;
         let old_revision = {
             let Some(line) = self.line_mut(seq) else {
                 return;
@@ -529,11 +547,12 @@ impl Pipeline {
             line.sentence_end = ends_sentence(&line.source);
             line.state = LineState::Pending;
             line.translation = None;
+            line.partial = None;
             line.error = None;
             line.ready_since_ms = None;
             line.stable = false;
             let delay = if line.growing && !line.sentence_end {
-                extra_settle_ms
+                growth_settle_ms
             } else {
                 settle_ms
             };
@@ -568,6 +587,7 @@ impl Pipeline {
             confidence,
             state: LineState::Pending,
             translation: None,
+            partial: None,
             error: None,
             first_seen_ms: now_ms,
             last_changed_ms: now_ms,
@@ -878,6 +898,36 @@ impl Pipeline {
         )
     }
 
+    fn on_translation_delta(
+        &mut self,
+        now_ms: u64,
+        tag: TranslationTag,
+        text: String,
+        elapsed_ms: u64,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        if tag.generation != self.generation {
+            return;
+        }
+        let Some(line) = self.line_mut(tag.seq) else {
+            return;
+        };
+        if line.revision != tag.revision || line.state != LineState::Pending {
+            return;
+        }
+        line.partial.get_or_insert_with(String::new).push_str(&text);
+        self.diagnostics.translation_partial_updates += 1;
+        if self.diagnostics.translation_ttft_ms.is_none() {
+            self.diagnostics.translation_ttft_ms = Some(elapsed_ms);
+        }
+        if self.diagnostics.translation_partial_updates == 1
+            || now_ms.saturating_sub(self.last_partial_refresh_ms) >= 50
+        {
+            self.last_partial_refresh_ms = now_ms;
+            self.refresh_panel(actions);
+        }
+    }
+
     fn on_translation_result(
         &mut self,
         now_ms: u64,
@@ -915,6 +965,12 @@ impl Pipeline {
                     .line(tag.seq)
                     .is_some_and(|line| line.revision == tag.revision);
                 if matches {
+                    if self
+                        .line(tag.seq)
+                        .is_some_and(|line| line.partial.is_some())
+                    {
+                        self.diagnostics.translation_stream_failures += 1;
+                    }
                     self.mark_line_failed(tag.seq, tag.revision, &error, now_ms, actions);
                 } else {
                     self.diagnostics.late_results += 1;
@@ -957,6 +1013,7 @@ impl Pipeline {
         let source = line.source.clone();
         line.state = LineState::Ready;
         line.translation = Some(text.clone());
+        line.partial = None;
         line.error = None;
         line.ready_since_ms = Some(now_ms);
         self.diagnostics.lines_translated += 1;
@@ -1194,18 +1251,27 @@ impl Pipeline {
                 }
                 LineState::Failed => {
                     renderable = true;
-                    let text = "⚠".to_owned();
-                    if is_current {
-                        PanelEntry::current(text)
+                    if let Some(partial) = &line.partial {
+                        PanelEntry::provisional(partial.clone())
                     } else {
-                        PanelEntry::previous(text)
+                        let text = "⚠".to_owned();
+                        if is_current {
+                            PanelEntry::current(text)
+                        } else {
+                            PanelEntry::previous(text)
+                        }
                     }
                 }
                 LineState::Pending => {
-                    if self.config.placeholder != PlaceholderMode::None {
+                    if let Some(partial) = &line.partial {
                         renderable = true;
+                        PanelEntry::provisional(partial.clone())
+                    } else {
+                        if self.config.placeholder != PlaceholderMode::None {
+                            renderable = true;
+                        }
+                        PanelEntry::pending(line.source.clone())
                     }
-                    PanelEntry::pending(line.source.clone())
                 }
             };
             entries.push(entry);

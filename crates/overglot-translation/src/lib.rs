@@ -1,8 +1,9 @@
 //! Translation providers and prompt construction.
 //!
-//! The MVP provider is DeepSeek `deepseek-flash` in non-thinking mode. This
-//! crate owns the HTTP client, prompt builder, cache, credential handling, and
-//! output hygiene.
+//! The default provider is DeepSeek `deepseek-flash` in non-thinking mode, but
+//! the client accepts any OpenAI-compatible chat completions endpoint. This
+//! crate owns the HTTP/SSE client, prompt builder, cache, credential handling,
+//! and output hygiene.
 #![forbid(unsafe_code)]
 
 pub mod cache;

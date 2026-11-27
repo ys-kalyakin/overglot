@@ -115,9 +115,13 @@ if the source then disappears.
 
 - A provisional line is confirmed when its settle deadline expires. This is when
   it is counted, enqueued for display, and sent for translation.
-- A new line waits `settle_ms` (default 500 ms).
-- Growth waits `extra_settle_ms` (default 1000 ms) unless it ends with sentence
-  punctuation, in which case the normal settle time is used.
+- A new line waits `settle_ms` (default 500 ms). A value of 0 puts the deadline
+  at `now`; the next tick confirms the line without a settle wait.
+- Growth waits `growth_settle_ms` (default 1000 ms) unless it ends with sentence
+  punctuation, in which case the normal settle time is used. A value of 0
+  disables the growth wait.
+- The settings preset "Текст появляется сразу" sets both values to 0 for games
+  that reveal a complete line at once.
 - Multiple lines can be settling at once if the tick loop was delayed; each
   line carries its own deadline.
 - Prefix updates never issue translations.
@@ -148,6 +152,29 @@ enqueued for display immediately, even before its translation exists.
 Out-of-order translations are expected: each result fills its own reserved
 slot, while earlier pending slots keep their placeholders.
 
+## Streaming partial translations
+
+When the provider streams, deltas are delivered as separate pipeline events.
+The pipeline looks up the line by `{generation, seq, revision}` and ignores a
+delta when that revision is no longer pending.
+
+- Partial text is stored separately from the final translation and rendered as a
+  provisional pending entry. It uses the pending dim factor even when the
+  placeholder mode is `none`.
+- Panel refresh is throttled to roughly 50 ms per line; the final result always
+  refreshes immediately.
+- Partial text never enters dialogue context or either cache tier and does not
+  satisfy ready or minimum-visible-time checks.
+- The final cleaned translation replaces the partial, clears it, marks the line
+  ready, and enters it into context and cache.
+- A mid-stream failure keeps the last partial visible, marks the line failed,
+  and increments `translation_stream_failures`; it is never marked ready.
+- A delta for an obsolete revision is discarded, and the new revision is
+  translated normally.
+
+Diagnostics expose `translation_ttft_ms`, `translation_partial_updates`, and
+`translation_stream_failures` alongside `last_translation_ms`.
+
 ## Advance modes
 
 `dialogue.advance_mode` is read from config and never inferred from OCR timing.
@@ -176,7 +203,8 @@ stored in the config).
 - A stable pending line requests translation from the cache first: the hot
   layer, then the persistent journal, then the provider. A journal hit is
   promoted back into the hot layer.
-- Up to `translation.max_in_flight` requests run concurrently.
+- Up to `translation.max_in_flight` requests run concurrently. A streamed
+  request occupies one slot until its stream finishes or fails.
 - Lines beyond the limit wait in the scheduler queue in recognition order and
   start as slots free up.
 - Context for line N contains the most recent completed source→translation

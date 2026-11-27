@@ -283,6 +283,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn theme_keeps_text_legible_and_scrollbars_out_of_the_content() {
         let ctx = egui::Context::default();
         configure(&ctx);

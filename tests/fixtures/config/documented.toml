@@ -27,6 +27,7 @@ threads = 2
 
 [pipeline]
 settle_ms = 500
+growth_settle_ms = 1000
 similarity = 0.85
 linger_ms = 2500
 min_text_chars = 15
@@ -55,8 +56,12 @@ background = "#000000B0"
 [translation]
 max_in_flight = 3
 
-[translation.deepseek]
+[translation.openai]
+preset = "deepseek"
+base_url = "https://api.deepseek.com"
 model = "deepseek-flash"
 context_lines = 3
 min_context_chars = 20
 timeout_ms = 5000
+stream = true
+api_key_required = true

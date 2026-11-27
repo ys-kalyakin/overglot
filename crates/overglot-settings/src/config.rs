@@ -36,6 +36,14 @@ pub enum OcrEngineKind {
     PpocrV6,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderPreset {
+    #[default]
+    DeepSeek,
+    Generic,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Config {
     pub version: u32,
@@ -88,6 +96,9 @@ pub struct OcrConfig {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PipelineConfig {
     pub settle_ms: u64,
+    /// Extra wait after a line grows, unless it ends with sentence
+    /// punctuation. Zero disables the growth wait.
+    pub growth_settle_ms: u64,
     pub similarity: f32,
     pub linger_ms: u64,
     /// Minimum recognized source length before a line may be displayed.
@@ -126,26 +137,63 @@ pub struct OverlayConfig {
 pub struct TranslationConfig {
     /// Maximum number of concurrent provider requests.
     pub max_in_flight: usize,
-    pub deepseek: DeepSeekConfig,
+    pub openai: OpenAiConfig,
 }
 
 impl Default for TranslationConfig {
     fn default() -> Self {
         Self {
             max_in_flight: 3,
-            deepseek: DeepSeekConfig::default(),
+            openai: OpenAiConfig::default(),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct DeepSeekConfig {
+pub struct OpenAiConfig {
+    pub preset: ProviderPreset,
+    pub base_url: String,
     pub model: String,
     pub context_lines: usize,
     pub min_context_chars: usize,
     pub timeout_ms: u64,
+    pub stream: bool,
+    pub api_key_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<SecretString>,
+}
+
+impl Default for OpenAiConfig {
+    fn default() -> Self {
+        Self {
+            preset: ProviderPreset::DeepSeek,
+            base_url: "https://api.deepseek.com".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            context_lines: 3,
+            min_context_chars: 20,
+            timeout_ms: 5000,
+            stream: true,
+            api_key_required: true,
+            extra_body: None,
+            api_key: None,
+        }
+    }
+}
+
+impl OpenAiConfig {
+    /// Stable provider identity used by the translation cache. The built-in
+    /// DeepSeek preset keeps its historical id so existing cache entries
+    /// survive the configuration rename.
+    pub fn provider_id(&self) -> String {
+        let base_url = self.base_url.trim_end_matches('/');
+        if self.preset == ProviderPreset::DeepSeek && base_url == "https://api.deepseek.com" {
+            "deepseek".to_owned()
+        } else {
+            format!("openai:{base_url}")
+        }
+    }
 }
 
 impl Default for Config {
@@ -201,6 +249,7 @@ impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
             settle_ms: 500,
+            growth_settle_ms: 1000,
             similarity: 0.85,
             linger_ms: 2500,
             min_text_chars: 15,
@@ -213,18 +262,6 @@ impl Default for OverlayConfig {
         Self {
             backend: OverlayBackendKind::Auto,
             style: OverlayStyle::default(),
-        }
-    }
-}
-
-impl Default for DeepSeekConfig {
-    fn default() -> Self {
-        Self {
-            model: "deepseek-flash".to_owned(),
-            context_lines: 3,
-            min_context_chars: 20,
-            timeout_ms: 5000,
-            api_key: None,
         }
     }
 }
@@ -325,6 +362,16 @@ impl Config {
         } else {
             warn(&mut warnings, "pipeline.settle_ms", raw.pipeline.settle_ms);
             default.pipeline.settle_ms
+        };
+        let growth_settle_ms = if raw.pipeline.growth_settle_ms <= 10_000 {
+            raw.pipeline.growth_settle_ms
+        } else {
+            warn(
+                &mut warnings,
+                "pipeline.growth_settle_ms",
+                raw.pipeline.growth_settle_ms,
+            );
+            default.pipeline.growth_settle_ms
         };
         let similarity = finite_unit(raw.pipeline.similarity).unwrap_or_else(|| {
             warn(
@@ -520,50 +567,93 @@ impl Config {
             );
             default.translation.max_in_flight
         };
-        let model = non_empty(&raw.translation.deepseek.model).unwrap_or_else(|| {
+        let (provider, provider_prefix) = match raw.translation.openai {
+            Some(openai) => (openai, "translation.openai"),
+            None => match raw.translation.deepseek {
+                Some(legacy) => (RawOpenAi::from(legacy), "translation.deepseek"),
+                None => (RawOpenAi::default(), "translation.openai"),
+            },
+        };
+        let preset = match provider.preset.as_str() {
+            "deepseek" => ProviderPreset::DeepSeek,
+            "generic" => ProviderPreset::Generic,
+            other => {
+                warn(&mut warnings, &format!("{provider_prefix}.preset"), other);
+                default.translation.openai.preset
+            }
+        };
+        let base_url = non_empty(&provider.base_url)
+            .map(|value| value.trim_end_matches('/').to_owned())
+            .filter(|value| value.starts_with("http://") || value.starts_with("https://"))
+            .unwrap_or_else(|| {
+                warn(
+                    &mut warnings,
+                    &format!("{provider_prefix}.base_url"),
+                    &provider.base_url,
+                );
+                default.translation.openai.base_url.clone()
+            });
+        let model = non_empty(&provider.model).unwrap_or_else(|| {
             warn(
                 &mut warnings,
-                "translation.deepseek.model",
-                &raw.translation.deepseek.model,
+                &format!("{provider_prefix}.model"),
+                &provider.model,
             );
-            default.translation.deepseek.model.clone()
+            default.translation.openai.model.clone()
         });
-        let context_lines = if raw.translation.deepseek.context_lines <= 10 {
-            raw.translation.deepseek.context_lines
+        let context_lines = if provider.context_lines <= 10 {
+            provider.context_lines
         } else {
             warn(
                 &mut warnings,
-                "translation.deepseek.context_lines",
-                raw.translation.deepseek.context_lines,
+                &format!("{provider_prefix}.context_lines"),
+                provider.context_lines,
             );
-            default.translation.deepseek.context_lines
+            default.translation.openai.context_lines
         };
-        let min_context_chars = if raw.translation.deepseek.min_context_chars <= 1000 {
-            raw.translation.deepseek.min_context_chars
+        let min_context_chars = if provider.min_context_chars <= 1000 {
+            provider.min_context_chars
         } else {
             warn(
                 &mut warnings,
-                "translation.deepseek.min_context_chars",
-                raw.translation.deepseek.min_context_chars,
+                &format!("{provider_prefix}.min_context_chars"),
+                provider.min_context_chars,
             );
-            default.translation.deepseek.min_context_chars
+            default.translation.openai.min_context_chars
         };
-        let timeout_ms = if (500..=60_000).contains(&raw.translation.deepseek.timeout_ms) {
-            raw.translation.deepseek.timeout_ms
+        let timeout_ms = if (500..=60_000).contains(&provider.timeout_ms) {
+            provider.timeout_ms
         } else {
             warn(
                 &mut warnings,
-                "translation.deepseek.timeout_ms",
-                raw.translation.deepseek.timeout_ms,
+                &format!("{provider_prefix}.timeout_ms"),
+                provider.timeout_ms,
             );
-            default.translation.deepseek.timeout_ms
+            default.translation.openai.timeout_ms
         };
-        let api_key = raw
-            .translation
-            .deepseek
+        let extra_body = provider.extra_body.and_then(|value| {
+            let value = value.trim().to_owned();
+            if value.is_empty() {
+                return None;
+            }
+            match serde_json::from_str::<serde_json::Value>(&value) {
+                Ok(serde_json::Value::Object(_)) => Some(value),
+                _ => {
+                    warn(
+                        &mut warnings,
+                        &format!("{provider_prefix}.extra_body"),
+                        &value,
+                    );
+                    None
+                }
+            }
+        });
+        let api_key = provider
             .api_key
             .and_then(|key| non_empty(&key))
             .map(SecretString::new);
+        let stream = provider.stream;
+        let api_key_required = provider.api_key_required;
 
         let config = Self {
             version: CONFIG_VERSION,
@@ -591,6 +681,7 @@ impl Config {
             },
             pipeline: PipelineConfig {
                 settle_ms,
+                growth_settle_ms,
                 similarity,
                 linger_ms,
                 min_text_chars,
@@ -606,11 +697,16 @@ impl Config {
             },
             translation: TranslationConfig {
                 max_in_flight,
-                deepseek: DeepSeekConfig {
+                openai: OpenAiConfig {
+                    preset,
+                    base_url,
                     model,
                     context_lines,
                     min_context_chars,
                     timeout_ms,
+                    stream,
+                    api_key_required,
+                    extra_body,
                     api_key,
                 },
             },
@@ -658,6 +754,9 @@ impl Config {
         if self.pipeline.settle_ms > 10_000 {
             return Err(invalid("pipeline.settle_ms", "must be <= 10000"));
         }
+        if self.pipeline.growth_settle_ms > 10_000 {
+            return Err(invalid("pipeline.growth_settle_ms", "must be <= 10000"));
+        }
         if !(0.0..=1.0).contains(&self.pipeline.similarity) || !self.pipeline.similarity.is_finite()
         {
             return Err(invalid(
@@ -690,26 +789,44 @@ impl Config {
                 format!("{} is outside 1..=5", self.translation.max_in_flight),
             ));
         }
-        if self.translation.deepseek.model.trim().is_empty() {
-            return Err(invalid("translation.deepseek.model", "must not be empty"));
-        }
-        if self.translation.deepseek.context_lines > 10 {
+        let provider = &self.translation.openai;
+        if !provider.base_url.starts_with("http://") && !provider.base_url.starts_with("https://") {
             return Err(invalid(
-                "translation.deepseek.context_lines",
-                "must be <= 10",
+                "translation.openai.base_url",
+                "must start with http:// or https://",
             ));
         }
-        if self.translation.deepseek.min_context_chars > 1000 {
+        if provider.base_url.trim().is_empty() {
+            return Err(invalid("translation.openai.base_url", "must not be empty"));
+        }
+        if provider.model.trim().is_empty() {
+            return Err(invalid("translation.openai.model", "must not be empty"));
+        }
+        if provider.context_lines > 10 {
+            return Err(invalid("translation.openai.context_lines", "must be <= 10"));
+        }
+        if provider.min_context_chars > 1000 {
             return Err(invalid(
-                "translation.deepseek.min_context_chars",
+                "translation.openai.min_context_chars",
                 "must be <= 1000",
             ));
         }
-        if !(500..=60_000).contains(&self.translation.deepseek.timeout_ms) {
+        if !(500..=60_000).contains(&provider.timeout_ms) {
             return Err(invalid(
-                "translation.deepseek.timeout_ms",
+                "translation.openai.timeout_ms",
                 "must be in 500..=60000",
             ));
+        }
+        if let Some(extra_body) = &provider.extra_body {
+            match serde_json::from_str::<serde_json::Value>(extra_body) {
+                Ok(serde_json::Value::Object(_)) => {}
+                _ => {
+                    return Err(invalid(
+                        "translation.openai.extra_body",
+                        "must be a JSON object",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -992,6 +1109,7 @@ impl Default for RawOcr {
 #[serde(default)]
 struct RawPipeline {
     settle_ms: u64,
+    growth_settle_ms: u64,
     similarity: f32,
     linger_ms: u64,
     min_text_chars: usize,
@@ -1002,6 +1120,7 @@ impl Default for RawPipeline {
         let pipeline = PipelineConfig::default();
         Self {
             settle_ms: pipeline.settle_ms,
+            growth_settle_ms: pipeline.growth_settle_ms,
             similarity: pipeline.similarity,
             linger_ms: pipeline.linger_ms,
             min_text_chars: pipeline.min_text_chars,
@@ -1076,14 +1195,68 @@ impl Default for RawOverlay {
 #[serde(default)]
 struct RawTranslation {
     max_in_flight: usize,
-    deepseek: RawDeepSeek,
+    openai: Option<RawOpenAi>,
+    /// Legacy section; read and migrated on save.
+    deepseek: Option<RawDeepSeek>,
 }
 
 impl Default for RawTranslation {
     fn default() -> Self {
         Self {
             max_in_flight: TranslationConfig::default().max_in_flight,
-            deepseek: RawDeepSeek::default(),
+            openai: None,
+            deepseek: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawOpenAi {
+    preset: String,
+    base_url: String,
+    model: String,
+    context_lines: usize,
+    min_context_chars: usize,
+    timeout_ms: u64,
+    stream: bool,
+    api_key_required: bool,
+    extra_body: Option<String>,
+    api_key: Option<String>,
+}
+
+impl Default for RawOpenAi {
+    fn default() -> Self {
+        let provider = OpenAiConfig::default();
+        Self {
+            preset: "deepseek".into(),
+            base_url: provider.base_url,
+            model: provider.model,
+            context_lines: provider.context_lines,
+            min_context_chars: provider.min_context_chars,
+            timeout_ms: provider.timeout_ms,
+            stream: provider.stream,
+            api_key_required: provider.api_key_required,
+            extra_body: provider.extra_body,
+            api_key: provider.api_key.map(|key| key.expose().to_owned()),
+        }
+    }
+}
+
+impl From<RawDeepSeek> for RawOpenAi {
+    fn from(legacy: RawDeepSeek) -> Self {
+        let provider = OpenAiConfig::default();
+        Self {
+            preset: "deepseek".into(),
+            base_url: provider.base_url,
+            model: legacy.model,
+            context_lines: legacy.context_lines,
+            min_context_chars: legacy.min_context_chars,
+            timeout_ms: legacy.timeout_ms,
+            stream: provider.stream,
+            api_key_required: provider.api_key_required,
+            extra_body: provider.extra_body,
+            api_key: legacy.api_key,
         }
     }
 }

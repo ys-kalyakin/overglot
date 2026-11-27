@@ -35,9 +35,12 @@ incomplete, the settings window opens on the **Setup** page:
    (`auto`, `ja`, `en`) and target language (default `ru`), add any
    game-specific names or glossary text, and press **Подтвердить языковую
    пару**.
-4. **Translation credential** — set `DEEPSEEK_API_KEY` before launching, or
-   enter a key on the Translation page. The key is stored in the owner-only
-   config and shown only masked.
+4. **Translation provider** — choose the DeepSeek preset or enter an
+   OpenAI-compatible base URL and model. Set
+   `OVERGLOT_TRANSLATION_API_KEY` (`DEEPSEEK_API_KEY` is the legacy fallback)
+   or enter a key on the Translation page. Local endpoints can set
+   `api_key_required = false`. The key is stored in the owner-only config and
+   shown only masked.
 5. **OCR models** — press **Скачать / восстановить** on the Capture page. The
    app downloads the pinned PP-OCRv6 detection and recognition files, verifies
    their SHA-256 hashes, and enables OCR. Models can be removed later to free
@@ -57,7 +60,9 @@ reappears and the pipeline returns to idle.
   per-slot line capacity, and trailing gaps are not shown.
 - The newest line is in the bottom slot; older lines dim above it. A line whose
   translation is still pending shows its source text (or an ellipsis, depending
-  on `overlay.placeholder`) in its reserved slot.
+  on `overlay.placeholder`) in its reserved slot. With streaming enabled, the
+  slot switches to provisional translated text as deltas arrive; the cleaned
+  final translation replaces it.
 - Duplicate OCR detections are collapsed, and a line must survive the settle
   time before it is translated. A one-frame OCR false positive is discarded
   instead of entering the dialogue history. Truncated OCR suffixes are jitter,
@@ -87,7 +92,7 @@ reappears and the pipeline returns to idle.
   `$XDG_CACHE_HOME/overglot/translations.jsonl` (fallback
   `~/.cache/overglot/translations.jsonl`). The hot layer keeps 1,024 entries;
   the journal is bounded to 20,000 entries and 32 MiB. A repeated line with the
-  same exact context is shown without a DeepSeek request. To reset the cache,
+  same exact context is shown without a provider request. To reset the cache,
   stop the app and delete the journal; it is recreated on the next run.
 - Changing capture FPS reopens the capture session; the stored token normally
   keeps the dialog hidden.
@@ -106,7 +111,8 @@ Set **Advance mode** to match the game:
   it does not silently drop recognized lines.
 
 The mode is never inferred from subtitle timing. If speech advances faster than
-DeepSeek (p50 roughly 0.75 s, p95 roughly 1.3 s), several requests run at once
+the provider (the DeepSeek preset measures p50 roughly 0.75 s, p95 roughly
+1.3 s), several requests run at once
 (`translation.max_in_flight`, default 3) and pending lines show placeholders in
 recognition order. If the queue reaches `max_pending_lines`, the oldest line
 that has not been displayed yet is dropped with an error in the tray/log and a
@@ -199,8 +205,9 @@ distinguished by the filter; move the region away from it.
 
 
 
-- `DEEPSEEK_API_KEY` overrides the config key. A key set in the environment
-  makes the config key irrelevant.
+- `OVERGLOT_TRANSLATION_API_KEY` overrides the config key; `DEEPSEEK_API_KEY`
+  is the legacy fallback. A key set in the environment makes the config key
+  irrelevant.
 - Timeout, rate-limit (429), and 5xx errors are surfaced in the tray and logs.
   The pipeline hides the old translation rather than showing a blank box.
 - Check `RUST_LOG=debug overglot` for the pipeline stage that failed. Secrets
@@ -242,8 +249,9 @@ automatically on the next launch.
 
 Frames stay on the machine and are processed by the local OCR engine. Only the
 recognized text, the target language, the limited previous-line context, and
-the configured game notes are sent to DeepSeek. Model downloads are the only
-other network traffic. Images are never uploaded.
+the configured game notes are sent to the configured translation provider. With
+a local OpenAI-compatible endpoint, that text stays on the machine too. Model
+downloads are the only other network traffic. Images are never uploaded.
 
 ## Current limitations
 
@@ -252,7 +260,7 @@ other network traffic. Images are never uploaded.
   is pending.
 - Multi-monitor selection is matched from the portal stream; a manual
   dual-monitor check is pending.
-- Live DeepSeek latency and the full end-to-end run require a real API key and
-  one portal grant; see `docs/performance.md`.
+- Live provider latency, streaming time-to-first-token, and the full end-to-end
+  run require a real endpoint and one portal grant; see `docs/performance.md`.
 - Duplicate/noise filtering has unit and fixture coverage; a live game-session
   check of both blank and active subtitle regions remains pending.

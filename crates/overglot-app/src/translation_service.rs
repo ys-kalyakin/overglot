@@ -5,14 +5,29 @@ use std::{
 };
 
 use overglot_core::{TranslationError, TranslationRequest, Translator};
-use overglot_translation::{hygiene::clean_output, translator::DeepSeekTranslator};
+use overglot_translation::{hygiene::clean_output, translator::OpenAiTranslator};
 
 use crate::pipeline::state::TranslationTag;
 
-pub struct TranslationEvent {
-    pub tag: TranslationTag,
-    pub result: Result<String, TranslationError>,
-    pub duration_ms: u64,
+pub enum TranslationEvent {
+    Delta {
+        tag: TranslationTag,
+        text: String,
+        elapsed_ms: u64,
+    },
+    Finished {
+        tag: TranslationTag,
+        result: Result<String, TranslationError>,
+        duration_ms: u64,
+    },
+}
+
+impl TranslationEvent {
+    pub fn tag(&self) -> TranslationTag {
+        match self {
+            Self::Delta { tag, .. } | Self::Finished { tag, .. } => *tag,
+        }
+    }
 }
 
 /// Runs up to `max_in_flight` translation futures on a private Tokio runtime
@@ -55,7 +70,7 @@ impl TranslationService {
     }
 
     /// Warms the TLS connection. Failures are ignored by design.
-    pub fn warmup(&self, translator: &DeepSeekTranslator) {
+    pub fn warmup(&self, translator: &OpenAiTranslator) {
         if let Some(runtime) = &self.runtime {
             let _ = runtime.block_on(translator.client().warmup());
         }
@@ -156,13 +171,21 @@ impl TranslationService {
             };
             let translator = self.translator.clone();
             let result_tx = self.result_tx.clone();
+            let delta_tx = self.result_tx.clone();
             let handle = runtime.spawn(async move {
                 let started = Instant::now();
+                let sink = move |delta: &str| {
+                    let _ = delta_tx.send(TranslationEvent::Delta {
+                        tag,
+                        text: delta.to_owned(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    });
+                };
                 let result = translator
-                    .translate(&request)
+                    .translate_stream(&request, &sink)
                     .await
                     .and_then(|raw| clean_output(&raw));
-                let _ = result_tx.send(TranslationEvent {
+                let _ = result_tx.send(TranslationEvent::Finished {
                     tag,
                     result,
                     duration_ms: started.elapsed().as_millis() as u64,
@@ -187,7 +210,7 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use overglot_core::{TranslationContext, TranslationRequest};
+    use overglot_core::{TranslationContext, TranslationDeltaSink, TranslationRequest};
 
     use super::*;
 
@@ -213,6 +236,57 @@ mod tests {
         }
     }
 
+    struct StreamingTranslator;
+
+    #[async_trait]
+    impl Translator for StreamingTranslator {
+        fn name(&self) -> &str {
+            "streaming"
+        }
+
+        async fn translate(
+            &self,
+            request: &TranslationRequest,
+        ) -> Result<String, TranslationError> {
+            Ok(request.source_text().to_owned())
+        }
+
+        async fn translate_stream(
+            &self,
+            _request: &TranslationRequest,
+            sink: &dyn TranslationDeltaSink,
+        ) -> Result<String, TranslationError> {
+            sink.send("При");
+            sink.send("вет");
+            Ok("  Привет  ".to_owned())
+        }
+    }
+
+    struct FailingStreamTranslator;
+
+    #[async_trait]
+    impl Translator for FailingStreamTranslator {
+        fn name(&self) -> &str {
+            "failing-stream"
+        }
+
+        async fn translate(
+            &self,
+            _request: &TranslationRequest,
+        ) -> Result<String, TranslationError> {
+            Err(TranslationError::Provider("stream failed".into()))
+        }
+
+        async fn translate_stream(
+            &self,
+            _request: &TranslationRequest,
+            sink: &dyn TranslationDeltaSink,
+        ) -> Result<String, TranslationError> {
+            sink.send("part");
+            Err(TranslationError::Provider("stream failed".into()))
+        }
+    }
+
     fn tag(seq: u64) -> TranslationTag {
         TranslationTag {
             generation: 1,
@@ -230,24 +304,57 @@ mod tests {
         .unwrap()
     }
 
-    fn wait_event(service: &mut TranslationService) -> TranslationEvent {
+    fn wait_finished(
+        service: &mut TranslationService,
+    ) -> (
+        TranslationTag,
+        Result<String, TranslationError>,
+        Vec<String>,
+    ) {
+        let mut deltas = Vec::new();
         for _ in 0..400 {
             service.poll();
-            if let Some(event) = service.try_event() {
-                return event;
+            while let Some(event) = service.try_event() {
+                match event {
+                    TranslationEvent::Delta { text, .. } => deltas.push(text),
+                    TranslationEvent::Finished { tag, result, .. } => {
+                        return (tag, result, deltas);
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        panic!("no translation event");
+        panic!("no finished translation event");
     }
 
     #[test]
     fn a_translation_result_is_cleaned_and_tagged() {
         let mut service = TranslationService::new(Arc::new(FakeTranslator), 2).unwrap();
         service.start(request("こんにちは"), tag(7));
-        let event = wait_event(&mut service);
-        assert_eq!(event.tag, tag(7));
-        assert_eq!(event.result.unwrap(), "translated: こんにちは");
+        let (event_tag, result, deltas) = wait_finished(&mut service);
+        assert_eq!(event_tag, tag(7));
+        assert_eq!(result.unwrap(), "translated: こんにちは");
+        assert!(deltas.is_empty(), "non-streaming translator emitted deltas");
+    }
+
+    #[test]
+    fn streaming_deltas_are_forwarded_before_the_finished_event() {
+        let mut service = TranslationService::new(Arc::new(StreamingTranslator), 2).unwrap();
+        service.start(request("こんにちは"), tag(7));
+        let (event_tag, result, deltas) = wait_finished(&mut service);
+        assert_eq!(event_tag, tag(7));
+        assert_eq!(result.unwrap(), "Привет");
+        assert_eq!(deltas, vec!["При", "вет"]);
+    }
+
+    #[test]
+    fn a_mid_stream_failure_finishes_with_an_error_and_keeps_deltas() {
+        let mut service = TranslationService::new(Arc::new(FailingStreamTranslator), 2).unwrap();
+        service.start(request("こんにちは"), tag(7));
+        let (event_tag, result, deltas) = wait_finished(&mut service);
+        assert_eq!(event_tag, tag(7));
+        assert!(result.is_err());
+        assert_eq!(deltas, vec!["part"]);
     }
 
     #[test]
@@ -258,10 +365,10 @@ mod tests {
         assert_eq!(service.in_flight(), 2);
         assert_eq!(service.queued(), 0);
 
-        let first = wait_event(&mut service);
-        assert_eq!(first.tag, tag(2), "the fast request should finish first");
-        let second = wait_event(&mut service);
-        assert_eq!(second.tag, tag(1));
+        let (first, _, _) = wait_finished(&mut service);
+        assert_eq!(first, tag(2), "the fast request should finish first");
+        let (second, _, _) = wait_finished(&mut service);
+        assert_eq!(second, tag(1));
     }
 
     #[test]
@@ -272,10 +379,10 @@ mod tests {
         assert_eq!(service.in_flight(), 1);
         assert_eq!(service.queued(), 1);
 
-        let first = wait_event(&mut service);
-        assert_eq!(first.tag, tag(1));
-        let second = wait_event(&mut service);
-        assert_eq!(second.tag, tag(2));
+        let (first, _, _) = wait_finished(&mut service);
+        assert_eq!(first, tag(1));
+        let (second, _, _) = wait_finished(&mut service);
+        assert_eq!(second, tag(2));
     }
 
     #[test]
@@ -285,8 +392,8 @@ mod tests {
         service.start(request("fast line"), tag(2));
         service.cancel(tag(1));
 
-        let event = wait_event(&mut service);
-        assert_eq!(event.tag, tag(2));
+        let (event_tag, _, _) = wait_finished(&mut service);
+        assert_eq!(event_tag, tag(2));
         assert!(service.try_event().is_none());
     }
 

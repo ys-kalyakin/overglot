@@ -1,7 +1,9 @@
 use std::fs;
 
 use overglot_core::{AdvanceMode, OverlayPlacement, PlaceholderMode, Region, SourceLanguage};
-use overglot_settings::{CaptureBackendKind, Config, OcrEngineKind, OverlayBackendKind};
+use overglot_settings::{
+    CaptureBackendKind, Config, OcrEngineKind, OverlayBackendKind, ProviderPreset,
+};
 
 #[test]
 fn defaults_match_the_design() {
@@ -18,6 +20,7 @@ fn defaults_match_the_design() {
     assert_eq!(config.ocr.min_chars, 2);
     assert_eq!(config.ocr.threads, 2);
     assert_eq!(config.pipeline.settle_ms, 500);
+    assert_eq!(config.pipeline.growth_settle_ms, 1000);
     assert_eq!(config.pipeline.similarity, 0.85);
     assert_eq!(config.pipeline.linger_ms, 2500);
     assert_eq!(config.pipeline.min_text_chars, 15);
@@ -32,10 +35,18 @@ fn defaults_match_the_design() {
     assert_eq!(config.overlay.style.previous_alpha, 0.5);
     assert_eq!(config.overlay.style.placeholder, PlaceholderMode::Source);
     assert_eq!(config.translation.max_in_flight, 3);
-    assert_eq!(config.translation.deepseek.model, "deepseek-flash");
-    assert_eq!(config.translation.deepseek.context_lines, 3);
-    assert_eq!(config.translation.deepseek.timeout_ms, 5000);
-    assert_eq!(config.translation.deepseek.api_key, None);
+    assert_eq!(config.translation.openai.preset, ProviderPreset::DeepSeek);
+    assert_eq!(
+        config.translation.openai.base_url,
+        "https://api.deepseek.com"
+    );
+    assert_eq!(config.translation.openai.model, "deepseek-flash");
+    assert_eq!(config.translation.openai.context_lines, 3);
+    assert_eq!(config.translation.openai.timeout_ms, 5000);
+    assert!(config.translation.openai.stream);
+    assert!(config.translation.openai.api_key_required);
+    assert_eq!(config.translation.openai.extra_body, None);
+    assert_eq!(config.translation.openai.api_key, None);
 }
 
 #[test]
@@ -138,6 +149,7 @@ timeout_ms = 1
     assert_eq!(config.ocr.min_chars, 2);
     assert_eq!(config.ocr.threads, 2);
     assert_eq!(config.pipeline.settle_ms, 500);
+    assert_eq!(config.pipeline.growth_settle_ms, 1000);
     assert_eq!(config.pipeline.similarity, 0.85);
     assert_eq!(config.pipeline.linger_ms, 2500);
     assert_eq!(config.pipeline.min_text_chars, 15);
@@ -163,10 +175,10 @@ timeout_ms = 1
         defaults.overlay.style.text_color
     );
     assert_eq!(config.translation.max_in_flight, 3);
-    assert_eq!(config.translation.deepseek.model, "deepseek-flash");
-    assert_eq!(config.translation.deepseek.context_lines, 3);
-    assert_eq!(config.translation.deepseek.min_context_chars, 20);
-    assert_eq!(config.translation.deepseek.timeout_ms, 5000);
+    assert_eq!(config.translation.openai.model, "deepseek-flash");
+    assert_eq!(config.translation.openai.context_lines, 3);
+    assert_eq!(config.translation.openai.min_context_chars, 20);
+    assert_eq!(config.translation.openai.timeout_ms, 5000);
 
     for field in [
         "source_language",
@@ -246,7 +258,7 @@ api_key = "  "
     .unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(config.capture.restore_token, None);
-    assert_eq!(config.translation.deepseek.api_key, None);
+    assert_eq!(config.translation.openai.api_key, None);
 }
 
 #[test]
@@ -275,7 +287,7 @@ api_key = "sk-test"
     assert_eq!(
         config
             .translation
-            .deepseek
+            .openai
             .api_key
             .as_ref()
             .map(|s| s.expose()),
@@ -547,7 +559,7 @@ fn config_debug_redacts_credentials_and_tokens() {
     use overglot_core::SecretString;
 
     let mut config = Config::default();
-    config.translation.deepseek.api_key = Some(SecretString::new("sk-super-secret"));
+    config.translation.openai.api_key = Some(SecretString::new("sk-super-secret"));
     config.capture.restore_token = Some(SecretString::new("portal-token-secret"));
 
     let debug = format!("{config:?}");

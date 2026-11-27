@@ -159,7 +159,7 @@ mod tests {
         let mut config = Config::default();
         config.setup.region_confirmed = true;
         config.setup.languages_confirmed = true;
-        config.translation.deepseek.api_key = Some(SecretString::new("sk-test"));
+        config.translation.openai.api_key = Some(SecretString::new("sk-test"));
         let facts = SetupFacts::from_config(&config, true, true, true);
         assert!(facts.is_complete());
     }

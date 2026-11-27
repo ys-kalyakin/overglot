@@ -97,6 +97,13 @@ impl PanelEntry {
         Self::new(text, PanelEntryKind::Pending, true)
     }
 
+    /// Partial translation text shown while a streamed response is still
+    /// arriving. It uses the pending dim factor but is never replaced by the
+    /// source placeholder mode.
+    pub fn provisional(text: impl Into<String>) -> Self {
+        Self::new(text, PanelEntryKind::Pending, false)
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }

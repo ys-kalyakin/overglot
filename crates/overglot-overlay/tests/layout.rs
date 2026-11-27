@@ -261,6 +261,28 @@ fn placeholder_modes_render_in_reserved_slots() {
 }
 
 #[test]
+fn provisional_text_renders_in_every_placeholder_mode() {
+    for placeholder in [
+        PlaceholderMode::Source,
+        PlaceholderMode::Dots,
+        PlaceholderMode::None,
+    ] {
+        let mut style = style();
+        style.placeholder = placeholder;
+        let out = render_panel(
+            &panel(vec![PanelEntry::provisional("Привет")]),
+            &style,
+            1920,
+        )
+        .unwrap();
+        assert!(
+            text_pixels(&out) > 0,
+            "provisional text disappeared with placeholder {placeholder:?}"
+        );
+    }
+}
+
+#[test]
 fn long_text_is_truncated_within_the_slot() {
     let text = "Слово ".repeat(120);
     let out = render_text(&text, &style(), 1920).unwrap();

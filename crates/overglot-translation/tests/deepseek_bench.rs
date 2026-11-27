@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use overglot_core::{Language, SecretString, TranslationContext, TranslationRequest};
-use overglot_translation::client::{DeepSeekClient, DeepSeekClientConfig};
+use overglot_translation::client::{OpenAiClient, OpenAiClientConfig};
 use overglot_translation::credentials::resolve_api_key;
 use overglot_translation::prompt::PromptBuilder;
 
@@ -65,13 +65,13 @@ fn previous(lines: &[Line], index: usize) -> Vec<overglot_core::ContextLine> {
 #[ignore = "requires DEEPSEEK_API_KEY"]
 async fn benchmark_deepseek_with_and_without_context() {
     let api_key = resolve_api_key(None).expect("set DEEPSEEK_API_KEY");
-    let client = DeepSeekClient::new(
-        DeepSeekClientConfig {
+    let client = OpenAiClient::new(
+        OpenAiClientConfig {
             timeout: Duration::from_secs(20),
             max_retries: 1,
-            ..DeepSeekClientConfig::default()
+            ..OpenAiClientConfig::default()
         },
-        SecretString::new(api_key.expose()),
+        Some(SecretString::new(api_key.expose())),
     )
     .expect("client");
     client.warmup().await.expect("warmup");

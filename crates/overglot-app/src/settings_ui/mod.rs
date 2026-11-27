@@ -121,7 +121,7 @@ impl SettingsPage {
         match self {
             Self::Overview => "Состояние приложения и быстрые действия",
             Self::Overlay => "Внешний вид и поведение панели перевода",
-            Self::Translation => "Языки, контекст и доступ к DeepSeek",
+            Self::Translation => "Языки, контекст и OpenAI-совместимый провайдер",
             Self::Capture => "Монитор, регион субтитров и OCR-модели",
             Self::Advanced => "Технические настройки и диагностика",
             Self::Setup => "Шаги, которые нужно пройти до запуска перевода",
@@ -162,10 +162,15 @@ pub(crate) fn page_for_field(field: &str) -> Option<SettingsPage> {
     } else if field == "general.source_language"
         || field == "target_language"
         || field == "general.game_notes"
-        || field == "translation.deepseek.model"
-        || field == "translation.deepseek.api_key"
-        || field == "translation.deepseek.context_lines"
-        || field == "translation.deepseek.min_context_chars"
+        || field == "translation.openai.preset"
+        || field == "translation.openai.base_url"
+        || field == "translation.openai.model"
+        || field == "translation.openai.api_key"
+        || field == "translation.openai.api_key_required"
+        || field == "translation.openai.stream"
+        || field == "translation.openai.extra_body"
+        || field == "translation.openai.context_lines"
+        || field == "translation.openai.min_context_chars"
     {
         Some(SettingsPage::Translation)
     } else if field.starts_with("capture.") || field == "region" {
@@ -333,8 +338,9 @@ impl SettingsApp {
                 || config.capture.restore_token.is_some(),
             region_confirmed: config.setup.region_confirmed,
             languages_confirmed: config.setup.languages_confirmed,
-            credential_present: !self.api_key_input.trim().is_empty()
-                || resolve_credential(config.translation.deepseek.api_key.as_ref()).is_some(),
+            credential_present: !config.translation.openai.api_key_required
+                || !self.api_key_input.trim().is_empty()
+                || resolve_credential(config.translation.openai.api_key.as_ref()).is_some(),
             models_ready: self.models_ready,
         }
     }

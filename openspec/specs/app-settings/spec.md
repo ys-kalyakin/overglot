@@ -7,7 +7,7 @@ Persists user configuration and lets the user choose the monitor, subtitle regio
 ## Requirements
 
 ### Requirement: Persistent configuration
-The system SHALL persist configuration in a user-editable plain-text file under the XDG configuration directory and SHALL apply documented defaults for missing values. Invalid values SHALL be reported and replaced by defaults without preventing startup. Persisted settings SHALL include the dialogue advance mode, history slots, per-slot line capacity, placeholder mode, previous-line dimming, minimum visible time, minimum recognized-text length, and maximum concurrent translation requests.
+The system SHALL persist configuration in a user-editable plain-text file under the XDG configuration directory and SHALL apply documented defaults for missing values. Invalid values SHALL be reported and replaced by defaults without preventing startup. Persisted settings SHALL include the dialogue advance mode, history slots, per-slot line capacity, placeholder mode, previous-line dimming, minimum visible time, minimum recognized-text length, maximum concurrent translation requests, translation endpoint, model, streaming enablement, settle time, and growth settle time.
 
 #### Scenario: Restart
 - **WHEN** the application restarts after a successful setup
@@ -24,6 +24,14 @@ The system SHALL persist configuration in a user-editable plain-text file under 
 #### Scenario: Invalid value
 - **WHEN** a setting is outside its supported range
 - **THEN** the system reports the invalid value and uses the default instead of failing to start
+
+#### Scenario: Legacy provider section
+- **WHEN** an existing configuration uses the legacy DeepSeek provider section
+- **THEN** its values are read and applied, and a later save writes the generic provider section
+
+#### Scenario: Missing provider settings
+- **WHEN** no translation endpoint is configured
+- **THEN** the DeepSeek preset and its default model are used
 
 ### Requirement: Explicit dialogue advance mode
 The settings UI SHALL expose an explicit dialogue advance mode with `manual` and `auto` values, SHALL persist it, and SHALL apply it to the running pipeline. When the value is unset, the system SHALL use `auto`. The system SHALL NOT infer or change the mode from observed subtitle timing.
@@ -49,7 +57,7 @@ The settings UI SHALL expose an explicit dialogue advance mode with `manual` and
 - **THEN** the new mode applies to subsequent lines without restarting the application
 
 ### Requirement: Dialogue panel and pacing settings
-The settings UI SHALL expose the number of history slots, per-slot line capacity, placeholder mode (`source`, `dots`, or `none`), previous-line dimming, minimum visible time, minimum recognized-text length, and maximum concurrent translation requests. Values outside supported ranges SHALL be rejected or replaced by defaults, and valid changes SHALL apply without a restart where the pipeline can update live.
+The settings UI SHALL expose the number of history slots, per-slot line capacity, placeholder mode (`source`, `dots`, or `none`), previous-line dimming, minimum visible time, minimum recognized-text length, maximum concurrent translation requests, settle time, and growth settle time. Values outside supported ranges SHALL be rejected or replaced by defaults, and valid changes SHALL apply without a restart where the pipeline can update live.
 
 #### Scenario: History slots
 - **WHEN** the user changes the number of history slots
@@ -66,6 +74,18 @@ The settings UI SHALL expose the number of history slots, per-slot line capacity
 #### Scenario: Concurrency
 - **WHEN** the user changes the maximum concurrent translation requests
 - **THEN** the new limit applies to subsequent scheduling without restarting the application
+
+#### Scenario: Settle time
+- **WHEN** the user changes the settle time to zero
+- **THEN** subsequent lines are confirmed on the next pipeline tick without a settle wait
+
+#### Scenario: Instant text preset
+- **WHEN** the user selects the instant-text preset
+- **THEN** settle time and growth settle time are both set to zero and the controls reflect the values
+
+#### Scenario: Growth settle time
+- **WHEN** the user changes the growth settle time
+- **THEN** subsequent growing lines use the new wait
 
 #### Scenario: Invalid value
 - **WHEN** a dialogue setting is outside its supported range
@@ -159,7 +179,7 @@ The system SHALL let the user choose the source mode (`auto`, `ja`, `en`), the t
 - **THEN** it is included in subsequent translation requests
 
 ### Requirement: Credential handling
-The system SHALL read the provider credential from the environment or the configuration and SHALL NOT display it in full, log it, or include it in diagnostics.
+The system SHALL read the provider credential from the environment or the configuration when the endpoint requires one, and SHALL allow a credential-free endpoint. It SHALL NOT display the credential in full, log it, or include it in diagnostics.
 
 #### Scenario: Environment credential
 - **WHEN** the credential is provided through the environment
@@ -168,6 +188,18 @@ The system SHALL read the provider credential from the environment or the config
 #### Scenario: Diagnostics redaction
 - **WHEN** settings or diagnostics are displayed or exported
 - **THEN** the credential value is masked or omitted
+
+#### Scenario: Credential-free endpoint
+- **WHEN** the configured endpoint does not require a credential
+- **THEN** the system starts translation without one and sends no authorization header
+
+#### Scenario: Missing remote credential
+- **WHEN** the configured remote endpoint requires a credential and none is configured
+- **THEN** translation is disabled with an actionable error while capture and OCR continue
+
+#### Scenario: Legacy environment credential
+- **WHEN** only the legacy DeepSeek environment variable is set
+- **THEN** it is used as a fallback for the generic provider
 
 ### Requirement: OCR model management
 The settings UI SHALL show OCR model state (missing, downloading, ready, error), allow download or repair, and allow removal to free disk space. Removal SHALL disable OCR until models are available again.
@@ -204,7 +236,7 @@ The application SHALL provide a tray entry with pause or resume, select subtitle
 - **THEN** capture stops, requests are cancelled, and the overlay is removed
 
 ### Requirement: First-run setup
-On first run the system SHALL guide the user through capture permission, on-screen region selection, language pair, credential entry, and OCR models in a dedicated Setup page. The Setup entry SHALL be visible only while at least one required item is incomplete. Translation SHALL NOT start until all required items are complete. Region selection SHALL be available before capture permission is granted.
+On first run the system SHALL guide the user through capture permission, on-screen region selection, language pair, translation provider selection, optional credential entry, and OCR models in a dedicated Setup page. The Setup entry SHALL be visible only while at least one required item is incomplete. Translation SHALL NOT start until all required items are complete. A credential-free local endpoint SHALL NOT require a key. Region selection SHALL be available before capture permission is granted.
 
 #### Scenario: Completed setup
 - **WHEN** the user completes the required first-run steps
@@ -217,6 +249,14 @@ On first run the system SHALL guide the user through capture permission, on-scre
 #### Scenario: Region before permission
 - **WHEN** the user selects a region during first run before granting capture
 - **THEN** the region is saved and the Setup checklist marks that step complete
+
+#### Scenario: Local endpoint without key
+- **WHEN** the user selects a credential-free local endpoint during first run
+- **THEN** the credential step is marked complete without a key
+
+#### Scenario: Remote endpoint without key
+- **WHEN** the user selects a remote endpoint that requires a key and leaves it empty
+- **THEN** setup reports the missing credential and translation does not start
 
 ### Requirement: Settings navigation
 The settings window SHALL provide persistent navigation between Overview, Overlay, Translation, Capture, and Advanced sections. Every user-editable persisted setting SHALL remain reachable, and overlay appearance SHALL be a first-class page rather than a collapsed subsection of a technical section.
@@ -431,3 +471,30 @@ Overlay presets SHALL preserve the selected font family. The Text group reset an
 
 - **WHEN** the user resets the whole Overlay section
 - **THEN** the font family returns to the system default and the preview shows the default text rendering
+
+### Requirement: Translation provider settings
+The settings UI SHALL expose the OpenAI-compatible base URL, model, optional API key, streaming toggle, and provider presets. It SHALL validate the base URL and model, apply valid changes without restarting the application, and clear the translation cache when the endpoint or model changes.
+
+#### Scenario: DeepSeek preset
+- **WHEN** the user selects the DeepSeek preset
+- **THEN** the base URL and model fields are filled with the DeepSeek defaults and any required provider options are enabled
+
+#### Scenario: Custom endpoint
+- **WHEN** the user enters a different base URL and model
+- **THEN** the fields are validated and subsequent translation requests use them
+
+#### Scenario: Streaming toggle
+- **WHEN** the user enables or disables streaming
+- **THEN** subsequent requests use the selected mode without restarting the application
+
+#### Scenario: Invalid endpoint
+- **WHEN** the base URL or model is empty or malformed
+- **THEN** the setting shows an inline error and the previously persisted value remains in effect
+
+#### Scenario: Endpoint change invalidates cache
+- **WHEN** the user changes the endpoint or model
+- **THEN** both translation cache tiers are cleared
+
+#### Scenario: Optional key
+- **WHEN** the user leaves the API key empty for a credential-free endpoint
+- **THEN** the setting saves and translation can start without an authorization header

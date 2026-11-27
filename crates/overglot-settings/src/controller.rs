@@ -92,11 +92,11 @@ impl SettingsController {
     }
 
     pub fn set_api_key(&mut self, key: Option<SecretString>) -> Result<(), ConfigError> {
-        self.update(|config| config.translation.deepseek.api_key = key)
+        self.update(|config| config.translation.openai.api_key = key)
     }
 
     pub fn resolved_credential(&self) -> Option<ResolvedCredential> {
-        resolve_credential(self.config.translation.deepseek.api_key.as_ref())
+        resolve_credential(self.config.translation.openai.api_key.as_ref())
     }
 
     pub fn reload(&mut self) {

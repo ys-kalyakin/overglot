@@ -12,7 +12,7 @@ use overglot_translation::cache::{CacheKey, PersistentCacheConfig, TranslationCa
 fn config() -> PipelineConfig {
     PipelineConfig {
         settle_ms: 500,
-        extra_settle_ms: 1000,
+        growth_settle_ms: 1000,
         similarity: 0.85,
         linger_ms: 2500,
         min_text_chars: 0,
@@ -125,6 +125,16 @@ impl Harness {
 
     fn last_tag(&self) -> TranslationTag {
         *self.tags.last().expect("no translation in flight")
+    }
+
+    fn translation_delta(&mut self, tag: TranslationTag, text: &str) -> Vec<PipelineAction> {
+        let now = self.now;
+        self.handle(PipelineEvent::TranslationDelta {
+            now_ms: now,
+            tag,
+            text: text.into(),
+            elapsed_ms: 30,
+        })
     }
 
     fn translation_ok(&mut self, tag: TranslationTag, text: &str) -> Vec<PipelineAction> {
@@ -331,6 +341,118 @@ fn instant_subtitle_waits_for_the_settle_timer() {
     h.text("こんにちは世界です");
     assert_eq!(translate_actions(&h.tick(499)), 0);
     assert_eq!(translate_actions(&h.tick(1)), 1);
+}
+
+#[test]
+fn zero_settle_confirms_on_the_next_tick() {
+    let mut h = Harness::with_config(PipelineConfig {
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です");
+    assert_eq!(translate_actions(&h.tick(1)), 1);
+}
+
+#[test]
+fn zero_growth_settle_confirms_a_grown_line_on_the_next_tick() {
+    let mut h = Harness::with_config(PipelineConfig {
+        settle_ms: 0,
+        growth_settle_ms: 0,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは");
+    assert_eq!(translate_actions(&h.tick(1)), 1);
+    h.text("こんにちは、世界");
+    assert_eq!(translate_actions(&h.tick(1)), 1);
+}
+
+#[test]
+fn a_streamed_delta_updates_the_pending_slot_provisionally() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    assert_eq!(translate_actions(&h.tick(500)), 1);
+    let tag = h.last_tag();
+
+    let actions = h.translation_delta(tag, "При");
+    let panel = h.panel(&actions).expect("partial panel");
+    let current = panel.current().expect("current entry");
+    assert_eq!(current.text(), "При");
+    assert!(!current.is_placeholder());
+    assert_eq!(h.pipeline.diagnostics().translation_partial_updates, 1);
+    assert_eq!(h.pipeline.diagnostics().translation_ttft_ms, Some(30));
+}
+
+#[test]
+fn the_final_translation_replaces_the_partial_and_becomes_ready() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_delta(tag, "При");
+
+    let actions = h.translation_ok(tag, "Привет, мир.");
+    let panel = h.panel(&actions).expect("final panel");
+    let current = panel.current().expect("current entry");
+    assert_eq!(current.text(), "Привет, мир.");
+    assert!(!current.is_placeholder());
+    assert_eq!(h.pipeline.diagnostics().lines_translated, 1);
+
+    let stale = h.translation_delta(tag, "не должно появиться");
+    assert!(h.panel(&stale).is_none_or(|panel| {
+        panel
+            .current()
+            .is_some_and(|entry| entry.text() == "Привет, мир.")
+    }));
+}
+
+#[test]
+fn a_stream_failure_keeps_the_last_partial_visible() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_delta(tag, "При");
+
+    let actions = h.translation_failed(tag, TranslationError::Provider("stream failed".into()));
+    assert!(!has_hide(&actions));
+    if let Some(panel) = h.panel(&actions) {
+        assert_eq!(
+            panel.current().map(|entry| entry.text()),
+            Some("При"),
+            "a failure must not replace the partial with a warning"
+        );
+    }
+    assert_eq!(h.pipeline.diagnostics().translation_stream_failures, 1);
+    assert_eq!(h.pipeline.diagnostics().lines_translated, 0);
+}
+
+#[test]
+fn stale_deltas_for_an_old_revision_are_ignored() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let old_tag = h.last_tag();
+
+    h.text("こんにちは世界です、本当に");
+    h.tick(1000);
+    let new_tag = h.last_tag();
+    assert_ne!(old_tag.revision, new_tag.revision);
+
+    let stale = h.translation_delta(old_tag, "старый");
+    assert!(h.panel(&stale).is_none());
+
+    let fresh = h.translation_delta(new_tag, "новый");
+    assert_eq!(
+        h.panel(&fresh)
+            .and_then(|panel| panel.current().map(|entry| entry.text().to_owned())),
+        Some("новый".to_owned())
+    );
 }
 
 #[test]

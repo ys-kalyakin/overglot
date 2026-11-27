@@ -20,7 +20,7 @@ fn seed_live_config() {
     let mut config = Config::default();
     config.setup.region_confirmed = true;
     config.setup.languages_confirmed = true;
-    config.translation.deepseek.api_key = Some(SecretString::new(key));
+    config.translation.openai.api_key = Some(SecretString::new(key));
     config.general.game_notes =
         "Persona 5 Royal / GTA San Andreas. Keep character names consistent.".into();
     let path = PathBuf::from(root).join("overglot/config.toml");

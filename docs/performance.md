@@ -48,7 +48,9 @@ sub-threshold noise, and suppressed typewriter prefixes do not run OCR.
 
 - Sampling: 4 fps by default (1–10 configurable), driven by `videorate`.
 - Settle: 500 ms for a new line; 1000 ms for a growing typewriter line unless
-  it ends with sentence punctuation.
+  it ends with sentence punctuation. Both values are configurable, and 0
+  disables the corresponding wait for games that reveal a complete line at
+  once.
 - One OCR job at a time; up to `translation.max_in_flight` (default 3)
   translation requests run concurrently. A line change does not cancel an
   older request; growth cancels only that line's obsolete revision.
@@ -62,9 +64,15 @@ sub-threshold noise, and suppressed typewriter prefixes do not run OCR.
 The per-subtitle latency budget is:
 
 ```text
-settle (500 ms) + OCR p95 (~170 ms for Japanese)
-  + translation p95 (1.3 s) + overlay render
+settle (0 or 500 ms) + OCR p95 (~170 ms for Japanese)
+  + first streamed token / full response (p95 1.3 s) + overlay render
 ```
+
+With streaming enabled, the first provisional text can appear after the
+provider's time-to-first-token; the final cleaned translation follows when the
+stream completes. The final result still replaces the partial, so the perceived
+first text is earlier without changing the final quality. The same budget
+applies with `settle_ms = 0`, except the settle term disappears.
 
 With a translation burst, the first line starts immediately and later lines
 start as request slots free up. The panel shows placeholders in recognition
@@ -72,14 +80,33 @@ order while the queue drains. No live queue-depth, time-to-display, or
 concurrent-request measurement has been recorded for the new scheduler yet;
 task 7.3 of `add-dialogue-continuity` covers it.
 
-The DeepSeek client uses a 5 s timeout, non-thinking mode, and a warm TLS
-connection. Mock-server tests cover timeout, 429, 5xx, and retries.
+The OpenAI-compatible client uses a 5 s total timeout, non-thinking mode for the
+DeepSeek preset, and a warm TLS connection. Streaming adds a first-content
+deadline of `min(2 s, timeout)` and a 2 s idle gap limit. Mock-server tests cover
+timeout, 429, 5xx, malformed stream, empty stream, and retries.
 
 Live observation (2026-11-26, DP-1 2560x1440 @ 4 fps, 2 OCR threads): the
 translated overlay for a new English line appeared roughly 2.5-3 s after the
-line settled, including the 500 ms settle window, OCR, and DeepSeek (p50
-748 ms, p95 1,297 ms in `docs/spikes/deepseek.md`). The line was translated
+line settled, including the 500 ms settle window, OCR, and the DeepSeek preset
+(p50 748 ms, p95 1,297 ms in `docs/spikes/deepseek.md`). The line was translated
 once and stayed cached while it remained on screen.
+
+Streaming measurement (2026-11-27, same machine, debug build, DeepSeek preset,
+no context, 5 lines, `real_openai_stream`):
+
+| line | TTFT ms | total ms | deltas | chars |
+|---|---:|---:|---:|---:|
+| ja_morgana | 453 | 823 | 35 | 100 |
+| ja_jose | 576 | 719 | 18 | 59 |
+| ja_wait | 445 | 638 | 13 | 38 |
+| en_yongen | 432 | 603 | 12 | 21 |
+| en_shibuya | 409 | 591 | 9 | 23 |
+
+TTFT p50 **445 ms**, p95 **576 ms**; total p50 **638 ms**, p95 **823 ms**. The
+first streamed text therefore arrives roughly 0.2-0.3 s before the final
+translation in this sample, and noticeably earlier than the old non-streaming
+p50. The sample is small and uses no context; rerun the ignored test for a
+larger comparison.
 
 Idle live CPU was not recorded because DP-1 repeatedly dropped off the DRM bus
 during verification (`/sys/class/drm/card1-DP-1/status` alternated between

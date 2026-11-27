@@ -1,16 +1,20 @@
 # Translation
 
-overglot translates recognized subtitle text with DeepSeek `deepseek-flash`
-through the OpenAI-compatible `POST /chat/completions` endpoint. Thinking mode
-is disabled; requests contain text only.
+overglot translates recognized subtitle text through any OpenAI-compatible
+`POST /chat/completions` endpoint. DeepSeek `deepseek-flash` remains the default
+preset: thinking mode is disabled and requests contain text only. A custom
+endpoint, including a local server, can be selected without code changes.
 
 ## Setup
 
-1. Create a DeepSeek API key.
+1. Create a provider API key, or run a local OpenAI-compatible server that
+   needs no key.
 2. Prefer the environment:
 
    ```sh
-   export DEEPSEEK_API_KEY="sk-..."
+   export OVERGLOT_TRANSLATION_API_KEY="sk-..."
+   # Legacy fallback:
+   # export DEEPSEEK_API_KEY="sk-..."
    ```
 
    or put it in the configuration file:
@@ -19,18 +23,37 @@ is disabled; requests contain text only.
    [translation]
    max_in_flight = 3
 
-   [translation.deepseek]
+   [translation.openai]
+   preset = "deepseek"          # or "generic"
+   base_url = "https://api.deepseek.com"
    model = "deepseek-flash"
    context_lines = 3
    min_context_chars = 20
    timeout_ms = 5000
+   stream = true
+   api_key_required = true
    api_key = "sk-..."
    ```
 
 The environment wins over the config value. Blank values are ignored. The key
 is stored as a redacted type, never logged, and the config file is created with
-owner-only permissions (`0600`). If no key is available, translation is
-disabled with an actionable error while capture and OCR keep running.
+owner-only permissions (`0600`). If `api_key_required = true` and no key is
+resolved, translation is disabled with an actionable error while capture and
+OCR keep running. Set `api_key_required = false` for a local endpoint.
+
+For a local OpenAI-compatible server:
+
+```toml
+[translation.openai]
+preset = "generic"
+base_url = "http://127.0.0.1:8015/v1"
+model = "your-model"
+stream = true
+api_key_required = false
+```
+
+An existing `[translation.deepseek]` section is still read and is rewritten as
+`[translation.openai]` on the next save.
 
 ### Real-key smoke test
 
@@ -81,8 +104,21 @@ user:   Game notes:
         <subtitle>こんにちは</subtitle>
 ```
 
-The request body also contains `"thinking":{"type":"disabled"}`,
-`"stream":false`, `"temperature":0.0`, and `max_tokens=512`.
+The request body also contains `"temperature":0.0`, `max_tokens=512`, and the
+configured `stream` value. The DeepSeek preset adds
+`"thinking":{"type":"disabled"}`; a generic endpoint receives only standard
+fields unless `extra_body` is configured.
+
+## Streaming
+
+With `stream = true`, the client requests an SSE stream and parses
+`data: {...}` lines, comments, and `data: [DONE]`. Content deltas are forwarded
+to the pipeline as provisional text; only the cleaned final translation marks
+the line ready and enters the cache. A stream that stalls, errors, or ends
+without content is a bounded failure. First content must arrive within
+`min(2 s, timeout_ms)` and the gap between chunks must stay under 2 seconds.
+Retries remain limited to 429/5xx before the stream starts; after content has
+arrived, a failure is final so text is not duplicated.
 
 ## Cache
 
@@ -93,7 +129,8 @@ is unchanged from the in-memory design:
 
 - normalized source text (NFKC; whitespace removed for Japanese, collapsed for
   English);
-- provider name and model;
+- provider identity and model (the built-in DeepSeek preset keeps `deepseek`;
+  custom endpoints use `openai:<base-url>`);
 - source and target languages;
 - a SHA-256 fingerprint of the exact prompt, including previous lines, game
   notes, and the system prompt;
@@ -182,9 +219,11 @@ completion tokens per request. The one no-context cold/network outlier was
 
 ## Tests
 
-- `deepseek.rs`: success, non-thinking request body, Authorization header,
-  timeout, 429, 5xx, malformed JSON, empty content, warmup, credential
-  precedence, missing credentials.
+- `deepseek.rs`: DeepSeek and generic request bodies, Authorization header and
+  credential-free endpoints, SSE deltas and stream errors, timeout, 429, 5xx,
+  malformed JSON, empty content, warmup, and credential precedence.
+- `translator.rs`: context prompt forwarding, non-streamed final text, and
+  ordered streamed deltas.
 - `prompt.rs`: target language, three-line context limit, 20-character rule,
   game notes, delimiter escaping, mixed scripts.
 - `cache.rs`: hits/misses, normalization, context/game-notes/language/prompt
@@ -195,10 +234,10 @@ completion tokens per request. The one no-context cold/network outlier was
 - `hygiene.rs`: code fences, labels, quotes, explanations, empty output.
 - `engine.rs`: cache reuse, persistent-cache hits across a reopened journal,
   cancellation of a stale future, cleaning before cache insertion.
-- `overglot-app` `translation_service` unit tests: concurrent delivery,
-  configured limit and queue, out-of-order completion, per-tag cancellation,
-  cancel-all, and live limit changes.
-- `real_deepseek.rs`: ignored; requires `DEEPSEEK_API_KEY`.
+- `overglot-app` `translation_service` unit tests: streamed deltas, mid-stream
+  failure, concurrent delivery, configured limit and queue, out-of-order
+  completion, per-tag cancellation, cancel-all, and live limit changes.
+- `real_deepseek.rs`: ignored; requires a provider key.
 
 ## Known limitations
 
@@ -206,5 +245,8 @@ completion tokens per request. The one no-context cold/network outlier was
   fr, es, zh, ko, uk); other codes are passed through.
 - Context is a simple list of previous source→translation pairs; there is no
   retrieval or summarization.
-- The provider contract is text-only; vision and local LLM translation are out
-  of scope for this change.
+- The provider contract is text-only. Local CTranslate2 inference and a LAN
+  translation server are not part of this change; a local OpenAI-compatible
+  endpoint can still be configured manually.
+- Streaming depends on the provider implementing the common OpenAI SSE format.
+  A provider that does not support it can set `stream = false`.

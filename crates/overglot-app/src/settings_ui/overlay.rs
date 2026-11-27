@@ -278,7 +278,7 @@ impl SettingsApp {
             theme::section_title(
                 ui,
                 "Пока идёт перевод",
-                Some("Что показывать в зарезервированном слоте до ответа DeepSeek."),
+                Some("Что показывать в зарезервированном слоте до ответа провайдера."),
             );
             self.draft.edit_if_changed(|config| {
                 let mut placeholder = config.overlay.style.placeholder;

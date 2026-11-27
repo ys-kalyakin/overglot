@@ -89,11 +89,30 @@ sample. That is acceptable for dialogue subtitles. If provider latency rises,
 the existing timeout/retry and linger policy bound the visible delay; no
 streaming is needed for the MVP.
 
+## Streaming follow-up (2026-11-27)
+
+The MVP conclusion above was written before streaming. A later five-line
+measurement with the same preset, no context, and `stream: true` produced:
+
+| metric | p50 | p95 |
+|---|---:|---:|
+| time to first token | 445 ms | 576 ms |
+| full response | 638 ms | 823 ms |
+
+The first streamed text arrived roughly 0.2–0.3 s before the full translation,
+so streaming is used to reduce perceived latency while the final text remains
+authoritative. See `docs/performance.md` for the full table and the
+`real_openai_stream` test.
+
 ## Reproduce
 
 ```sh
-DEEPSEEK_API_KEY="$(cat key-file)" \
+OVERGLOT_TRANSLATION_API_KEY="$(cat key-file)" \
   cargo test -p overglot-translation --test deepseek_bench \
+  -- --ignored --nocapture
+
+OVERGLOT_TRANSLATION_API_KEY="$(cat key-file)" \
+  cargo test -p overglot-translation --test real_openai_stream \
   -- --ignored --nocapture
 ```
 

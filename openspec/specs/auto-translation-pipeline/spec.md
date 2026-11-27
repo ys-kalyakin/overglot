@@ -33,11 +33,15 @@ The pipeline SHALL run OCR only when the captured region differs from the last f
 - **THEN** the frame is treated as unchanged and OCR is skipped
 
 ### Requirement: Settling and typewriter handling
-Before translating new text, the pipeline SHALL wait until the text has been stable for the configured settle time, defaulting to 0.5 seconds. If the text is still growing as in a typewriter reveal, it SHALL wait until the sentence ends or the configured extra settle time passes.
+Before translating new text, the pipeline SHALL wait until the text has been stable for the configured settle time, defaulting to 0.5 seconds. A settle time of 0 SHALL disable the wait and confirm the line on the next pipeline tick. If the text is still growing as in a typewriter reveal, it SHALL wait until the sentence ends or the configured growth settle time passes; a growth settle time of 0 SHALL disable that wait.
 
 #### Scenario: Instant subtitle
-- **WHEN** a complete subtitle appears at once
+- **WHEN** a complete subtitle appears at once and the settle time is the default
 - **THEN** it is translated after it has been stable for the settle time
+
+#### Scenario: Instant text with settle disabled
+- **WHEN** the settle time is 0 and a complete subtitle appears at once
+- **THEN** the line is confirmed on the next pipeline tick and translation starts without a settle wait
 
 #### Scenario: Typewriter reveal
 - **WHEN** the text changes from a partial line to a longer version of the same line
@@ -45,7 +49,11 @@ Before translating new text, the pipeline SHALL wait until the text has been sta
 
 #### Scenario: Mid-sentence pause
 - **WHEN** typing pauses on a comma or ellipsis without ending the sentence
-- **THEN** the pipeline waits the extra settle time before translating
+- **THEN** the pipeline waits the growth settle time before translating
+
+#### Scenario: Growth wait disabled
+- **WHEN** the growth settle time is 0 and a line grows
+- **THEN** the line is confirmed on the next tick without an additional growth wait
 
 ### Requirement: Duplicate suppression
 The pipeline SHALL treat a different text as OCR jitter only when the difference is limited to a small number of characters relative to the line length and the text is not longer than the current line. It SHALL treat a longer text that preserves most of the current line as growth, even when OCR noise changes part of the prefix. A suppressed update SHALL NOT freeze the slot's source text against later genuine changes.
@@ -101,7 +109,7 @@ Pausing SHALL stop frame sampling, OCR, and translation requests, hide the overl
 - **THEN** sampling restarts and the next new subtitle is translated normally
 
 ### Requirement: Recovery and diagnostics
-The pipeline SHALL survive OCR, translation, or overlay errors without exiting, SHALL report the failing stage, and SHALL continue processing later frames. It SHALL expose diagnostics including frame timing, OCR duration, translation duration, skip reasons, recognized, translated, and displayed line counts, pending display queue depth, and display drops.
+The pipeline SHALL survive OCR, translation, or overlay errors without exiting, SHALL report the failing stage, and SHALL continue processing later frames. It SHALL expose diagnostics including frame timing, OCR duration, translation duration, time to first streamed token, stream completion duration, partial update count, stream failure count, skip reasons, recognized, translated, and displayed line counts, pending display queue depth, and display drops.
 
 #### Scenario: OCR failure
 - **WHEN** a recognition run fails
@@ -114,6 +122,10 @@ The pipeline SHALL survive OCR, translation, or overlay errors without exiting, 
 #### Scenario: Diagnostics
 - **WHEN** diagnostics are enabled
 - **THEN** each pipeline step records why a frame was skipped or processed, how long each stage took, and how many lines are pending or were dropped
+
+#### Scenario: Streaming diagnostics
+- **WHEN** a streamed translation runs
+- **THEN** diagnostics record its time to first token, completion duration, partial updates, and any stream failure
 
 #### Scenario: Display backlog
 - **WHEN** OCR recognizes lines faster than translations complete
@@ -193,7 +205,7 @@ The pipeline SHALL issue translation requests for queued lines concurrently up t
 - **THEN** all in-flight requests are cancelled and their results are not displayed
 
 ### Requirement: Provisional line confirmation
-A newly recognized text SHALL remain provisional until the configured settle time expires. If OCR reports no text or a different text before that confirmation, the provisional line SHALL be discarded without translation, display, or allocation of a visible slot. A line that was already confirmed once SHALL remain confirmed if it grows later, and SHALL NOT be discarded merely because the source subsequently becomes empty.
+A newly recognized text SHALL remain provisional until the configured settle time expires. When the settle time is 0, the line SHALL be confirmed on the next pipeline tick. If OCR reports no text or a different text before that confirmation, the provisional line SHALL be discarded without translation, display, or allocation of a visible slot. A line that was already confirmed once SHALL remain confirmed if it grows later, and SHALL NOT be discarded merely because the source subsequently becomes empty.
 
 #### Scenario: Transient false positive
 - **WHEN** OCR reports a line once and reports no text before the settle time expires
@@ -202,6 +214,10 @@ A newly recognized text SHALL remain provisional until the configured settle tim
 #### Scenario: Confirmed subtitle
 - **WHEN** recognized text remains the newest text for the full settle time
 - **THEN** it is confirmed, receives its display slot, and is translated once
+
+#### Scenario: Zero settle confirmation
+- **WHEN** the settle time is 0 and OCR reports a line
+- **THEN** the line is confirmed on the next pipeline tick
 
 #### Scenario: Replaced before confirmation
 - **WHEN** OCR reports one text and then a different text before the first one settles
@@ -294,3 +310,30 @@ When incoming recognized text is a truncated variant of the newest active line, 
 #### Scenario: Translated duplicate rows
 - **WHEN** two adjacent active lines would display the same translated text
 - **THEN** the overlay keeps only the newest row, as defined by the subtitle-overlay capability
+
+### Requirement: Streamed partial translation display
+While a translation is streaming, the pipeline SHALL display partial translated text in the line's reserved slot without marking the line ready. The final cleaned translation SHALL replace the partial text. Partial text SHALL NOT satisfy the line's ready state, minimum visible time, or cache eligibility. If the stream fails, the line SHALL follow the translation failure policy and SHALL NOT be marked ready.
+
+#### Scenario: Partial text appears
+- **WHEN** the first streamed content arrives for a visible pending line
+- **THEN** the slot shows the partial text while the line remains pending
+
+#### Scenario: Final text replaces partial
+- **WHEN** the stream completes
+- **THEN** the cleaned final translation replaces the partial text and the line becomes ready
+
+#### Scenario: Partial does not count as ready
+- **WHEN** a slot shows partial text but the stream has not completed
+- **THEN** the line does not satisfy minimum-visible-time or queue-advance conditions as a ready translation
+
+#### Scenario: Stream failure keeps the panel stable
+- **WHEN** a stream fails after showing partial text
+- **THEN** the failure is reported for that line, the line is not marked ready, and other visible lines remain
+
+#### Scenario: Line growth discards partial text
+- **WHEN** the source text of a streaming line grows
+- **THEN** the partial text for the obsolete revision is discarded and the new revision is translated
+
+#### Scenario: Streaming disabled
+- **WHEN** streaming is disabled
+- **THEN** the slot keeps its placeholder until the final translation arrives

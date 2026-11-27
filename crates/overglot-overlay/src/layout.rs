@@ -474,6 +474,27 @@ pub fn render_panel(
     TextRenderer::new().render_panel(panel, style, output_width)
 }
 
+fn rounded_rect(width: f32, height: f32, radius: f32) -> Option<tiny_skia::Path> {
+    let radius = radius.max(0.0).min(width / 2.0).min(height / 2.0);
+    if radius <= 0.0 {
+        return Some(PathBuilder::from_rect(Rect::from_xywh(
+            0.0, 0.0, width, height,
+        )?));
+    }
+    let mut builder = PathBuilder::new();
+    builder.move_to(radius, 0.0);
+    builder.line_to(width - radius, 0.0);
+    builder.quad_to(width, 0.0, width, radius);
+    builder.line_to(width, height - radius);
+    builder.quad_to(width, height, width - radius, height);
+    builder.line_to(radius, height);
+    builder.quad_to(0.0, height, 0.0, height - radius);
+    builder.line_to(0.0, radius);
+    builder.quad_to(0.0, 0.0, radius, 0.0);
+    builder.close();
+    builder.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,25 +528,4 @@ mod tests {
                 .all(|pair| { pair[0].to_lowercase() < pair[1].to_lowercase() })
         );
     }
-}
-
-fn rounded_rect(width: f32, height: f32, radius: f32) -> Option<tiny_skia::Path> {
-    let radius = radius.max(0.0).min(width / 2.0).min(height / 2.0);
-    if radius <= 0.0 {
-        return Some(PathBuilder::from_rect(Rect::from_xywh(
-            0.0, 0.0, width, height,
-        )?));
-    }
-    let mut builder = PathBuilder::new();
-    builder.move_to(radius, 0.0);
-    builder.line_to(width - radius, 0.0);
-    builder.quad_to(width, 0.0, width, radius);
-    builder.line_to(width, height - radius);
-    builder.quad_to(width, height, width - radius, height);
-    builder.line_to(radius, height);
-    builder.quad_to(0.0, height, 0.0, height - radius);
-    builder.line_to(0.0, radius);
-    builder.quad_to(0.0, 0.0, radius, 0.0);
-    builder.close();
-    builder.finish()
 }

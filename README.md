@@ -3,8 +3,10 @@
 Real-time subtitle translation for games on KDE Plasma Wayland.
 
 overglot captures a monitor through the XDG Desktop Portal, recognizes Japanese
-or English subtitles locally with PP-OCRv6, translates the text with DeepSeek
-`deepseek-flash`, and draws a click-through dialogue panel above the game. The
+or English subtitles locally with PP-OCRv6, translates the text through an
+OpenAI-compatible API (DeepSeek `deepseek-flash` by default), and draws a
+click-through dialogue panel above the game. Streamed replies can appear
+provisionally before the final translation arrives. The
 panel keeps a fixed size and position, reserves slots for lines that are still
 being translated, and retains previous lines instead of dropping late results.
 
@@ -26,7 +28,8 @@ and current limitations. Diagnostics expose `transient_lines_dropped`,
   `videoconvert`, and `fdsink`; `gst-launch-1.0` must be on `PATH`.
 - Noto Sans CJK JP (or another Japanese font) and a Cyrillic-capable UI font.
 - Working OpenGL/EGL drivers for the settings window.
-- A DeepSeek API key for translation. OCR and capture work offline.
+- A provider API key for translation, or a local OpenAI-compatible server that
+  needs no key. OCR and capture work offline.
 
 GNOME, wlroots compositors, X11, HDR, Gamescope/Steam Deck, and multiple
 translation regions are **not** supported by this change.
@@ -73,8 +76,10 @@ python3 tests/fixtures/ocr/validate.py
 
 The first run has no configuration or models. The settings checklist guides you
 through granting capture, choosing the subtitle region, confirming the language
-pair, entering a DeepSeek key, and downloading the OCR models. Until all items
-are complete the pipeline stays idle.
+pair, choosing a translation provider and entering a key when required, and
+downloading the OCR models. Until all items are complete the pipeline stays
+idle. A credential-free local endpoint completes the provider step without a
+key.
 
 ## Configuration
 
@@ -114,7 +119,8 @@ min_chars = 2
 threads = 2
 
 [pipeline]
-settle_ms = 500
+settle_ms = 500            # 0 confirms on the next tick
+growth_settle_ms = 1000    # wait after a growing line; 0 disables
 similarity = 0.85
 linger_ms = 2500
 min_text_chars = 15        # ignore shorter OCR fragments; 0 disables
@@ -143,13 +149,23 @@ background = "#000000B0"
 [translation]
 max_in_flight = 3          # concurrent requests; 1..=5
 
-[translation.deepseek]
+[translation.openai]
+preset = "deepseek"        # deepseek | generic
+base_url = "https://api.deepseek.com"
 model = "deepseek-flash"
 context_lines = 3
 min_context_chars = 20
 timeout_ms = 5000
-# api_key = "..."          # prefer DEEPSEEK_API_KEY
+stream = true
+api_key_required = true
+# extra_body = '{"top_p":0.9}'
+# api_key = "..."          # prefer OVERGLOT_TRANSLATION_API_KEY
 ```
+
+For a local server, use `preset = "generic"`, the server's `base_url` (for
+example `http://127.0.0.1:8015/v1`), its model name, and
+`api_key_required = false`. An existing `[translation.deepseek]` section is read
+and migrated to `[translation.openai]` on save.
 
 Missing sections use the documented defaults. Invalid values are reported in
 warnings and replaced by defaults; a malformed file is preserved for inspection
@@ -169,23 +185,24 @@ high value filters OCR noise but may also hide legitimate short interjections.
 
 ### Credentials
 
-The DeepSeek key is resolved from `DEEPSEEK_API_KEY` first, then from
-`[translation.deepseek].api_key`. The key is never logged or included in
-diagnostics: the config stores it as a redacted type, and the logging writer
-replaces registered secrets in every output line.
+The provider key is resolved from `OVERGLOT_TRANSLATION_API_KEY` first, then
+the legacy `DEEPSEEK_API_KEY`, then `[translation.openai].api_key`. The key is
+never logged or included in diagnostics: the config stores it as a redacted
+type, and the logging writer replaces registered secrets in every output line.
+A credential-free endpoint is allowed when `api_key_required = false`.
 
 ### Translation cache
 
 Completed translations persist across restarts so a repeated line with the same
-exact context is served without a DeepSeek request. The cache is an append-only
+exact context is served without a provider request. The cache is an append-only
 journal at `$XDG_CACHE_HOME/overglot/translations.jsonl`, falling back to
 `~/.cache/overglot/translations.jsonl`; the directory is mode `0700` and the
 file mode `0600`. The hot layer keeps 1,024 entries, and the journal is bounded
 to 20,000 entries and 32 MiB with least-recently-used pruning and automatic
 compaction.
 
-Only changes to the provider, model, target language, game notes, or context
-settings clear the cache. To reset it manually, stop the application and delete
+Only changes to the provider endpoint, model, target language, game notes, or
+context settings clear the cache. To reset it manually, stop the application and delete
 the journal; the next run starts empty and recreates the file. Deleting it is
 safe and is the rollback path for the persistent cache.
 
@@ -206,11 +223,12 @@ spike reports and benchmark data are in `docs/spikes/`.
 ## Privacy
 
 Captured frames are processed locally. Only recognized subtitle text (plus
-configured game notes and up to three completed previous lines) is sent to
-DeepSeek. Up to `translation.max_in_flight` lines may be translated at once. No
-image data leaves the machine. Recognized subtitle text and its translations
-are also stored locally in the owner-only translation cache described above;
-delete the journal to remove them.
+configured game notes and up to three completed previous lines) is sent to the
+configured translation provider. With a local OpenAI-compatible endpoint the
+text does not leave the machine. Up to `translation.max_in_flight` lines may be
+translated at once. No image data leaves the machine. Recognized subtitle text
+and its translations are also stored locally in the owner-only translation
+cache described above; delete the journal to remove them.
 
 ## Documentation
 

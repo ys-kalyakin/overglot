@@ -29,14 +29,14 @@ use overglot_overlay::{
     picker::{PickerOutcome, PickerSession},
 };
 use overglot_settings::{
-    ControlCommand, ControlError, ControlReply, ControlServer, SettingsController, SetupFacts,
-    default_translation_cache_path, resolve_credential,
+    ControlCommand, ControlError, ControlReply, ControlServer, ProviderPreset, SettingsController,
+    SetupFacts, default_translation_cache_path, resolve_credential,
 };
 use overglot_translation::{
     cache::{DEFAULT_HOT_CAPACITY, PersistentCacheConfig, TranslationCache},
-    client::{DeepSeekClient, DeepSeekClientConfig},
+    client::{OpenAiClient, OpenAiClientConfig, OpenAiPreset},
     prompt::PromptBuilder,
-    translator::DeepSeekTranslator,
+    translator::OpenAiTranslator,
 };
 use tracing::{debug, error, info, warn};
 
@@ -131,7 +131,7 @@ impl Runtime {
             controller.config().capture.restore_token.is_some(),
         ));
         if let Some(credential) =
-            resolve_credential(controller.config().translation.deepseek.api_key.as_ref())
+            resolve_credential(controller.config().translation.openai.api_key.as_ref())
         {
             redactions.add_secret(credential.secret());
         }
@@ -301,8 +301,8 @@ impl Runtime {
             capture_granted: self.capture_granted.load(Ordering::SeqCst),
             region_confirmed: config.setup.region_confirmed,
             languages_confirmed: config.setup.languages_confirmed,
-            credential_present: resolve_credential(config.translation.deepseek.api_key.as_ref())
-                .is_some(),
+            credential_present: !config.translation.openai.api_key_required
+                || resolve_credential(config.translation.openai.api_key.as_ref()).is_some(),
             models_ready: self.models_ready,
         }
     }
@@ -406,13 +406,41 @@ impl Runtime {
 
     fn load_translation(&mut self) {
         let config = self.controller.config().clone();
-        let Some(credential) = resolve_credential(config.translation.deepseek.api_key.as_ref())
-        else {
+        let provider = &config.translation.openai;
+        let credential = resolve_credential(provider.api_key.as_ref());
+        if provider.api_key_required && credential.is_none() {
             self.translation_failed = true;
             self.set_error("translation credential is missing");
             return;
+        }
+        if let Some(credential) = &credential {
+            self.redactions.add_secret(credential.secret());
+        }
+        let extra_body = match provider.extra_body.as_deref() {
+            Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    self.translation_failed = true;
+                    self.set_error(format!("invalid extra translation body: {error}"));
+                    return;
+                }
+            },
+            None => None,
         };
-        self.redactions.add_secret(credential.secret());
+        let preset = match provider.preset {
+            ProviderPreset::DeepSeek => OpenAiPreset::DeepSeek,
+            ProviderPreset::Generic => OpenAiPreset::Generic,
+        };
+        let client_config = OpenAiClientConfig {
+            base_url: provider.base_url.clone(),
+            model: provider.model.clone(),
+            timeout: Duration::from_millis(provider.timeout_ms),
+            stream: provider.stream,
+            preset,
+            extra_body,
+            ..OpenAiClientConfig::default()
+        };
+        let api_key = credential.map(|credential| credential.secret().clone());
         let commands = self.commands.clone();
         self.translation_loading = true;
         info!("loading translation client");
@@ -420,18 +448,13 @@ impl Runtime {
             .name("overglot-translation-load".into())
             .spawn(move || {
                 let result = (|| {
-                    let client_config = DeepSeekClientConfig {
-                        model: config.translation.deepseek.model.clone(),
-                        timeout: Duration::from_millis(config.translation.deepseek.timeout_ms),
-                        ..DeepSeekClientConfig::default()
-                    };
-                    let client = DeepSeekClient::new(client_config, credential.secret().clone())
+                    let client = OpenAiClient::new(client_config, api_key)
                         .map_err(|error| error.to_string())?;
-                    let translator = Arc::new(DeepSeekTranslator::new(
+                    let translator = Arc::new(OpenAiTranslator::new(
                         client,
                         PromptBuilder::new(
-                            config.translation.deepseek.context_lines,
-                            config.translation.deepseek.min_context_chars,
+                            config.translation.openai.context_lines,
+                            config.translation.openai.min_context_chars,
                         ),
                     ));
                     let service = TranslationService::new(
@@ -659,16 +682,16 @@ impl Runtime {
         let config = self.controller.config();
         PipelineConfig {
             settle_ms: config.pipeline.settle_ms,
-            extra_settle_ms: 1000,
+            growth_settle_ms: config.pipeline.growth_settle_ms,
             similarity: config.pipeline.similarity,
             linger_ms: config.pipeline.linger_ms,
             min_text_chars: config.pipeline.min_text_chars,
-            context_lines: config.translation.deepseek.context_lines,
-            min_context_chars: config.translation.deepseek.min_context_chars,
+            context_lines: config.translation.openai.context_lines,
+            min_context_chars: config.translation.openai.min_context_chars,
             target_language: config.general.target_language.clone(),
             game_notes: config.general.game_notes.clone(),
-            provider: "deepseek".into(),
-            model: config.translation.deepseek.model.clone(),
+            provider: config.translation.openai.provider_id(),
+            model: config.translation.openai.model.clone(),
             advance_mode: config.dialogue.advance_mode,
             min_visible_ms: config.dialogue.min_visible_ms,
             max_pending_lines: config.dialogue.max_pending_lines,
@@ -884,15 +907,32 @@ impl Runtime {
             }
         }
         for event in translation_events {
-            if self.pipeline_active {
-                self.handle_pipeline(PipelineEvent::TranslationResult {
-                    now_ms: self.now_ms(),
-                    tag: event.tag,
-                    result: event.result,
-                    duration_ms: event.duration_ms,
-                });
-                self.refresh_status_from_pipeline();
+            if !self.pipeline_active {
+                continue;
             }
+            match event {
+                TranslationEvent::Delta {
+                    tag,
+                    text,
+                    elapsed_ms,
+                } => self.handle_pipeline(PipelineEvent::TranslationDelta {
+                    now_ms: self.now_ms(),
+                    tag,
+                    text,
+                    elapsed_ms,
+                }),
+                TranslationEvent::Finished {
+                    tag,
+                    result,
+                    duration_ms,
+                } => self.handle_pipeline(PipelineEvent::TranslationResult {
+                    now_ms: self.now_ms(),
+                    tag,
+                    result,
+                    duration_ms,
+                }),
+            }
+            self.refresh_status_from_pipeline();
         }
     }
 
@@ -1014,7 +1054,7 @@ impl Runtime {
         let old = self.controller.config().clone();
         self.controller.reload();
         let new = self.controller.config().clone();
-        if let Some(credential) = resolve_credential(new.translation.deepseek.api_key.as_ref()) {
+        if let Some(credential) = resolve_credential(new.translation.openai.api_key.as_ref()) {
             self.redactions.add_secret(credential.secret());
         }
         if let Some(token) = &new.capture.restore_token {
@@ -1026,12 +1066,17 @@ impl Runtime {
             || old.ocr.confidence != new.ocr.confidence
             || old.ocr.min_chars != new.ocr.min_chars
             || old.ocr.threads != new.ocr.threads;
-        let translation_changed = old.translation.deepseek.model != new.translation.deepseek.model
-            || old.translation.deepseek.timeout_ms != new.translation.deepseek.timeout_ms
-            || old.translation.deepseek.context_lines != new.translation.deepseek.context_lines
-            || old.translation.deepseek.min_context_chars
-                != new.translation.deepseek.min_context_chars
-            || old.translation.deepseek.api_key != new.translation.deepseek.api_key;
+        let translation_changed = old.translation.openai.base_url
+            != new.translation.openai.base_url
+            || old.translation.openai.preset != new.translation.openai.preset
+            || old.translation.openai.model != new.translation.openai.model
+            || old.translation.openai.timeout_ms != new.translation.openai.timeout_ms
+            || old.translation.openai.context_lines != new.translation.openai.context_lines
+            || old.translation.openai.min_context_chars != new.translation.openai.min_context_chars
+            || old.translation.openai.stream != new.translation.openai.stream
+            || old.translation.openai.extra_body != new.translation.openai.extra_body
+            || old.translation.openai.api_key_required != new.translation.openai.api_key_required
+            || old.translation.openai.api_key != new.translation.openai.api_key;
         if old.translation.max_in_flight != new.translation.max_in_flight
             && let Some(translation) = &mut self.translation
         {
@@ -1060,7 +1105,8 @@ impl Runtime {
         if !translation_changed
             && self.translation.is_none()
             && self.translation_failed
-            && resolve_credential(new.translation.deepseek.api_key.as_ref()).is_some()
+            && (!new.translation.openai.api_key_required
+                || resolve_credential(new.translation.openai.api_key.as_ref()).is_some())
         {
             self.translation_failed = false;
         }

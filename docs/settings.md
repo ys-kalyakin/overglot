@@ -35,7 +35,7 @@ The settings window has a left navigation rail:
 - **Overlay** — live appearance preview, presets, position, text, panel,
   history, pending placeholder, and dialogue behavior.
 - **Translation** — source and target languages, context, game information,
-  the DeepSeek model, and the credential.
+  the OpenAI-compatible endpoint, model, streaming toggle, and credential.
 - **Capture** — capture permission, game monitor, subtitle region, capture FPS,
   and OCR model management.
 - **Advanced** — backends, pipeline timing, dialogue queue and concurrency,
@@ -58,7 +58,7 @@ window size.
 
 The config lives at `$XDG_CONFIG_HOME/overglot/config.toml`, or
 `~/.config/overglot/config.toml`. It is plain TOML, versioned, written
-atomically, and mode `0600` because it can contain the DeepSeek key and the
+atomically, and mode `0600` because it can contain the provider key and the
 portal restore token.
 
 - A missing file loads documented defaults.
@@ -101,8 +101,10 @@ setup is incomplete. It tracks:
 3. **Language pair** — review the source mode and target language on the
    Translation page, then press **Confirm language pair**. The defaults
    (`auto` → `ru`) count only after this confirmation.
-4. **Translation credential** — `DEEPSEEK_API_KEY` or a key saved on the
-   Translation page.
+4. **Translation provider** — an endpoint and model; a key is required only
+   when `api_key_required` is true. `OVERGLOT_TRANSLATION_API_KEY`,
+   `DEEPSEEK_API_KEY`, or a key saved on the Translation page satisfy the
+   requirement.
 5. **OCR models** — download and verify the PP-OCRv6 models on the Capture
    page.
 
@@ -142,7 +144,14 @@ Translation page.
 
 - Source mode: `auto`, `ja`, or `en`.
 - Target language: free text, default `ru`.
-- DeepSeek model: `translation.deepseek.model`, default `deepseek-flash`.
+- Provider preset: DeepSeek, Generic, or Local. DeepSeek fills the default base
+  URL and model; Local fills a loopback URL and makes the key optional.
+- Base URL and model: `translation.openai.base_url` and
+  `translation.openai.model`.
+- Streaming toggle: `translation.openai.stream` (default on).
+- Credential requirement: `translation.openai.api_key_required`.
+- Extra request fields: optional JSON object in
+  `translation.openai.extra_body`.
 - Previous context lines: 0–10, default 3.
 - Minimum context characters: 0–1000, default 20.
 - Game information: free text with character names, terminology, or a
@@ -207,7 +216,7 @@ controls; the queue bound and concurrency are on the Advanced page.
   only pending lines stays hidden.
 - **Previous-line dimming** (`overlay.previous_alpha`, 0–1, default 0.5).
 - **Concurrent requests** (`translation.max_in_flight`, 1–5, default 3) bounds
-  how many DeepSeek requests run at once. Additional lines wait and start as
+  how many provider requests run at once. Additional lines wait and start as
   slots free up.
 
 Manual mode is for turn-based or player-advanced dialogue: the panel scrolls
@@ -226,8 +235,10 @@ preserved when it still fits.
 The **Advanced** page keeps technical fields out of the daily flow:
 
 - Capture and overlay backend selection.
-- Pipeline `settle_ms`, `similarity`, `linger_ms`, and `min_text_chars`.
-- Dialogue `max_pending_lines`, translation `max_in_flight`, and the DeepSeek
+- Pipeline `settle_ms`, `growth_settle_ms`, `similarity`, `linger_ms`, and
+  `min_text_chars`. The "Текст появляется сразу" button sets both settle values
+  to zero.
+- Dialogue `max_pending_lines`, translation `max_in_flight`, and the provider
   timeout.
 - OCR engine (read-only PP-OCRv6), `ocr.confidence`, `ocr.min_chars`, and
   `ocr.threads`.
@@ -242,7 +253,10 @@ reported inline and in the global banner.
 
 The credential controls are on the Translation page.
 
-- `DEEPSEEK_API_KEY` takes precedence over the config file.
+- `OVERGLOT_TRANSLATION_API_KEY` takes precedence; `DEEPSEEK_API_KEY` is the
+  legacy fallback, then the config file.
+- A local endpoint with `api_key_required = false` needs no key and sends no
+  authorization header.
 - The saved key is only shown masked (`sk-…cdef`); inputs are password fields.
   The full value is never displayed, logged, or exported.
 - **Сохранить ключ** writes a new key to the owner-only config.

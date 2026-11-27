@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use eframe::egui::{self, Align, Button, Layout, RichText, Sense, TextEdit, Vec2};
 use overglot_core::SourceLanguage;
 use overglot_settings::{
-    CaptureBackendKind, DEEPSEEK_API_KEY_ENV, OcrEngineKind, OverlayBackendKind, SetupItem,
-    mask_secret, resolve_credential,
+    CaptureBackendKind, DEEPSEEK_API_KEY_ENV, OcrEngineKind, OverlayBackendKind, ProviderPreset,
+    SetupItem, TRANSLATION_API_KEY_ENV, mask_secret, resolve_credential,
 };
 
 use super::{SettingsApp, SettingsPage, theme};
@@ -195,14 +195,14 @@ impl SettingsApp {
                 changed |= theme::slider_row(
                     ui,
                     "Предыдущих строк контекста",
-                    &mut config.translation.deepseek.context_lines,
+                    &mut config.translation.openai.context_lines,
                     0..=10,
                     "",
                 );
                 changed |= theme::slider_row(
                     ui,
                     "Минимум символов контекста",
-                    &mut config.translation.deepseek.min_context_chars,
+                    &mut config.translation.openai.min_context_chars,
                     0..=1000,
                     "",
                 );
@@ -230,17 +230,37 @@ impl SettingsApp {
         });
 
         ui.add_space(12.0);
-        let mut model = self.draft.config().translation.deepseek.model.clone();
-        let model_error = if self.draft.last_error_field() == Some("translation.deepseek.model") {
+        let provider = self.draft.config().translation.openai.clone();
+        let mut base_url = provider.base_url.clone();
+        let mut model = provider.model.clone();
+        let mut stream = provider.stream;
+        let mut api_key_required = provider.api_key_required;
+        let mut extra_body = provider.extra_body.clone().unwrap_or_default();
+        let base_url_error = if self.draft.last_error_field() == Some("translation.openai.base_url")
+        {
             self.draft.last_error_message()
         } else {
             None
         };
-        let environment = std::env::var(DEEPSEEK_API_KEY_ENV)
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-        let resolved =
-            resolve_credential(self.draft.config().translation.deepseek.api_key.as_ref());
+        let model_error = if self.draft.last_error_field() == Some("translation.openai.model") {
+            self.draft.last_error_message()
+        } else {
+            None
+        };
+        let extra_body_error =
+            if self.draft.last_error_field() == Some("translation.openai.extra_body") {
+                self.draft.last_error_message()
+            } else {
+                None
+            };
+        let environment = [TRANSLATION_API_KEY_ENV, DEEPSEEK_API_KEY_ENV]
+            .iter()
+            .find_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            });
+        let resolved = resolve_credential(self.draft.config().translation.openai.api_key.as_ref());
         let stored = resolved.as_ref().map(|resolved| {
             format!(
                 "Сохранённый ключ: {} ({})",
@@ -250,27 +270,128 @@ impl SettingsApp {
         });
         let environment = environment.map(|value| mask_secret(value.trim()).to_owned());
         theme::card(ui, |ui| {
-            theme::section_title(ui, "Провайдер перевода", None);
-            ui.label(RichText::new("Модель DeepSeek").color(theme::MUTED));
+            theme::section_title(
+                ui,
+                "Провайдер перевода",
+                Some("Любой сервер с OpenAI-совместимым /chat/completions."),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if theme::secondary_button(ui, "DeepSeek").clicked() {
+                    self.draft.edit(|config| {
+                        let provider = &mut config.translation.openai;
+                        provider.preset = ProviderPreset::DeepSeek;
+                        provider.base_url = "https://api.deepseek.com".into();
+                        provider.model = "deepseek-flash".into();
+                        provider.api_key_required = true;
+                        provider.extra_body = None;
+                    });
+                }
+                if theme::secondary_button(ui, "Generic").clicked() {
+                    self.draft.edit(|config| {
+                        config.translation.openai.preset = ProviderPreset::Generic;
+                        config.translation.openai.api_key_required = true;
+                    });
+                }
+                if theme::secondary_button(ui, "Local").clicked() {
+                    self.draft.edit(|config| {
+                        let provider = &mut config.translation.openai;
+                        provider.preset = ProviderPreset::Generic;
+                        provider.base_url = "http://127.0.0.1:8015/v1".into();
+                        provider.api_key_required = false;
+                    });
+                }
+                theme::status_chip(
+                    ui,
+                    match provider.preset {
+                        ProviderPreset::DeepSeek => "DeepSeek preset",
+                        ProviderPreset::Generic => "Generic endpoint",
+                    },
+                    theme::MUTED,
+                );
+            });
+            ui.add_space(10.0);
+            ui.label(RichText::new("Base URL").color(theme::MUTED));
+            if ui
+                .add(
+                    TextEdit::singleline(&mut base_url)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("https://api.deepseek.com")
+                        .font(egui::TextStyle::Monospace),
+                )
+                .changed()
+            {
+                let value = base_url.trim().trim_end_matches('/').to_owned();
+                let deepseek = value == "https://api.deepseek.com";
+                self.draft.edit(move |config| {
+                    let provider = &mut config.translation.openai;
+                    provider.base_url = value;
+                    provider.preset = if deepseek {
+                        ProviderPreset::DeepSeek
+                    } else {
+                        ProviderPreset::Generic
+                    };
+                });
+            }
+            if let Some(error) = &base_url_error {
+                ui.label(RichText::new(error).small().color(theme::ERROR));
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Модель").color(theme::MUTED));
             if ui
                 .add(
                     TextEdit::singleline(&mut model)
-                        .desired_width(220.0)
+                        .desired_width(300.0)
                         .hint_text("deepseek-flash"),
                 )
                 .changed()
             {
-                self.draft.edit(|config| {
-                    config.translation.deepseek.model = model.trim().to_owned();
+                let value = model.trim().to_owned();
+                self.draft.edit(move |config| {
+                    config.translation.openai.model = value;
                 });
             }
             if let Some(error) = &model_error {
                 ui.label(RichText::new(error).small().color(theme::ERROR));
             }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut stream, "Стриминг ответа").changed() {
+                    self.draft.edit(|config| {
+                        config.translation.openai.stream = stream;
+                    });
+                }
+                if ui
+                    .checkbox(&mut api_key_required, "Требуется API-ключ")
+                    .changed()
+                {
+                    self.draft.edit(|config| {
+                        config.translation.openai.api_key_required = api_key_required;
+                    });
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Дополнительные поля (JSON)").color(theme::MUTED));
+            if ui
+                .add(
+                    TextEdit::singleline(&mut extra_body)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("{\"top_p\":0.9}")
+                        .font(egui::TextStyle::Monospace),
+                )
+                .changed()
+            {
+                let value = extra_body.trim().to_owned();
+                self.draft.edit(move |config| {
+                    config.translation.openai.extra_body = (!value.is_empty()).then_some(value);
+                });
+            }
+            if let Some(error) = &extra_body_error {
+                ui.label(RichText::new(error).small().color(theme::ERROR));
+            }
             ui.add_space(12.0);
             theme::section_title(
                 ui,
-                "Ключ DeepSeek",
+                "Ключ API",
                 Some(
                     "Ключ хранится только в конфиге с правами владельца и никогда не показывается целиком.",
                 ),
@@ -283,6 +404,12 @@ impl SettingsApp {
                 );
             } else if let Some(stored) = &stored {
                 ui.label(RichText::new(stored).small().color(theme::SUCCESS));
+            } else if !provider.api_key_required {
+                ui.label(
+                    RichText::new("Ключ не требуется для этого endpoint.")
+                        .small()
+                        .color(theme::SUCCESS),
+                );
             } else {
                 ui.label(RichText::new("Ключ не задан").small().color(theme::WARNING));
             }
@@ -300,7 +427,7 @@ impl SettingsApp {
                 {
                     let key = self.api_key_input.trim().to_owned();
                     self.draft
-                        .edit(|config| config.translation.deepseek.api_key = Some(key.into()));
+                        .edit(|config| config.translation.openai.api_key = Some(key.into()));
                     if self.draft.save(&mut self.controller) {
                         self.api_key_input.clear();
                         self.send(super::UiCommand::SettingsChanged);
@@ -309,7 +436,7 @@ impl SettingsApp {
                 }
                 if ui.button("Удалить сохранённый ключ").clicked() {
                     self.draft
-                        .edit(|config| config.translation.deepseek.api_key = None);
+                        .edit(|config| config.translation.openai.api_key = None);
                     if self.draft.save(&mut self.controller) {
                         self.api_key_input.clear();
                         self.send(super::UiCommand::SettingsChanged);
@@ -559,10 +686,26 @@ impl SettingsApp {
             theme::section_title(ui, "Пайплайн", None);
             changed |= theme::slider_row(
                 ui,
-                "Settle, мс",
+                "Задержка стабилизации текста, мс",
                 &mut config.pipeline.settle_ms,
                 0..=10_000,
                 "",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Задержка при дописывании, мс",
+                &mut config.pipeline.growth_settle_ms,
+                0..=10_000,
+                "",
+            );
+            if theme::secondary_button(ui, "Текст появляется сразу").clicked() {
+                config.pipeline.settle_ms = 0;
+                config.pipeline.growth_settle_ms = 0;
+                changed = true;
+            }
+            theme::help_text(
+                ui,
+                "0 — не ждать стабилизации и переводить на ближайшем тике. Подходит для игр, где реплика появляется целиком.",
             );
             changed |= theme::slider_row(
                 ui,
@@ -606,7 +749,7 @@ impl SettingsApp {
             changed |= theme::slider_row(
                 ui,
                 "Таймаут перевода, мс",
-                &mut config.translation.deepseek.timeout_ms,
+                &mut config.translation.openai.timeout_ms,
                 500..=60_000,
                 "",
             );
@@ -818,7 +961,7 @@ fn setup_label(item: SetupItem) -> &'static str {
         SetupItem::CapturePermission => "Разрешение на захват",
         SetupItem::Region => "Область субтитров",
         SetupItem::Languages => "Языковая пара",
-        SetupItem::Credential => "Ключ DeepSeek",
+        SetupItem::Credential => "Провайдер перевода",
         SetupItem::Models => "OCR-модели",
     }
 }
@@ -831,21 +974,26 @@ fn setup_help(item: SetupItem) -> &'static str {
         SetupItem::Region => "Выделите область субтитров на игровом экране и подтвердите.",
         SetupItem::Languages => "Выберите исходный язык и язык перевода.",
         SetupItem::Credential => {
-            "Задайте DEEPSEEK_API_KEY или сохраните ключ на странице «Перевод»."
+            "Укажите endpoint и ключ на странице «Перевод». Локальному серверу ключ не нужен."
         }
         SetupItem::Models => "Скачайте и проверьте модели PP-OCRv6.",
     }
 }
 
 fn credential_summary(config: &overglot_settings::Config) -> String {
-    if std::env::var(DEEPSEEK_API_KEY_ENV)
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty())
+    if [TRANSLATION_API_KEY_ENV, DEEPSEEK_API_KEY_ENV]
+        .iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+        })
     {
         return "ключ из окружения".into();
     }
-    match resolve_credential(config.translation.deepseek.api_key.as_ref()) {
+    match resolve_credential(config.translation.openai.api_key.as_ref()) {
         Some(credential) => format!("{} ({})", credential.masked(), credential.source().label()),
+        None if !config.translation.openai.api_key_required => "не требуется".into(),
         None => "не задан".into(),
     }
 }

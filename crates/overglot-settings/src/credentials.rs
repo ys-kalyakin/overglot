@@ -1,5 +1,6 @@
 use overglot_core::SecretString;
 
+pub const TRANSLATION_API_KEY_ENV: &str = "OVERGLOT_TRANSLATION_API_KEY";
 pub const DEEPSEEK_API_KEY_ENV: &str = "DEEPSEEK_API_KEY";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +39,8 @@ impl ResolvedCredential {
     }
 }
 
-/// Resolves the DeepSeek key with environment precedence.
+/// Resolves the translation key with environment precedence. The generic
+/// variable wins; the legacy DeepSeek variable remains a fallback.
 pub fn resolve_credential(configured: Option<&SecretString>) -> Option<ResolvedCredential> {
     resolve_credential_with(configured, |name| std::env::var(name).ok())
 }
@@ -47,13 +49,15 @@ pub fn resolve_credential_with(
     configured: Option<&SecretString>,
     environment: impl Fn(&str) -> Option<String>,
 ) -> Option<ResolvedCredential> {
-    if let Some(value) = environment(DEEPSEEK_API_KEY_ENV)
-        && let Some(value) = non_empty(value)
-    {
-        return Some(ResolvedCredential {
-            secret: SecretString::new(value),
-            source: CredentialSource::Environment,
-        });
+    for name in [TRANSLATION_API_KEY_ENV, DEEPSEEK_API_KEY_ENV] {
+        if let Some(value) = environment(name)
+            && let Some(value) = non_empty(value)
+        {
+            return Some(ResolvedCredential {
+                secret: SecretString::new(value),
+                source: CredentialSource::Environment,
+            });
+        }
     }
     let value = configured?.expose();
     let value = non_empty(value.to_owned())?;
@@ -96,6 +100,30 @@ mod tests {
         .expect("credential");
         assert_eq!(resolved.source(), CredentialSource::Environment);
         assert_eq!(resolved.secret().expose(), "sk-env-value-5678");
+    }
+
+    #[test]
+    fn generic_environment_wins_over_legacy_and_config() {
+        let configured = SecretString::new("sk-config-value-1234");
+        let resolved = resolve_credential_with(Some(&configured), |name| match name {
+            TRANSLATION_API_KEY_ENV => Some("sk-generic-value-5678".to_owned()),
+            DEEPSEEK_API_KEY_ENV => Some("sk-legacy-value-9012".to_owned()),
+            _ => None,
+        })
+        .expect("credential");
+        assert_eq!(resolved.source(), CredentialSource::Environment);
+        assert_eq!(resolved.secret().expose(), "sk-generic-value-5678");
+    }
+
+    #[test]
+    fn legacy_environment_is_a_fallback() {
+        let configured = SecretString::new("sk-config-value-1234");
+        let resolved = resolve_credential_with(Some(&configured), |name| {
+            (name == DEEPSEEK_API_KEY_ENV).then(|| "sk-legacy-value-9012".to_owned())
+        })
+        .expect("credential");
+        assert_eq!(resolved.source(), CredentialSource::Environment);
+        assert_eq!(resolved.secret().expose(), "sk-legacy-value-9012");
     }
 
     #[test]
