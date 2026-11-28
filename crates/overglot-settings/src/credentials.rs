@@ -1,7 +1,6 @@
-use overglot_core::SecretString;
+use overglot_core::{CredentialOrigin, SecretString};
 
-pub const TRANSLATION_API_KEY_ENV: &str = "OVERGLOT_TRANSLATION_API_KEY";
-pub const DEEPSEEK_API_KEY_ENV: &str = "DEEPSEEK_API_KEY";
+pub use overglot_core::{DEEPSEEK_API_KEY_ENV, TRANSLATION_API_KEY_ENV};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialSource {
@@ -49,21 +48,25 @@ pub fn resolve_credential_with(
     configured: Option<&SecretString>,
     environment: impl Fn(&str) -> Option<String>,
 ) -> Option<ResolvedCredential> {
-    for name in [TRANSLATION_API_KEY_ENV, DEEPSEEK_API_KEY_ENV] {
-        if let Some(value) = environment(name)
-            && let Some(value) = non_empty(value)
-        {
-            return Some(ResolvedCredential {
-                secret: SecretString::new(value),
-                source: CredentialSource::Environment,
-            });
+    let (secret, origin) = overglot_core::resolve_key_with(configured, environment)?;
+    // The shared policy trims environment values; a configured key keeps its
+    // historical trim, and a blank one never resolves.
+    let secret = match origin {
+        CredentialOrigin::Environment => secret,
+        CredentialOrigin::Config => {
+            let trimmed = secret.expose().trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            SecretString::new(trimmed.to_owned())
         }
-    }
-    let value = configured?.expose();
-    let value = non_empty(value.to_owned())?;
+    };
     Some(ResolvedCredential {
-        secret: SecretString::new(value),
-        source: CredentialSource::Config,
+        secret,
+        source: match origin {
+            CredentialOrigin::Environment => CredentialSource::Environment,
+            CredentialOrigin::Config => CredentialSource::Config,
+        },
     })
 }
 
@@ -76,15 +79,6 @@ pub fn mask_secret(secret: &str) -> String {
     let prefix: String = chars.iter().take(3).collect();
     let suffix: String = chars.iter().skip(chars.len() - 4).collect();
     format!("{prefix}…{suffix}")
-}
-
-fn non_empty(value: String) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
 }
 
 #[cfg(test)]

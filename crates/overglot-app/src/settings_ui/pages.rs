@@ -3,11 +3,10 @@
 use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, Align, Button, Layout, RichText, Sense, TextEdit, Vec2};
-use overglot_core::{SourceLanguage, TextRevealMode, TranslationStyle};
+use overglot_core::{SourceLanguage, TextRevealMode, TranslationStyle, environment_key};
 use overglot_settings::{
-    CaptureBackendKind, DEEPSEEK_API_KEY_ENV, DEFAULT_PROFILE_SLUG, OcrEngineKind,
-    OverlayBackendKind, ProviderPreset, SettingsDraft, SetupItem, TRANSLATION_API_KEY_ENV,
-    mask_secret, resolve_credential,
+    CaptureBackendKind, DEFAULT_PROFILE_SLUG, OcrEngineKind, OverlayBackendKind, ProviderPreset,
+    SettingsDraft, SetupItem, mask_secret, resolve_credential,
 };
 
 use super::{SettingsApp, SettingsPage, UiCommand, theme};
@@ -292,13 +291,7 @@ impl SettingsApp {
             } else {
                 None
             };
-        let environment = [TRANSLATION_API_KEY_ENV, DEEPSEEK_API_KEY_ENV]
-            .iter()
-            .find_map(|name| {
-                std::env::var(name)
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-            });
+        let environment = environment_key();
         let resolved = resolve_credential(self.draft.config().translation.openai.api_key.as_ref());
         let stored = resolved.as_ref().map(|resolved| {
             format!(
@@ -1337,14 +1330,7 @@ fn style_description(style: TranslationStyle) -> &'static str {
 }
 
 fn credential_summary(config: &overglot_settings::Config) -> String {
-    if [TRANSLATION_API_KEY_ENV, DEEPSEEK_API_KEY_ENV]
-        .iter()
-        .any(|name| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|value| !value.trim().is_empty())
-        })
-    {
+    if environment_key().is_some() {
         return "ключ из окружения".into();
     }
     match resolve_credential(config.translation.openai.api_key.as_ref()) {

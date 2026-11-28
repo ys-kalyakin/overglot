@@ -8,6 +8,7 @@
 
 mod capture;
 mod color;
+mod credentials;
 mod frame;
 mod geometry;
 mod language;
@@ -19,6 +20,10 @@ mod translation;
 
 pub use capture::{CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, FrameSource};
 pub use color::{ColorError, Rgba};
+pub use credentials::{
+    CredentialOrigin, DEEPSEEK_API_KEY_ENV, TRANSLATION_API_KEY_ENV, environment_key,
+    environment_key_with, resolve_key, resolve_key_with,
+};
 pub use frame::{Frame, FrameError};
 pub use geometry::{GeometryError, MIN_REGION_HEIGHT_PX, MIN_REGION_WIDTH_PX, PixelRect, Region};
 pub use language::{Language, SourceLanguage, SourceLanguageError};
