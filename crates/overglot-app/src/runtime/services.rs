@@ -1,0 +1,571 @@
+use std::{
+    sync::{Arc, atomic::Ordering},
+    thread,
+    time::Duration,
+};
+
+use overglot_core::{OcrError, OverlayEvent, OverlayRequest, PanelContent};
+use overglot_ocr::engine::PpOcrV6Config;
+use overglot_ocr::engine::PpOcrV6Engine;
+use overglot_settings::{ProviderPreset, resolve_credential};
+use overglot_translation::{
+    client::{OpenAiClient, OpenAiClientConfig, OpenAiPreset},
+    prompt::PromptBuilder,
+    translator::OpenAiTranslator,
+};
+use tracing::{debug, info, warn};
+
+use super::Runtime;
+use super::commands::RuntimeCommand;
+use crate::ocr_service::{OcrEvent, OcrService};
+use crate::pipeline::state::{PipelineAction, PipelineEvent};
+use crate::translation_service::{TranslationEvent, TranslationService};
+
+impl Runtime {
+    pub(super) fn load_ocr(&mut self) {
+        let Some(manager) = &self.manager else {
+            return;
+        };
+        let Some(paths) = manager.paths() else {
+            self.ocr_failed = true;
+            self.set_error("OCR models are not ready");
+            return;
+        };
+        let config = self.controller.config();
+        let engine_config = PpOcrV6Config {
+            inference_threads: config.ocr.threads,
+            confidence_threshold: config.ocr.confidence,
+            min_chars: config.ocr.min_chars,
+            source_language: config.general.source_language,
+            ..PpOcrV6Config::default()
+        };
+        let commands = self.commands.clone();
+        self.ocr_loading = true;
+        info!("loading OCR models");
+        thread::Builder::new()
+            .name("overglot-ocr-load".into())
+            .spawn(move || {
+                let result = PpOcrV6Engine::new(&paths, engine_config)
+                    .map(|engine| OcrService::start(Box::new(engine)));
+                let _ = commands.send(RuntimeCommand::OcrLoaded(result));
+            })
+            .expect("spawn OCR loader");
+    }
+
+    pub(super) fn on_ocr_loaded(&mut self, result: Result<OcrService, OcrError>) {
+        self.ocr_loading = false;
+        match result {
+            Ok(service) => {
+                self.ocr = Some(service);
+                self.ocr_warmed = false;
+                self.ocr_failed = false;
+                info!("OCR engine ready");
+                self.ensure_ready();
+            }
+            Err(error) => {
+                self.ocr_failed = true;
+                self.set_error(format!("OCR engine failed to load: {error}"));
+            }
+        }
+    }
+
+    pub(super) fn load_translation(&mut self) {
+        let config = self.controller.config().clone();
+        let provider = &config.translation.openai;
+        let credential = resolve_credential(provider.api_key.as_ref());
+        if provider.api_key_required && credential.is_none() {
+            self.translation_failed = true;
+            self.set_error("translation credential is missing");
+            return;
+        }
+        if let Some(credential) = &credential {
+            self.redactions.add_secret(credential.secret());
+        }
+        let extra_body = match provider.extra_body.as_deref() {
+            Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    self.translation_failed = true;
+                    self.set_error(format!("invalid extra translation body: {error}"));
+                    return;
+                }
+            },
+            None => None,
+        };
+        let preset = match provider.preset {
+            ProviderPreset::DeepSeek => OpenAiPreset::DeepSeek,
+            ProviderPreset::Generic => OpenAiPreset::Generic,
+        };
+        let client_config = OpenAiClientConfig {
+            base_url: provider.base_url.clone(),
+            model: provider.model.clone(),
+            timeout: Duration::from_millis(provider.timeout_ms),
+            stream: provider.stream,
+            preset,
+            extra_body,
+            ..OpenAiClientConfig::default()
+        };
+        let api_key = credential.map(|credential| credential.secret().clone());
+        let commands = self.commands.clone();
+        self.translation_loading = true;
+        info!("loading translation client");
+        thread::Builder::new()
+            .name("overglot-translation-load".into())
+            .spawn(move || {
+                let result = (|| {
+                    let client = OpenAiClient::new(client_config, api_key)
+                        .map_err(|error| error.to_string())?;
+                    let translator = Arc::new(OpenAiTranslator::new(
+                        client,
+                        PromptBuilder::new(
+                            config.translation.openai.context_lines,
+                            config.translation.openai.min_context_chars,
+                            config.general.translation_style,
+                        ),
+                    ));
+                    let service = TranslationService::new(
+                        translator.clone(),
+                        config.translation.max_in_flight,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    service.warmup(&translator);
+                    Ok(service)
+                })();
+                let _ = commands.send(RuntimeCommand::TranslationLoaded(Box::new(result)));
+            })
+            .expect("spawn translation loader");
+    }
+
+    pub(super) fn on_translation_loaded(&mut self, result: Result<TranslationService, String>) {
+        self.translation_loading = false;
+        match result {
+            Ok(service) => {
+                self.translation = Some(service);
+                self.translation_failed = false;
+                info!("translation client ready");
+                self.ensure_ready();
+            }
+            Err(error) => {
+                self.translation_failed = true;
+                self.set_error(format!("translation client failed to load: {error}"));
+            }
+        }
+    }
+
+    pub(super) fn poll_services(&mut self) {
+        let mut ocr_events = Vec::new();
+        if let Some(ocr) = &self.ocr {
+            while let Some(event) = ocr.try_event() {
+                ocr_events.push(event);
+            }
+        }
+        for event in ocr_events {
+            match event {
+                OcrEvent::Warmup(Ok(())) => {
+                    self.ocr_warmed = true;
+                }
+                OcrEvent::Warmup(Err(error)) => {
+                    self.ocr_failed = true;
+                    self.set_error(format!("OCR warmup failed: {error}"));
+                }
+                OcrEvent::Result {
+                    generation,
+                    outcome,
+                    duration_ms,
+                } => {
+                    if self.pipeline_active {
+                        self.handle_pipeline(PipelineEvent::OcrResult {
+                            now_ms: self.now_ms(),
+                            generation,
+                            outcome,
+                            duration_ms,
+                        });
+                        self.refresh_status_from_pipeline();
+                    }
+                }
+            }
+        }
+
+        let mut translation_events: Vec<TranslationEvent> = Vec::new();
+        if let Some(translation) = &mut self.translation {
+            while let Some(event) = translation.try_event() {
+                translation_events.push(event);
+            }
+        }
+        for event in translation_events {
+            if !self.pipeline_active {
+                continue;
+            }
+            match event {
+                TranslationEvent::Delta {
+                    tag,
+                    text,
+                    elapsed_ms,
+                } => self.handle_pipeline(PipelineEvent::TranslationDelta {
+                    now_ms: self.now_ms(),
+                    tag,
+                    text,
+                    elapsed_ms,
+                }),
+                TranslationEvent::Finished {
+                    tag,
+                    result,
+                    duration_ms,
+                } => self.handle_pipeline(PipelineEvent::TranslationResult {
+                    now_ms: self.now_ms(),
+                    tag,
+                    result,
+                    duration_ms,
+                }),
+            }
+            self.refresh_status_from_pipeline();
+        }
+
+        let mut overlay_events = Vec::new();
+        if let Some(overlay) = &mut self.overlay {
+            while let Some(event) = overlay.poll_event() {
+                overlay_events.push(event);
+            }
+        }
+        for event in overlay_events {
+            match event {
+                OverlayEvent::Rendered { duration_ms } => {
+                    if self.pipeline_active {
+                        self.handle_pipeline(PipelineEvent::OverlayStats {
+                            render_ms: Some(duration_ms),
+                            superseded: 0,
+                        });
+                    }
+                    debug!(duration_ms, "overlay rendered");
+                }
+                OverlayEvent::Superseded { count } => {
+                    if self.pipeline_active {
+                        self.handle_pipeline(PipelineEvent::OverlayStats {
+                            render_ms: None,
+                            superseded: count,
+                        });
+                    }
+                    debug!(count, "overlay updates superseded");
+                }
+                OverlayEvent::Failed(error) => {
+                    self.overlay = None;
+                    self.set_error(format!("overlay failed: {error}"));
+                }
+            }
+        }
+    }
+
+    pub(super) fn tick(&mut self) {
+        if self.pipeline_active && !self.paused.load(Ordering::SeqCst) {
+            self.handle_pipeline(PipelineEvent::Tick {
+                now_ms: self.now_ms(),
+            });
+            self.refresh_status_from_pipeline();
+        }
+    }
+
+    pub(super) fn apply_actions(&mut self, actions: Vec<PipelineAction>) {
+        for action in actions {
+            match action {
+                PipelineAction::RunOcr { frame, generation } => {
+                    if let Some(ocr) = &self.ocr {
+                        if !ocr.submit(frame, generation) {
+                            warn!("OCR queue is full; dropping a frame");
+                        }
+                    } else {
+                        self.set_error("OCR is not ready");
+                    }
+                }
+                PipelineAction::Translate { request, tag, .. } => {
+                    if let Some(translation) = &mut self.translation {
+                        translation.start(*request, tag);
+                    } else {
+                        self.set_error("translation is not ready");
+                    }
+                }
+                PipelineAction::CancelTranslation { seq, revision } => {
+                    if let Some(translation) = &mut self.translation {
+                        translation.cancel_line(seq, revision);
+                    }
+                }
+                PipelineAction::CancelAllTranslations => {
+                    if let Some(translation) = &mut self.translation {
+                        translation.cancel_all();
+                    }
+                }
+                PipelineAction::ShowPanel(panel) => self.show_overlay(&panel),
+                PipelineAction::Hide => self.hide_overlay(),
+                PipelineAction::DestroyOverlay => self.destroy_overlay(),
+                PipelineAction::Status(event) => debug!("pipeline status: {event:?}"),
+            }
+        }
+    }
+
+    pub(super) fn show_overlay(&mut self, panel: &PanelContent) {
+        self.latest_panel = Some(panel.clone());
+        debug!(
+            entries = panel.len(),
+            current = panel.current().map(|entry| entry.text()),
+            "showing overlay panel"
+        );
+        if self.picker.is_some() {
+            return;
+        }
+        if let Err(error) = self.ensure_overlay() {
+            self.set_error(format!("overlay is unavailable: {error}"));
+            return;
+        }
+        if let Some(overlay) = &mut self.overlay
+            && let Err(error) = overlay.show(panel)
+        {
+            self.overlay = None;
+            self.set_error(format!("overlay failed: {error}"));
+        }
+    }
+
+    fn ensure_overlay(&mut self) -> Result<(), String> {
+        if self.overlay.is_some() {
+            return Ok(());
+        }
+        let mapping = self
+            .mapping
+            .as_ref()
+            .ok_or_else(|| "capture is not calibrated".to_owned())?;
+        let config = self.controller.config().clone();
+        let region = mapping
+            .logical_rect(config.region)
+            .map_err(|error| error.to_string())?;
+        let request = OverlayRequest::new(mapping.output().clone(), region, config.overlay.style)
+            .map_err(|error| error.to_string())?;
+        debug!(
+            output = request.output().name(),
+            region = ?request.avoid_region(),
+            "creating overlay surface"
+        );
+        let overlay = self
+            .overlay_backend
+            .create(request)
+            .map_err(|error| error.to_string())?;
+        self.overlay = Some(overlay);
+        debug!("overlay surface ready");
+        Ok(())
+    }
+
+    pub(super) fn hide_overlay(&mut self) {
+        self.latest_panel = None;
+        self.hide_overlay_surface();
+    }
+
+    pub(super) fn hide_overlay_surface(&mut self) {
+        if let Some(overlay) = &mut self.overlay {
+            let _ = overlay.hide();
+        }
+    }
+
+    pub(super) fn destroy_overlay(&mut self) {
+        self.latest_panel = None;
+        if let Some(mut overlay) = self.overlay.take() {
+            overlay.destroy();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::pipeline::state::{Pipeline, PipelineConfig, PipelineEvent, PipelineState};
+    use overglot_core::{
+        Language, OcrOutcome, OverlayError, OverlayEvent, PanelContent, PanelEntry,
+    };
+    use std::time::Duration;
+
+    use crate::runtime::test_support::{
+        frame, test_mapping, test_runtime, test_runtime_with_overlay,
+    };
+
+    #[test]
+    fn runtime_drains_overlay_events_into_diagnostics() {
+        let (mut runtime, _, _, events, _, _) = test_runtime_with_overlay();
+        let mut pipeline = Pipeline::new(PipelineConfig::default());
+        let _ = pipeline.start();
+        runtime.pipeline = Some(pipeline);
+        runtime.pipeline_active = true;
+        events
+            .lock()
+            .unwrap()
+            .push_back(OverlayEvent::Rendered { duration_ms: 12 });
+        events
+            .lock()
+            .unwrap()
+            .push_back(OverlayEvent::Superseded { count: 3 });
+
+        runtime.poll_services();
+
+        let diagnostics = runtime.pipeline.as_ref().unwrap().diagnostics();
+        assert_eq!(diagnostics.overlay_renders, 1);
+        assert_eq!(diagnostics.overlay_last_render_ms, Some(12));
+        assert_eq!(diagnostics.overlay_superseded_updates, 3);
+    }
+
+    #[test]
+    fn overlay_failure_drops_the_handle_and_the_next_panel_recreates_it() {
+        let (mut runtime, shown, _, events, creates, _) = test_runtime_with_overlay();
+        runtime.mapping = Some(test_mapping());
+        let panel = PanelContent::new(vec![PanelEntry::current("Привет")]);
+
+        runtime.show_overlay(&panel);
+        assert!(runtime.overlay.is_some());
+
+        events
+            .lock()
+            .unwrap()
+            .push_back(OverlayEvent::Failed(OverlayError::Render("boom".into())));
+        runtime.poll_services();
+
+        assert!(runtime.overlay.is_none());
+        assert!(matches!(runtime.status, crate::tray::TrayStatus::Error(_)));
+
+        runtime.show_overlay(&panel);
+        assert_eq!(*creates.lock().unwrap(), 1);
+        assert_eq!(shown.lock().unwrap().len(), 2);
+        assert!(runtime.overlay.is_some());
+    }
+
+    #[test]
+    fn delayed_overlay_events_do_not_stall_pipeline_processing() {
+        let (mut runtime, shown, _, events, _, gate) = test_runtime_with_overlay();
+        let mut pipeline = Pipeline::new(PipelineConfig {
+            settle_ms: 0,
+            min_text_chars: 0,
+            ..PipelineConfig::default()
+        });
+        let _ = pipeline.start();
+        runtime.pipeline = Some(pipeline);
+        runtime.pipeline_active = true;
+        *gate.lock().unwrap() = 2;
+        events
+            .lock()
+            .unwrap()
+            .push_back(OverlayEvent::Rendered { duration_ms: 9 });
+
+        let first = PanelContent::new(vec![PanelEntry::current("Первый")]);
+        let second = PanelContent::new(vec![PanelEntry::current("Второй")]);
+        runtime.show_overlay(&first);
+        runtime.show_overlay(&second);
+        assert_eq!(
+            shown
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .current()
+                .unwrap()
+                .text(),
+            "Второй"
+        );
+
+        runtime.handle_pipeline(PipelineEvent::OcrResult {
+            now_ms: 0,
+            generation: 0,
+            outcome: Ok(OcrOutcome::from_text("こんにちは世界です", 0.9, Language::Ja).unwrap()),
+            duration_ms: 10,
+        });
+        runtime.tick();
+        assert!(
+            runtime
+                .pipeline
+                .as_ref()
+                .unwrap()
+                .diagnostics()
+                .lines_recognized
+                >= 1
+        );
+
+        runtime.poll_services();
+        runtime.poll_services();
+        assert_eq!(
+            runtime
+                .pipeline
+                .as_ref()
+                .unwrap()
+                .diagnostics()
+                .overlay_renders,
+            0
+        );
+        runtime.poll_services();
+        assert_eq!(
+            runtime
+                .pipeline
+                .as_ref()
+                .unwrap()
+                .diagnostics()
+                .overlay_renders,
+            1
+        );
+    }
+
+    #[test]
+    fn runtime_routes_panels_translations_and_pause_through_fakes() {
+        let (mut runtime, shown, hides) = test_runtime();
+        let mut pipeline = Pipeline::new(PipelineConfig {
+            settle_ms: 0,
+            min_text_chars: 0,
+            ..PipelineConfig::default()
+        });
+        let _ = pipeline.start();
+        runtime.pipeline = Some(pipeline);
+        runtime.pipeline_active = true;
+
+        runtime.handle_pipeline(PipelineEvent::Frame {
+            now_ms: 0,
+            frame: frame(0),
+        });
+        runtime.handle_pipeline(PipelineEvent::OcrResult {
+            now_ms: 0,
+            generation: 1,
+            outcome: Ok(OcrOutcome::from_text("こんにちは世界です", 0.9, Language::Ja).unwrap()),
+            duration_ms: 10,
+        });
+        runtime.handle_pipeline(PipelineEvent::Tick { now_ms: 1 });
+
+        let shown_panels = shown.lock().unwrap().clone();
+        assert!(
+            shown_panels
+                .iter()
+                .any(|panel| panel.current().is_some_and(|entry| entry.is_placeholder())),
+            "the pending placeholder must reach the overlay: {shown_panels:?}"
+        );
+
+        let expected = "переведено こんにちは世界です";
+        for _ in 0..400 {
+            runtime.poll_services();
+            if shown
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|panel| panel.current())
+                .is_some_and(|entry| entry.text() == expected)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            shown
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|panel| panel.current())
+                .map(|entry| entry.text().to_owned()),
+            Some(expected.to_owned()),
+            "the translated panel must reach the overlay"
+        );
+
+        runtime.handle_pipeline(PipelineEvent::Pause { now_ms: 2 });
+        assert!(*hides.lock().unwrap() >= 1);
+        assert_eq!(
+            runtime.pipeline.as_ref().unwrap().state(),
+            PipelineState::Paused
+        );
+        assert_eq!(runtime.translation.as_ref().unwrap().in_flight(), 0);
+    }
+}

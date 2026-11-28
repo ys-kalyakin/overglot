@@ -1,0 +1,830 @@
+use std::{
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use overglot_capture::mapping::GeometryMapping;
+use overglot_core::{
+    CaptureBackend, CaptureInfo, FrameSource, OverlayBackend, OverlayHandle, PanelContent,
+    RedactionRegistry,
+};
+use overglot_ocr::models::{ModelManager, ModelManifest, default_models_root};
+use overglot_overlay::backend::LayerShellOverlayBackend;
+use overglot_settings::{
+    ControlCommand, ControlReply, ControlServer, SettingsController, SetupFacts,
+    default_translation_cache_path, resolve_credential,
+};
+use overglot_translation::cache::{DEFAULT_HOT_CAPACITY, PersistentCacheConfig, TranslationCache};
+use tracing::{debug, error, info, warn};
+
+use crate::ocr_service::OcrService;
+use crate::pipeline::state::{Pipeline, PipelineConfig, PipelineEvent};
+use crate::region_picker::{ActivePicker, SharedPickerUiState, new_picker_state};
+use crate::translation_service::TranslationService;
+use crate::tray::{TrayAction, TrayHandle, TrayStatus};
+
+mod capture;
+mod commands;
+mod services;
+#[cfg(test)]
+mod test_support;
+
+use capture::capture_target_changed;
+use commands::RuntimeCommand;
+
+pub use commands::control_socket_path;
+
+pub struct Runtime {
+    commands: Sender<RuntimeCommand>,
+    command_rx: Receiver<RuntimeCommand>,
+    controller: SettingsController,
+    redactions: RedactionRegistry,
+    manager: Option<ModelManager>,
+    capture_granted: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    settings_child: Option<Child>,
+    status_text: Arc<Mutex<String>>,
+    tray: Option<TrayHandle>,
+    overlay_backend: Box<dyn OverlayBackend>,
+    overlay: Option<Box<dyn OverlayHandle>>,
+    picker: Option<Box<dyn ActivePicker>>,
+    picker_state: SharedPickerUiState,
+    latest_panel: Option<PanelContent>,
+    capture_backend: Option<Box<dyn CaptureBackend>>,
+    capture: Option<Box<dyn FrameSource>>,
+    capture_info: Option<CaptureInfo>,
+    capture_output: Option<String>,
+    last_capture_output: Option<String>,
+    mapping: Option<GeometryMapping>,
+    capture_starting: bool,
+    capture_generation: u64,
+    capture_failed: bool,
+    capture_used_token: bool,
+    capture_frames_seen: u64,
+    calibration_error: Option<String>,
+    ocr: Option<OcrService>,
+    ocr_loading: bool,
+    ocr_failed: bool,
+    ocr_warmed: bool,
+    translation: Option<TranslationService>,
+    translation_loading: bool,
+    translation_failed: bool,
+    pipeline: Option<Pipeline>,
+    pipeline_active: bool,
+    models_ready: bool,
+    status: TrayStatus,
+    last_tray_status: Option<TrayStatus>,
+    started_at: Instant,
+    last_setup_check: Instant,
+    last_diagnostics_log: Instant,
+    quit: bool,
+    control_shutdown: Arc<AtomicBool>,
+    control_thread: Option<JoinHandle<()>>,
+}
+
+impl Runtime {
+    pub fn new(controller: SettingsController, redactions: RedactionRegistry) -> Self {
+        let (commands, command_rx) = mpsc::channel();
+        let manager = match ModelManifest::bundled() {
+            Ok(manifest) => Some(ModelManager::new(default_models_root(), manifest)),
+            Err(error) => {
+                error!("OCR model manifest is invalid: {error}");
+                None
+            }
+        };
+        let models_ready = manager
+            .as_ref()
+            .is_some_and(|manager| manager.verify().is_ok());
+        let capture_granted = Arc::new(AtomicBool::new(
+            controller.config().capture.restore_token.is_some(),
+        ));
+        if let Some(credential) =
+            resolve_credential(controller.config().translation.openai.api_key.as_ref())
+        {
+            redactions.add_secret(credential.secret());
+        }
+        if let Some(token) = &controller.config().capture.restore_token {
+            redactions.add_secret(token);
+        }
+        Self {
+            commands,
+            command_rx,
+            controller,
+            redactions,
+            manager,
+            capture_granted,
+            paused: Arc::new(AtomicBool::new(false)),
+            settings_child: None,
+            status_text: Arc::new(Mutex::new("idle".into())),
+            tray: None,
+            overlay_backend: Box::new(LayerShellOverlayBackend::new()),
+            overlay: None,
+            picker: None,
+            picker_state: new_picker_state(),
+            latest_panel: None,
+            capture_backend: None,
+            capture: None,
+            capture_info: None,
+            capture_output: None,
+            last_capture_output: None,
+            mapping: None,
+            capture_starting: false,
+            capture_generation: 0,
+            capture_failed: false,
+            capture_used_token: false,
+            capture_frames_seen: 0,
+            calibration_error: None,
+            ocr: None,
+            ocr_loading: false,
+            ocr_failed: false,
+            ocr_warmed: false,
+            translation: None,
+            translation_loading: false,
+            translation_failed: false,
+            pipeline: None,
+            pipeline_active: false,
+            models_ready,
+            status: TrayStatus::Idle,
+            last_tray_status: None,
+            started_at: Instant::now(),
+            last_setup_check: Instant::now(),
+            last_diagnostics_log: Instant::now(),
+            quit: false,
+            control_shutdown: Arc::new(AtomicBool::new(false)),
+            control_thread: None,
+        }
+    }
+
+    pub fn run(mut self, server: ControlServer) -> Result<(), Box<dyn std::error::Error>> {
+        self.spawn_control(server);
+        self.spawn_tray();
+        self.ensure_ready();
+        // After setup, a stored restore token lets the app start capturing
+        // without opening a dialog. During setup the user starts it explicitly
+        // from the settings window.
+        if self.controller.config().setup.region_confirmed
+            && self.controller.config().capture.restore_token.is_some()
+        {
+            self.start_capture();
+        }
+        if !self.setup_facts().is_complete() && std::env::var_os("OVERGLOT_NO_SETTINGS").is_none() {
+            self.open_settings();
+        }
+        info!("overglot runtime started");
+
+        while !self.quit {
+            match self.command_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(command) => self.handle_command(command),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            self.poll_services();
+            self.poll_capture();
+            self.poll_picker();
+            self.tick();
+            self.periodic_setup();
+            self.publish_status();
+        }
+
+        self.shutdown();
+        Ok(())
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn handle_pipeline(&mut self, event: PipelineEvent) {
+        let Some(mut pipeline) = self.pipeline.take() else {
+            return;
+        };
+        let actions = pipeline.handle(event);
+        self.apply_actions(actions);
+        self.pipeline = Some(pipeline);
+    }
+
+    fn handle_command(&mut self, command: RuntimeCommand) {
+        match command {
+            RuntimeCommand::Tray(action) => self.handle_tray(action),
+            RuntimeCommand::Control(command) => self.handle_control(command),
+            RuntimeCommand::ControlSync(command, reply) => {
+                let result = self.handle_control_sync(command);
+                let _ = reply.send(result);
+            }
+            RuntimeCommand::CaptureStarted { generation, result } => {
+                self.on_capture_started(generation, result)
+            }
+            RuntimeCommand::OcrLoaded(result) => self.on_ocr_loaded(result),
+            RuntimeCommand::TranslationLoaded(result) => self.on_translation_loaded(*result),
+        }
+    }
+
+    fn handle_tray(&mut self, action: TrayAction) {
+        match action {
+            TrayAction::OpenSettings => self.open_settings(),
+            TrayAction::Pause => self.pause(),
+            TrayAction::Resume => self.resume(),
+            TrayAction::PickRegion => self.start_picker(),
+            TrayAction::SelectProfile(name) => {
+                if let Err(error) = self.apply_profile(&name) {
+                    self.set_error(format!("could not switch profile: {error}"));
+                }
+            }
+            TrayAction::Quit => self.quit = true,
+        }
+    }
+
+    fn handle_control(&mut self, command: ControlCommand) {
+        match command {
+            ControlCommand::OpenSettings => self.open_settings(),
+            ControlCommand::SettingsChanged => self.on_settings_changed(),
+            ControlCommand::Capture => self.request_capture(),
+            ControlCommand::Pause => self.pause(),
+            ControlCommand::Resume => self.resume(),
+            ControlCommand::PickRegion => self.start_picker(),
+            ControlCommand::Quit => self.quit = true,
+            ControlCommand::Status => {}
+            ControlCommand::Profile(name) => {
+                if let Err(error) = self.apply_profile(&name) {
+                    self.set_error(format!("could not switch profile: {error}"));
+                }
+            }
+        }
+    }
+
+    fn handle_control_sync(&mut self, command: ControlCommand) -> ControlReply {
+        match command {
+            ControlCommand::Profile(name) => match self.apply_profile(&name) {
+                Ok(()) => ControlReply::Ok,
+                Err(error) => ControlReply::Error(error),
+            },
+            other => {
+                self.handle_control(other);
+                ControlReply::Ok
+            }
+        }
+    }
+
+    /// Applies a profile through the controller and the existing settings
+    /// reload path. The previous profile stays active on any error.
+    fn apply_profile(&mut self, name: &str) -> Result<(), String> {
+        let previous_style = self.controller.config().general.translation_style;
+        self.controller
+            .select_profile(name)
+            .map_err(|error| error.to_string())?;
+        // `select_profile` mutates the controller before the reload comparison,
+        // so a style-only profile switch would otherwise keep the old prompt in
+        // the running translator while the pipeline uses the new cache key.
+        if self.controller.config().general.translation_style != previous_style {
+            self.translation = None;
+            self.translation_loading = false;
+            self.translation_failed = false;
+        }
+        self.on_settings_changed();
+        self.refresh_tray_profiles();
+        Ok(())
+    }
+
+    fn pause(&mut self) {
+        if self.paused.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.handle_pipeline(PipelineEvent::Pause {
+            now_ms: self.now_ms(),
+        });
+        self.status = TrayStatus::Paused;
+        info!("pipeline paused");
+    }
+
+    fn resume(&mut self) {
+        if !self.paused.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if self.pipeline_active && self.pipeline.is_some() {
+            self.handle_pipeline(PipelineEvent::Resume {
+                now_ms: self.now_ms(),
+            });
+            if let Some(pipeline) = &self.pipeline {
+                self.status = TrayStatus::from(&pipeline.state());
+            }
+        } else {
+            self.ensure_ready();
+        }
+        info!("pipeline resumed");
+    }
+
+    fn setup_facts(&self) -> SetupFacts {
+        let config = self.controller.config();
+        SetupFacts {
+            capture_granted: self.capture_granted.load(Ordering::SeqCst),
+            region_confirmed: config.setup.region_confirmed,
+            languages_confirmed: config.setup.languages_confirmed,
+            credential_present: !config.translation.openai.api_key_required
+                || resolve_credential(config.translation.openai.api_key.as_ref()).is_some(),
+            models_ready: self.models_ready,
+        }
+    }
+
+    fn ensure_ready(&mut self) {
+        if self.quit || self.paused.load(Ordering::SeqCst) {
+            return;
+        }
+        if !self.setup_facts().is_complete() {
+            self.stop_idle_pipeline();
+            return;
+        }
+        if self.manager.is_none() {
+            return;
+        }
+        if self.ocr.is_none() && !self.ocr_loading && !self.ocr_failed {
+            self.load_ocr();
+            return;
+        }
+        if self.ocr.is_none() || self.translation_loading {
+            return;
+        }
+        if self.translation.is_none() && !self.translation_loading && !self.translation_failed {
+            self.load_translation();
+            return;
+        }
+        if self.translation.is_none() {
+            return;
+        }
+        if self.capture.is_none() {
+            if !self.capture_starting && !self.capture_failed {
+                self.start_capture();
+            }
+            return;
+        }
+        if self.mapping.is_none() {
+            if self.calibration_error.is_none() {
+                self.recalibrate();
+            }
+            return;
+        }
+        self.ensure_pipeline();
+    }
+
+    fn stop_idle_pipeline(&mut self) {
+        if self.pipeline_active {
+            self.handle_pipeline(PipelineEvent::Shutdown {
+                now_ms: self.now_ms(),
+            });
+        }
+        self.pipeline_active = false;
+        self.destroy_overlay();
+    }
+
+    fn ensure_pipeline(&mut self) {
+        if self.pipeline_active || self.paused.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(mapping) = &self.mapping else {
+            return;
+        };
+        if self.ocr.is_none() || self.translation.is_none() {
+            return;
+        }
+        let config = self.pipeline_config();
+        let cache = match default_translation_cache_path() {
+            Some(path) => {
+                let cache = TranslationCache::open(&path, PersistentCacheConfig::default());
+                if let Some(error) = cache.persistence_error() {
+                    warn!(%error, "translation cache persistence is degraded");
+                }
+                cache
+            }
+            None => {
+                warn!("no XDG cache directory: translation cache will not persist");
+                TranslationCache::new(DEFAULT_HOT_CAPACITY)
+            }
+        };
+        let mut pipeline = Pipeline::with_cache(config, cache);
+        let _ = pipeline.start();
+        if let Ok(rect) = mapping.stream_rect(self.controller.config().region)
+            && !self.ocr_warmed
+            && let Some(ocr) = &self.ocr
+        {
+            ocr.warmup(rect.width(), rect.height());
+        }
+        self.pipeline = Some(pipeline);
+        self.pipeline_active = true;
+        self.calibration_error = None;
+        self.status = TrayStatus::Capturing;
+        info!("pipeline started");
+    }
+
+    fn pipeline_config(&self) -> PipelineConfig {
+        let config = self.controller.config();
+        let text_reveal = config.dialogue.text_reveal;
+        PipelineConfig {
+            settle_ms: text_reveal.effective_settle_ms(config.pipeline.settle_ms),
+            growth_settle_ms: text_reveal
+                .effective_growth_settle_ms(config.pipeline.growth_settle_ms),
+            similarity: config.pipeline.similarity,
+            linger_ms: config.pipeline.linger_ms,
+            min_text_chars: config.pipeline.min_text_chars,
+            context_lines: config.translation.openai.context_lines,
+            min_context_chars: config.translation.openai.min_context_chars,
+            target_language: config.general.target_language.clone(),
+            game_notes: config.general.game_notes.clone(),
+            translation_style: config.general.translation_style,
+            provider: config.translation.openai.provider_id(),
+            model: config.translation.openai.model.clone(),
+            advance_mode: config.dialogue.advance_mode,
+            min_visible_ms: config.dialogue.min_visible_ms,
+            max_pending_lines: config.dialogue.max_pending_lines,
+            history_slots: config.overlay.style.history_slots,
+            slot_lines: config.overlay.style.slot_lines,
+            placeholder: config.overlay.style.placeholder,
+            max_in_flight: config.translation.max_in_flight,
+        }
+    }
+
+    fn on_settings_changed(&mut self) {
+        let old = self.controller.config().clone();
+        self.controller.reload();
+        let new = self.controller.config().clone();
+        if let Some(credential) = resolve_credential(new.translation.openai.api_key.as_ref()) {
+            self.redactions.add_secret(credential.secret());
+        }
+        if let Some(token) = &new.capture.restore_token {
+            self.redactions.add_secret(token);
+        }
+        self.refresh_models_ready();
+
+        let active_output = self.active_capture_output();
+        if capture_target_changed(
+            old.capture.output.as_deref(),
+            new.capture.output.as_deref(),
+            active_output.as_deref(),
+        ) {
+            self.reset_capture_for_target_change();
+        }
+
+        let ocr_changed = old.general.source_language != new.general.source_language
+            || old.ocr.confidence != new.ocr.confidence
+            || old.ocr.min_chars != new.ocr.min_chars
+            || old.ocr.threads != new.ocr.threads;
+        let translation_changed = old.general.translation_style != new.general.translation_style
+            || old.translation.openai.base_url != new.translation.openai.base_url
+            || old.translation.openai.preset != new.translation.openai.preset
+            || old.translation.openai.model != new.translation.openai.model
+            || old.translation.openai.timeout_ms != new.translation.openai.timeout_ms
+            || old.translation.openai.context_lines != new.translation.openai.context_lines
+            || old.translation.openai.min_context_chars != new.translation.openai.min_context_chars
+            || old.translation.openai.stream != new.translation.openai.stream
+            || old.translation.openai.extra_body != new.translation.openai.extra_body
+            || old.translation.openai.api_key_required != new.translation.openai.api_key_required
+            || old.translation.openai.api_key != new.translation.openai.api_key;
+        if old.translation.max_in_flight != new.translation.max_in_flight
+            && let Some(translation) = &mut self.translation
+        {
+            translation.set_max_in_flight(new.translation.max_in_flight);
+        }
+        let capture_changed =
+            old.capture.fps != new.capture.fps || old.capture.backend != new.capture.backend;
+
+        if ocr_changed || translation_changed {
+            self.stop_idle_pipeline();
+        }
+        if ocr_changed {
+            self.ocr = None;
+            self.ocr_loading = false;
+            self.ocr_failed = false;
+            self.ocr_warmed = false;
+        }
+        if translation_changed {
+            self.translation = None;
+            self.translation_loading = false;
+            self.translation_failed = false;
+        }
+        if !ocr_changed && self.ocr.is_none() && self.models_ready && self.ocr_failed {
+            self.ocr_failed = false;
+        }
+        if !translation_changed
+            && self.translation.is_none()
+            && self.translation_failed
+            && (!new.translation.openai.api_key_required
+                || resolve_credential(new.translation.openai.api_key.as_ref()).is_some())
+        {
+            self.translation_failed = false;
+        }
+        if capture_changed && (self.capture.is_some() || self.capture_starting) {
+            self.stop_capture_session();
+            self.capture_failed = false;
+        }
+        if self.pipeline_active {
+            let config = self.pipeline_config();
+            self.handle_pipeline(PipelineEvent::SettingsChanged {
+                now_ms: self.now_ms(),
+                config,
+            });
+        }
+        self.destroy_overlay();
+        self.calibration_error = None;
+        self.recalibrate();
+        self.refresh_tray_profiles();
+        self.ensure_ready();
+    }
+
+    fn refresh_tray_profiles(&self) {
+        if let Some(tray) = &self.tray {
+            tray.set_profiles(
+                self.controller.profile_summaries(),
+                self.controller.active_profile_name().to_owned(),
+            );
+        }
+    }
+
+    fn refresh_models_ready(&mut self) {
+        self.models_ready = self
+            .manager
+            .as_ref()
+            .is_some_and(|manager| manager.verify().is_ok());
+    }
+
+    fn periodic_setup(&mut self) {
+        if let Some(child) = &mut self.settings_child
+            && !matches!(child.try_wait(), Ok(None))
+        {
+            self.settings_child = None;
+        }
+        if self.last_setup_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_setup_check = Instant::now();
+        self.ensure_ready();
+    }
+
+    fn refresh_status_from_pipeline(&mut self) {
+        if let Some(pipeline) = &self.pipeline {
+            self.status = TrayStatus::from(&pipeline.state());
+        }
+    }
+
+    fn set_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        error!("{message}");
+        self.status = TrayStatus::Error(message);
+    }
+
+    fn publish_status(&mut self) {
+        if self.last_diagnostics_log.elapsed() >= Duration::from_secs(2)
+            && let Some(pipeline) = &self.pipeline
+        {
+            self.last_diagnostics_log = Instant::now();
+            let diagnostics = pipeline.diagnostics();
+            debug!(
+                recognized = diagnostics.lines_recognized,
+                translated = diagnostics.lines_translated,
+                displayed = diagnostics.lines_displayed,
+                queue = diagnostics.display_queue_depth,
+                drops = diagnostics.display_drops,
+                short = diagnostics.short_text_ignored,
+                duplicates = diagnostics.duplicate_lines_suppressed,
+                transient = diagnostics.transient_lines_dropped,
+                truncated = diagnostics.truncated_variants_suppressed,
+                last_skip = ?diagnostics.last_skip_reason,
+                "pipeline diagnostics"
+            );
+        }
+        let text = self.status.label();
+        *self
+            .status_text
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = text;
+        if self.last_tray_status.as_ref() != Some(&self.status) {
+            if let Some(tray) = &self.tray {
+                tray.set_status(self.status.clone());
+            }
+            self.last_tray_status = Some(self.status.clone());
+        }
+    }
+
+    fn spawn_tray(&mut self) {
+        let (tray_tx, tray_rx) = mpsc::channel();
+        match TrayHandle::spawn(tray_tx) {
+            Ok(tray) => {
+                self.tray = Some(tray);
+                self.refresh_tray_profiles();
+                let commands = self.commands.clone();
+                thread::Builder::new()
+                    .name("overglot-tray-actions".into())
+                    .spawn(move || {
+                        while let Ok(action) = tray_rx.recv() {
+                            if commands.send(RuntimeCommand::Tray(action)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .expect("spawn tray action thread");
+            }
+            Err(error) => warn!("tray is unavailable: {error}"),
+        }
+    }
+
+    fn open_settings(&mut self) {
+        // A Wayland window cannot be raised from another process. Replace any
+        // still-running settings window so a tray click always produces a
+        // visible window instead of silently focusing a hidden one.
+        if let Some(mut child) = self.settings_child.take()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.set_error(format!("could not locate overglot: {error}"));
+                return;
+            }
+        };
+        let spawned = Command::new(exe)
+            .arg("settings")
+            .arg("--client")
+            .arg("--config")
+            .arg(self.controller.path())
+            .stdin(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(child) => self.settings_child = Some(child),
+            Err(error) => self.set_error(format!("could not open settings: {error}")),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        info!("overglot shutting down");
+        if let Some(mut child) = self.settings_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.picker = None;
+        if self.pipeline_active {
+            self.handle_pipeline(PipelineEvent::Shutdown {
+                now_ms: self.now_ms(),
+            });
+        }
+        self.pipeline_active = false;
+        self.destroy_overlay();
+        self.capture_backend = None;
+        self.capture = None;
+        self.capture_info = None;
+        self.capture_output = None;
+        self.ocr = None;
+        self.translation = None;
+        self.control_shutdown.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.control_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(tray) = self.tray.take() {
+            tray.shutdown();
+        }
+        self.status = TrayStatus::Idle;
+        self.publish_status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use overglot_core::{Region, TextRevealMode, TranslationStyle};
+    use overglot_settings::{ControlCommand, ControlReply, DEFAULT_PROFILE_SLUG};
+
+    use crate::runtime::test_support::test_runtime;
+    use overglot_settings::SettingsController;
+
+    #[test]
+    fn applying_a_profile_switches_the_active_profile_and_reports_errors() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        let region = Region::new(0.2, 0.7, 0.6, 0.2).expect("region");
+        runtime.controller.set_region(region).unwrap();
+        runtime.controller.confirm_languages().unwrap();
+        let slug = runtime.controller.create_profile("Game B").unwrap();
+        assert_eq!(runtime.controller.active_profile_slug(), slug);
+
+        runtime.apply_profile("default").unwrap();
+        assert_eq!(
+            runtime.controller.active_profile_slug(),
+            DEFAULT_PROFILE_SLUG
+        );
+        assert_eq!(runtime.pipeline_config().target_language, "ru");
+
+        let before = runtime.controller.active_profile_slug().to_owned();
+        assert!(runtime.apply_profile("missing").is_err());
+        assert_eq!(runtime.controller.active_profile_slug(), before);
+        assert!(matches!(
+            runtime.handle_control_sync(ControlCommand::Profile("missing".into())),
+            ControlReply::Error(_)
+        ));
+    }
+
+    #[test]
+    fn pipeline_config_reads_the_minimum_text_setting() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert_eq!(runtime.pipeline_config().min_text_chars, 15);
+
+        runtime
+            .controller
+            .update(|config| config.pipeline.min_text_chars = 7)
+            .unwrap();
+        assert_eq!(runtime.pipeline_config().min_text_chars, 7);
+    }
+
+    #[test]
+    fn pipeline_config_applies_text_reveal_to_settle_waits() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert_eq!(runtime.pipeline_config().settle_ms, 500);
+        assert_eq!(runtime.pipeline_config().growth_settle_ms, 1000);
+
+        runtime
+            .controller
+            .update(|config| config.dialogue.text_reveal = TextRevealMode::Instant)
+            .unwrap();
+        assert_eq!(runtime.pipeline_config().settle_ms, 0);
+        assert_eq!(runtime.pipeline_config().growth_settle_ms, 0);
+
+        runtime
+            .controller
+            .update(|config| config.dialogue.text_reveal = TextRevealMode::Typewriter)
+            .unwrap();
+        assert_eq!(runtime.pipeline_config().settle_ms, 500);
+        assert_eq!(runtime.pipeline_config().growth_settle_ms, 1000);
+    }
+
+    #[test]
+    fn switching_profiles_applies_the_new_text_reveal_timing() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert_eq!(runtime.pipeline_config().settle_ms, 500);
+
+        let slug = runtime.controller.create_profile("Instant game").unwrap();
+        runtime
+            .controller
+            .update(|config| config.dialogue.text_reveal = TextRevealMode::Instant)
+            .unwrap();
+        assert_eq!(runtime.pipeline_config().settle_ms, 0);
+
+        runtime.apply_profile("default").unwrap();
+        assert_eq!(runtime.pipeline_config().settle_ms, 500);
+
+        runtime.apply_profile(&slug).unwrap();
+        assert_eq!(runtime.pipeline_config().settle_ms, 0);
+    }
+
+    #[test]
+    fn switching_to_a_profile_with_a_different_style_reloads_translation() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.controller.create_profile("Game B").unwrap();
+        runtime
+            .controller
+            .update(|config| config.general.translation_style = TranslationStyle::Military)
+            .unwrap();
+        assert!(runtime.translation.is_some());
+
+        runtime.apply_profile("default").unwrap();
+
+        assert_eq!(
+            runtime.pipeline_config().translation_style,
+            TranslationStyle::Neutral
+        );
+        assert!(
+            runtime.translation.is_none(),
+            "a profile switch that changes the style must reload the translation client"
+        );
+    }
+
+    #[test]
+    fn a_style_change_reloads_translation_and_reaches_pipeline_config() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert_eq!(
+            runtime.pipeline_config().translation_style,
+            TranslationStyle::Neutral
+        );
+        assert!(runtime.translation.is_some());
+
+        // Simulate the settings window writing the profile while the runtime
+        // still holds the previous in-memory configuration.
+        let path = runtime.controller.path().to_path_buf();
+        let mut external = SettingsController::load(&path);
+        external
+            .update(|config| config.general.translation_style = TranslationStyle::Military)
+            .unwrap();
+
+        runtime.on_settings_changed();
+
+        assert_eq!(
+            runtime.pipeline_config().translation_style,
+            TranslationStyle::Military
+        );
+        assert!(
+            runtime.translation.is_none(),
+            "a style change is part of the prompt and must reload the translation client"
+        );
+    }
+}

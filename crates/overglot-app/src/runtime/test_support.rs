@@ -1,0 +1,220 @@
+//! Shared fixtures for the runtime's unit tests. `cfg(test)`-only.
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use async_trait::async_trait;
+use overglot_capture::mapping::{GeometryMapping, calibrate};
+use overglot_core::{
+    CaptureInfo, Frame, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayRequest,
+    PanelContent, RedactionRegistry, TranslationError, TranslationRequest, Translator,
+};
+use overglot_overlay::picker::{PickerError, PickerOutcome};
+use overglot_settings::SettingsController;
+use std::sync::atomic::Ordering;
+
+use super::Runtime;
+use crate::region_picker::ActivePicker;
+use crate::translation_service::TranslationService;
+
+pub(super) type ShownPanels = Arc<Mutex<Vec<PanelContent>>>;
+pub(super) type HideCount = Arc<Mutex<usize>>;
+pub(super) type OverlayEvents = Arc<Mutex<VecDeque<OverlayEvent>>>;
+pub(super) type OverlayCreates = Arc<Mutex<usize>>;
+pub(super) type OverlayPollGate = Arc<Mutex<usize>>;
+
+pub(super) struct FakeOverlay {
+    shown: ShownPanels,
+    hides: HideCount,
+    events: OverlayEvents,
+    poll_gate: OverlayPollGate,
+}
+
+impl OverlayHandle for FakeOverlay {
+    fn show(&mut self, panel: &PanelContent) -> Result<(), OverlayError> {
+        self.shown.lock().unwrap().push(panel.clone());
+        Ok(())
+    }
+
+    fn hide(&mut self) -> Result<(), OverlayError> {
+        *self.hides.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    fn destroy(&mut self) {
+        *self.hides.lock().unwrap() += 1;
+    }
+
+    fn poll_event(&mut self) -> Option<OverlayEvent> {
+        let mut gate = self.poll_gate.lock().unwrap();
+        if *gate > 0 {
+            *gate -= 1;
+            return None;
+        }
+        drop(gate);
+        self.events.lock().unwrap().pop_front()
+    }
+}
+
+pub(super) struct FakeOverlayBackend {
+    shown: ShownPanels,
+    hides: HideCount,
+    events: OverlayEvents,
+    poll_gate: OverlayPollGate,
+    creates: OverlayCreates,
+}
+
+impl OverlayBackend for FakeOverlayBackend {
+    fn name(&self) -> &'static str {
+        "fake-overlay"
+    }
+
+    fn create(&mut self, _request: OverlayRequest) -> Result<Box<dyn OverlayHandle>, OverlayError> {
+        *self.creates.lock().unwrap() += 1;
+        Ok(Box::new(FakeOverlay {
+            shown: Arc::clone(&self.shown),
+            hides: Arc::clone(&self.hides),
+            events: Arc::clone(&self.events),
+            poll_gate: Arc::clone(&self.poll_gate),
+        }))
+    }
+}
+
+pub(super) struct FakeCapture {
+    info: CaptureInfo,
+}
+
+impl overglot_core::FrameSource for FakeCapture {
+    fn info(&self) -> &CaptureInfo {
+        &self.info
+    }
+
+    fn latest(&mut self) -> Option<Frame> {
+        None
+    }
+
+    fn is_ended(&self) -> bool {
+        false
+    }
+}
+
+pub(super) fn fake_capture(output: &str) -> Box<dyn overglot_core::FrameSource> {
+    Box::new(FakeCapture {
+        info: CaptureInfo::new(2560, 1440, Some(output.into()), None),
+    })
+}
+
+pub(super) fn set_capture(runtime: &mut Runtime, output: &str) {
+    runtime.capture = Some(fake_capture(output));
+    runtime.capture_info = Some(CaptureInfo::new(2560, 1440, Some(output.into()), None));
+    runtime.capture_output = Some(output.into());
+}
+
+pub(super) fn set_grant(runtime: &mut Runtime, token: &str) {
+    runtime
+        .controller
+        .set_restore_token(Some(overglot_core::SecretString::new(token)))
+        .unwrap();
+    runtime.capture_granted.store(true, Ordering::SeqCst);
+}
+
+pub(super) struct FakeTranslator;
+
+pub(super) struct FakePicker {
+    result: Option<Result<PickerOutcome, PickerError>>,
+    cancelled: bool,
+}
+
+impl ActivePicker for FakePicker {
+    fn try_result(&mut self) -> Option<Result<PickerOutcome, PickerError>> {
+        self.result.take()
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+}
+
+pub(super) fn fake_picker(
+    result: Option<Result<PickerOutcome, PickerError>>,
+) -> Box<dyn ActivePicker> {
+    Box::new(FakePicker {
+        result,
+        cancelled: false,
+    })
+}
+
+#[async_trait]
+impl Translator for FakeTranslator {
+    fn name(&self) -> &str {
+        "fake"
+    }
+
+    async fn translate(&self, request: &TranslationRequest) -> Result<String, TranslationError> {
+        Ok(format!("переведено {}", request.source_text()))
+    }
+}
+
+pub(super) fn frame(seed: u8) -> Frame {
+    let mut bytes = vec![seed; 20 * 20 * 4];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        if index % 4 == 3 {
+            *byte = 255;
+        }
+    }
+    Frame::new(1, 1, 20, 20, bytes).unwrap()
+}
+
+pub(super) fn test_runtime_with_overlay() -> (
+    Runtime,
+    ShownPanels,
+    HideCount,
+    OverlayEvents,
+    OverlayCreates,
+    OverlayPollGate,
+) {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir()
+        .join(format!("overglot-runtime-test-{nonce}"))
+        .join("config.toml");
+    let controller = SettingsController::load(path);
+    let mut runtime = Runtime::new(controller, RedactionRegistry::default());
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let hides = Arc::new(Mutex::new(0));
+    let events = Arc::new(Mutex::new(VecDeque::new()));
+    let creates = Arc::new(Mutex::new(0));
+    let poll_gate = Arc::new(Mutex::new(0));
+    runtime.overlay = Some(Box::new(FakeOverlay {
+        shown: shown.clone(),
+        hides: hides.clone(),
+        events: events.clone(),
+        poll_gate: poll_gate.clone(),
+    }));
+    runtime.overlay_backend = Box::new(FakeOverlayBackend {
+        shown: shown.clone(),
+        hides: hides.clone(),
+        events: events.clone(),
+        poll_gate: poll_gate.clone(),
+        creates: creates.clone(),
+    });
+    runtime.translation =
+        Some(TranslationService::new(Arc::new(FakeTranslator), 2).expect("translation service"));
+    (runtime, shown, hides, events, creates, poll_gate)
+}
+
+pub(super) fn test_runtime() -> (Runtime, ShownPanels, HideCount) {
+    let (runtime, shown, hides, _, _, _) = test_runtime_with_overlay();
+    (runtime, shown, hides)
+}
+
+pub(super) fn test_mapping() -> GeometryMapping {
+    let info = CaptureInfo::new(2560, 1440, Some("HDMI-A-1".into()), None);
+    let output = overglot_core::OutputInfo::new("HDMI-A-1", 2560, 1440, 1.0).unwrap();
+    calibrate(&info, &[output], None, None).unwrap()
+}
