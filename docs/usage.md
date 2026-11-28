@@ -270,6 +270,9 @@ distinguished by the filter; move the region away from it.
   The pipeline hides the old translation rather than showing a blank box.
 - Check `RUST_LOG=debug overglot` for the pipeline stage that failed. Secrets
   are redacted from log output.
+- `OVERGLOT_NO_SETTINGS=1` is a developer switch: it stops the runtime from
+  auto-opening the settings window when setup is incomplete. Use it for
+  headless runs and scripted smoke tests where no window can open.
 
 ### The overlay is not visible
 
