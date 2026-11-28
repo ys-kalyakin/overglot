@@ -7,7 +7,9 @@ use overglot_core::{
     PlaceholderMode, Region, Stage, StatusEvent, TranslationError, TranslationStyle,
 };
 use overglot_overlay::layout::{PanelLayout, render_panel};
-use overglot_translation::cache::{CacheKey, PersistentCacheConfig, TranslationCache};
+use overglot_translation::cache::{
+    CacheKey, FuzzyLookupConfig, PersistentCacheConfig, TranslationCache,
+};
 
 fn config() -> PipelineConfig {
     PipelineConfig {
@@ -1221,6 +1223,80 @@ fn a_repeated_line_is_served_from_disk_after_reopening_the_pipeline() {
     assert_eq!(h.pipeline.diagnostics().disk_cache_hits, 1);
 }
 
+#[test]
+fn a_near_duplicate_line_is_served_fuzzily_in_a_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("translations.redb");
+    let base = "今日はとても良い天気なので公園で弁当を食べることにしました";
+    let near = "今日はとても良い天気なので公園で巾当を食べることにしました";
+    let cache_config = PersistentCacheConfig {
+        hot_capacity: 4,
+        max_entries: 100,
+    };
+
+    {
+        let mut h = Harness::with_cache(
+            config(),
+            TranslationCache::open(&path, cache_config)
+                .with_fuzzy_lookup(FuzzyLookupConfig::default()),
+        );
+        h.frame(0);
+        h.text(base);
+        let actions = h.tick(500);
+        assert_eq!(translate_actions(&actions), 1);
+        let tag = h.last_tag();
+        h.translation_ok(tag, "Привет");
+    }
+
+    let mut h = Harness::with_cache(
+        config(),
+        TranslationCache::open(&path, cache_config).with_fuzzy_lookup(FuzzyLookupConfig::default()),
+    );
+    h.frame(0);
+    h.text(near);
+    let actions = h.tick(500);
+    assert_eq!(
+        translate_actions(&actions),
+        0,
+        "the near-duplicate is served without a provider request"
+    );
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Привет".to_owned()])
+    );
+    assert_eq!(h.pipeline.diagnostics().cache_hits, 1);
+    assert_eq!(h.pipeline.diagnostics().fuzzy_cache_hits, 1);
+    assert_eq!(h.pipeline.diagnostics().fuzzy_cache_misses, 0);
+    assert!(
+        h.pipeline
+            .diagnostics()
+            .last_fuzzy_similarity
+            .unwrap_or(0.0)
+            >= 0.85
+    );
+
+    // An unrelated line passes the guards but finds nothing: a counted miss
+    // that goes to the provider.
+    let actions = {
+        h.frame(1);
+        h.text("駅の馬はみな疲れてしまって進めなかったので歩いて帰りました");
+        h.tick(500)
+    };
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.pipeline.diagnostics().fuzzy_cache_misses, 1);
+    assert_eq!(h.pipeline.diagnostics().fuzzy_cache_hits, 1);
+
+    // A short line never enters the similarity layer: neither counted.
+    let actions = {
+        h.frame(2);
+        h.text("こんにちは");
+        h.tick(500)
+    };
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.pipeline.diagnostics().fuzzy_cache_misses, 1);
+    assert_eq!(h.pipeline.diagnostics().fuzzy_cache_hits, 1);
+}
+
 fn synthetic_key(index: usize) -> CacheKey {
     CacheKey {
         normalized_text: format!("synthetic {index}"),
@@ -1231,6 +1307,7 @@ fn synthetic_key(index: usize) -> CacheKey {
         prompt_fingerprint: format!("synthetic-fingerprint-{index}"),
         prompt_options: "3:20".into(),
         game_notes: String::new(),
+        prompt_identity: 0,
     }
 }
 

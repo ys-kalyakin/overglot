@@ -142,6 +142,35 @@ its exact context matches. Persistence therefore targets repeats within the
 same dialogue situation and repeats across application restarts, not
 context-free phrase matching.
 
+### Similarity lookup
+
+OCR re-recognizes the same subtitle line with small character-level variations
+across sessions, profile switches, and scene re-entries. When an exact lookup
+misses and the recognized text is long enough, the cache additionally performs
+a similarity lookup over the cached source texts of the *same translation
+context* and can serve the cached translation without a provider request.
+
+- The similarity is the containment of the recognized text's character
+  trigrams in the cached text's: the share of the recognized text's distinct
+  trigrams that the cached text also contains. A match requires a containment
+  of at least **0.85** (configurable with the cache's fuzzy lookup settings).
+- Guards keep short and repetitive texts exact-only: a recognized text below
+  **20** characters or with fewer than **10** distinct trigrams is never
+  matched fuzzily, and such lookups are not counted as similarity misses.
+- Only the source-text match is relaxed. Every context component — provider
+  endpoint, model, languages, the prompt configuration (style and context
+  options), and game notes — must be identical; the per-request context lines
+  and the source text itself are the only parts similarity ignores. Entries
+  from another context are structurally unreachable for a fuzzy lookup.
+- Exact hits always win: the similarity layer runs only after an exact miss.
+- A similarity hit is fetched through the exact path, so it is promoted into
+  the hot layer and its recency refreshed like any direct hit. When the fetch
+  reaches the store it also increments `disk_cache_hits`.
+- The similarity index is a pure in-memory accelerator over the cache's own
+  entries: entries are indexed when stored, unindexed when evicted or cleared,
+  and rebuilt from the persistent store at startup. It can never block startup
+  or translating — exact matching is unaffected if it is unavailable.
+
 ### Persistent store
 
 The store lives at `$XDG_CACHE_HOME/overglot/translations.redb`, falling
@@ -171,6 +200,10 @@ a recency timestamp and the stored key.
   partially written entry is ever visible.
 - A cache hit from the store increments both `cache_hits` and the
   `disk_cache_hits` diagnostic. A hot-layer hit increments only `cache_hits`.
+- A similarity hit increments `fuzzy_cache_hits` and sets
+  `last_fuzzy_similarity` to the containment score of that match. An exact
+  miss that passes the guards but finds nothing increments
+  `fuzzy_cache_misses`. Exact hits change neither fuzzy counter.
 
 ### Invalidation and late results
 

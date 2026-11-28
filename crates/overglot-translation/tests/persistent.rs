@@ -23,6 +23,7 @@ fn key(text: &str) -> CacheKey {
         prompt_fingerprint: format!("fingerprint-{text}"),
         prompt_options: "3:20".into(),
         game_notes: String::new(),
+        prompt_identity: 0,
     }
 }
 
@@ -437,4 +438,90 @@ fn a_store_file_named_like_the_journal_is_never_self_migrated() {
     let mut reopened = TranslationCache::open(&path, config());
     assert_eq!(reopened.lookup_at(&key("hello"), 20), Some("Привет"));
     assert!(path.exists());
+}
+
+fn scenario_line(n: usize) -> String {
+    format!("これは{n}番目のとても長い台詞です。物語は静かに進んでいきます")
+}
+
+fn near_line(n: usize) -> String {
+    let mut line = scenario_line(n);
+    // Replace the final character with a near-identical one, the way an OCR
+    // misread would.
+    let last = line.chars().last().expect("the line is not empty");
+    let start = line.len() - last.len_utf8();
+    line.replace_range(start.., "さ");
+    line
+}
+
+#[test]
+fn a_near_duplicate_of_a_pre_restart_entry_is_served_fuzzily() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cache_path(dir.path());
+    let stored = key(&scenario_line(1));
+
+    {
+        let mut cache =
+            TranslationCache::open(&path, config()).with_fuzzy_lookup(Default::default());
+        cache.store_at(stored.clone(), "Привет".into(), 10);
+    }
+
+    let mut reopened =
+        TranslationCache::open(&path, config()).with_fuzzy_lookup(Default::default());
+    let query = key(&near_line(1));
+    assert_eq!(reopened.lookup_at(&query, 20), Some("Привет"));
+    assert_eq!(reopened.fuzzy_hits(), 1);
+    assert_eq!(
+        reopened.disk_hits(),
+        1,
+        "the fuzzy fetch came from the store"
+    );
+}
+
+#[test]
+fn pruned_entries_stop_matching_fuzzily() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cache_path(dir.path());
+    let config = PersistentCacheConfig {
+        hot_capacity: 2,
+        max_entries: 5,
+    };
+
+    {
+        let mut cache = TranslationCache::open(&path, config).with_fuzzy_lookup(Default::default());
+        for n in 1..=7u64 {
+            cache.store_at(
+                key(&scenario_line(n as usize)),
+                format!("Перевод{n}"),
+                n * 10,
+            );
+        }
+    }
+
+    let mut reopened = TranslationCache::open(&path, config).with_fuzzy_lookup(Default::default());
+    // The two oldest entries were pruned from the store.
+    assert!(reopened.lookup_at(&key(&scenario_line(1)), 100).is_none());
+    assert!(reopened.lookup_at(&key(&scenario_line(2)), 100).is_none());
+    // A survivor stays fuzzily reachable; a pruned one does not.
+    assert_eq!(
+        reopened.lookup_at(&key(&near_line(4)), 110),
+        Some("Перевод4")
+    );
+    assert!(reopened.lookup_at(&key(&near_line(1)), 120).is_none());
+    assert_eq!(reopened.fuzzy_hits(), 1);
+}
+
+#[test]
+fn an_unusable_store_file_does_not_block_fuzzy_lookups() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cache_path(dir.path());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"this is not a redb database").unwrap();
+
+    let mut cache = TranslationCache::open(&path, config()).with_fuzzy_lookup(Default::default());
+    let stored = key(&scenario_line(1));
+    cache.store_at(stored.clone(), "Привет".into(), 10);
+
+    assert_eq!(cache.lookup_at(&key(&near_line(1)), 20), Some("Привет"));
+    assert_eq!(cache.fuzzy_hits(), 1);
 }

@@ -1,7 +1,9 @@
 use overglot_core::{
     ContextLine, Language, TranslationContext, TranslationRequest, TranslationStyle,
 };
-use overglot_translation::cache::{CacheKey, PersistentCacheConfig, TranslationCache, cache_key};
+use overglot_translation::cache::{
+    CacheKey, FuzzyLookupConfig, PersistentCacheConfig, TranslationCache, cache_key,
+};
 use overglot_translation::prompt::PromptBuilder;
 
 fn request(
@@ -204,4 +206,156 @@ fn capacity_evicts_the_oldest_entry() {
     assert!(cache.lookup(&first).is_none());
     assert_eq!(cache.lookup(&second), Some("2"));
     assert_eq!(cache.lookup(&third), Some("3"));
+}
+
+const BASE_LINE: &str = "今日はとても良い天気なので公園で弁当を食べることにしました";
+const NEAR_LINE: &str = "今日はとても良い天気なので公園で巾当を食べることにしました";
+const UNRELATED_LINE: &str = "駅の馬はみな疲れてしまって進めなかったので歩いて帰りました";
+
+fn fuzzy_cache(capacity: usize) -> TranslationCache {
+    TranslationCache::new(capacity).with_fuzzy_lookup(FuzzyLookupConfig::default())
+}
+
+#[test]
+fn a_near_duplicate_is_served_by_the_similarity_layer() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = fuzzy_cache(16);
+    let stored = key(&request(BASE_LINE, vec![], "", "ru"), &prompt);
+    let query = key(&request(NEAR_LINE, vec![], "", "ru"), &prompt);
+    cache.store(stored, "Привет".into());
+
+    let hit = cache.lookup(&query).map(str::to_owned);
+    assert_eq!(hit.as_deref(), Some("Привет"));
+    assert_eq!(cache.fuzzy_hits(), 1);
+    assert_eq!(cache.fuzzy_misses(), 0);
+    assert!(cache.last_fuzzy_similarity().unwrap_or(0.0) >= 0.85);
+}
+
+#[test]
+fn exact_hits_win_and_do_not_touch_the_similarity_counters() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = fuzzy_cache(16);
+    cache.store(
+        key(&request(BASE_LINE, vec![], "", "ru"), &prompt),
+        "Привет".into(),
+    );
+
+    assert_eq!(
+        cache.lookup(&key(&request(BASE_LINE, vec![], "", "ru"), &prompt)),
+        Some("Привет")
+    );
+    assert_eq!(cache.fuzzy_hits(), 0);
+    assert_eq!(cache.fuzzy_misses(), 0);
+    assert_eq!(cache.last_fuzzy_similarity(), None);
+}
+
+#[test]
+fn a_fuzzy_miss_is_counted_but_a_guarded_text_is_not() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = fuzzy_cache(16);
+    cache.store(
+        key(&request(BASE_LINE, vec![], "", "ru"), &prompt),
+        "Привет".into(),
+    );
+
+    // Long enough to be scanned, nothing reaches the threshold.
+    assert!(
+        cache
+            .lookup(&key(&request(UNRELATED_LINE, vec![], "", "ru"), &prompt))
+            .is_none()
+    );
+    assert_eq!(cache.fuzzy_misses(), 1);
+    assert_eq!(cache.fuzzy_hits(), 0);
+
+    // Too short for the similarity layer: not a miss.
+    assert!(
+        cache
+            .lookup(&key(&request("こんにちは", vec![], "", "ru"), &prompt))
+            .is_none()
+    );
+    assert_eq!(cache.fuzzy_misses(), 1);
+}
+
+#[test]
+fn similarity_never_crosses_translation_contexts() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = fuzzy_cache(16);
+    cache.store(
+        key(&request(BASE_LINE, vec![], "", "ru"), &prompt),
+        "Привет".into(),
+    );
+
+    // Identical text, but the game notes differ, so the context differs.
+    assert!(
+        cache
+            .lookup(&key(
+                &request(BASE_LINE, vec![], "other notes", "ru"),
+                &prompt
+            ))
+            .is_none()
+    );
+    assert_eq!(cache.fuzzy_hits(), 0);
+    assert_eq!(cache.fuzzy_misses(), 1);
+}
+
+#[test]
+fn without_the_fuzzy_config_the_cache_stays_exact_only() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = TranslationCache::new(16);
+    cache.store(
+        key(&request(BASE_LINE, vec![], "", "ru"), &prompt),
+        "Привет".into(),
+    );
+
+    assert_eq!(
+        cache.lookup(&key(&request(NEAR_LINE, vec![], "", "ru"), &prompt)),
+        None
+    );
+    assert_eq!(cache.fuzzy_hits(), 0);
+    assert_eq!(cache.fuzzy_misses(), 0);
+}
+
+#[test]
+fn clear_removes_similarity_discoverability() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = fuzzy_cache(16);
+    cache.store(
+        key(&request(BASE_LINE, vec![], "", "ru"), &prompt),
+        "Привет".into(),
+    );
+    cache.clear();
+
+    assert!(
+        cache
+            .lookup(&key(&request(NEAR_LINE, vec![], "", "ru"), &prompt))
+            .is_none()
+    );
+    assert_eq!(cache.fuzzy_hits(), 0);
+}
+
+#[test]
+fn cache_keys_written_before_the_prompt_identity_still_load() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let key = key(&request(BASE_LINE, vec![], "", "ru"), &prompt);
+
+    let mut value = serde_json::to_value(&key).expect("cache key serializes");
+    assert!(
+        value
+            .as_object_mut()
+            .expect("the key serializes to an object")
+            .remove("prompt_identity")
+            .is_some()
+    );
+    let restored: CacheKey = serde_json::from_value(value).expect("old records deserialize");
+    assert_eq!(restored, key, "the prompt identity is not part of equality");
+    assert_eq!(restored.fingerprint(), key.fingerprint());
+    assert_ne!(
+        restored.context_fingerprint(),
+        CacheKey {
+            prompt_identity: key.prompt_identity + 1,
+            ..restored.clone()
+        }
+        .context_fingerprint(),
+        "the prompt identity is part of the context"
+    );
 }

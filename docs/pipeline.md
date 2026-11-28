@@ -276,7 +276,8 @@ not block others.
 - `frames_seen`, `frames_skipped_unchanged`, `frames_skipped_paused`;
 - `ocr_runs`, `ocr_errors`, `last_ocr_ms`;
 - `translation_requests`, `translation_errors`, `last_translation_ms`;
-- `cache_hits`, `disk_cache_hits`, `late_results`, `no_text`;
+- `cache_hits`, `disk_cache_hits`, `fuzzy_cache_hits`, `fuzzy_cache_misses`,
+  `last_fuzzy_similarity`, `late_results`, `no_text`;
 - `lines_recognized`, `transient_lines_dropped`, `duplicate_lines_suppressed`,
   `short_text_ignored`, `truncated_variants_suppressed`, `lines_translated`,
   `lines_displayed`;

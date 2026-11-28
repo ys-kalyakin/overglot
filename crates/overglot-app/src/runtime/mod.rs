@@ -20,7 +20,9 @@ use overglot_settings::{
     ControlCommand, ControlReply, ControlServer, SettingsController, SetupFacts,
     default_translation_cache_path, resolve_credential,
 };
-use overglot_translation::cache::{DEFAULT_HOT_CAPACITY, PersistentCacheConfig, TranslationCache};
+use overglot_translation::cache::{
+    DEFAULT_HOT_CAPACITY, FuzzyLookupConfig, PersistentCacheConfig, TranslationCache,
+};
 use tracing::{debug, error, info, warn};
 
 use crate::ocr_service::OcrService;
@@ -394,7 +396,8 @@ impl Runtime {
         let config = self.pipeline_config();
         let cache = match default_translation_cache_path() {
             Some(path) => {
-                let cache = TranslationCache::open(&path, PersistentCacheConfig::default());
+                let cache = TranslationCache::open(&path, PersistentCacheConfig::default())
+                    .with_fuzzy_lookup(FuzzyLookupConfig::default());
                 if let Some(error) = cache.persistence_error() {
                     warn!(%error, "translation cache persistence is degraded");
                 }
@@ -403,6 +406,7 @@ impl Runtime {
             None => {
                 warn!("no XDG cache directory: translation cache will not persist");
                 TranslationCache::new(DEFAULT_HOT_CAPACITY)
+                    .with_fuzzy_lookup(FuzzyLookupConfig::default())
             }
         };
         let mut pipeline = Pipeline::with_cache(config, cache);

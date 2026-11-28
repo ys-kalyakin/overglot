@@ -159,7 +159,7 @@ pub enum PipelineEvent {
     },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Diagnostics {
     pub frames_seen: u64,
     pub frames_skipped_unchanged: u64,
@@ -175,6 +175,9 @@ pub struct Diagnostics {
     pub translation_stream_failures: u64,
     pub cache_hits: u64,
     pub disk_cache_hits: u64,
+    pub fuzzy_cache_hits: u64,
+    pub fuzzy_cache_misses: u64,
+    pub last_fuzzy_similarity: Option<f32>,
     pub late_results: u64,
     pub no_text: u64,
     pub last_skip_reason: Option<&'static str>,
@@ -854,16 +857,29 @@ impl Pipeline {
             &self.prompt,
         );
         let disk_hits_before = self.cache.disk_hits();
+        let fuzzy_hits_before = self.cache.fuzzy_hits();
         if let Some(cached) = self.cache.lookup(&key).map(str::to_owned) {
             if self.cache.disk_hits() > disk_hits_before {
                 self.diagnostics.disk_cache_hits += 1;
             }
             self.diagnostics.cache_hits += 1;
+            self.record_fuzzy_hit(fuzzy_hits_before);
             self.fill_line(seq, revision, cached, now_ms, actions);
             return;
         }
         self.translation_queue.push_back((seq, revision));
         self.pump_translations(now_ms, actions);
+    }
+
+    /// Copies the fuzzy-hit delta into the diagnostics after a served lookup.
+    /// Misses are counted only where a miss dispatches to the provider
+    /// (`pump_translations`): a miss here is immediately retried there, so
+    /// counting both would double the counter.
+    fn record_fuzzy_hit(&mut self, fuzzy_hits_before: u64) {
+        if self.cache.fuzzy_hits() > fuzzy_hits_before {
+            self.diagnostics.fuzzy_cache_hits += 1;
+            self.diagnostics.last_fuzzy_similarity = self.cache.last_fuzzy_similarity();
+        }
     }
 
     fn pump_translations(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
@@ -903,13 +919,19 @@ impl Pipeline {
                 &self.prompt,
             );
             let disk_hits_before = self.cache.disk_hits();
+            let fuzzy_hits_before = self.cache.fuzzy_hits();
+            let fuzzy_misses_before = self.cache.fuzzy_misses();
             if let Some(cached) = self.cache.lookup(&key).map(str::to_owned) {
                 if self.cache.disk_hits() > disk_hits_before {
                     self.diagnostics.disk_cache_hits += 1;
                 }
                 self.diagnostics.cache_hits += 1;
+                self.record_fuzzy_hit(fuzzy_hits_before);
                 self.fill_line(seq, revision, cached, now_ms, actions);
                 continue;
+            }
+            if self.cache.fuzzy_misses() > fuzzy_misses_before {
+                self.diagnostics.fuzzy_cache_misses += 1;
             }
             self.diagnostics.translation_requests += 1;
             self.pending_requests

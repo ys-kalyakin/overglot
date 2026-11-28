@@ -144,10 +144,26 @@ impl PersistentStore {
         self.inner.as_mut()?.lookup(key, now_ms)
     }
 
-    pub(crate) fn store(&mut self, key: &CacheKey, translation: &str, now_ms: u64) -> bool {
-        self.inner
-            .as_mut()
-            .is_some_and(|inner| inner.store(key, translation, now_ms))
+    /// Stores an entry and reports the fingerprints pruned by this write, if
+    /// the store went over its limit.
+    pub(crate) fn store(
+        &mut self,
+        key: &CacheKey,
+        translation: &str,
+        now_ms: u64,
+    ) -> (bool, Vec<[u8; 32]>) {
+        match &mut self.inner {
+            Some(inner) => inner.store(key, translation, now_ms),
+            None => (false, Vec::new()),
+        }
+    }
+
+    /// Hands every live entry to `visit` once. Used by the cache to rebuild
+    /// its similarity index at open.
+    pub(crate) fn for_each_entry(&self, visit: &mut impl FnMut(&CacheKey)) {
+        if let Some(inner) = &self.inner {
+            inner.for_each_entry(visit);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -220,7 +236,7 @@ impl StoreInner {
         }
 
         store.load_recency();
-        store.prune_if_needed();
+        let _ = store.prune_if_needed();
         Ok(store)
     }
 
@@ -246,15 +262,15 @@ impl StoreInner {
         Some(record.translation)
     }
 
-    fn store(&mut self, key: &CacheKey, translation: &str, now_ms: u64) -> bool {
+    fn store(&mut self, key: &CacheKey, translation: &str, now_ms: u64) -> (bool, Vec<[u8; 32]>) {
         let fingerprint = key.fingerprint();
         if let Err(error) = self.write_value(&fingerprint, key, translation, now_ms) {
             self.note_error(format!("could not write to the translation cache: {error}"));
-            return false;
+            return (false, Vec::new());
         }
         self.recency.insert(fingerprint, now_ms);
-        self.prune_if_needed();
-        true
+        let evicted = self.prune_if_needed();
+        (true, evicted)
     }
 
     fn write_value(
@@ -307,9 +323,13 @@ impl StoreInner {
         transaction.commit().map_err(|error| error.to_string())
     }
 
-    fn prune_if_needed(&mut self) {
+    /// Evicts the least recently used entries over the limit and returns
+    /// their fingerprints. On a write failure the eviction is aborted so the
+    /// in-memory recency map stays consistent with the store, and no victims
+    /// are reported.
+    fn prune_if_needed(&mut self) -> Vec<[u8; 32]> {
         if self.recency.len() <= self.config.max_entries {
-            return;
+            return Vec::new();
         }
         let mut entries: Vec<([u8; 32], u64)> = self
             .recency
@@ -326,11 +346,12 @@ impl StoreInner {
 
         if let Err(error) = self.remove_entries(&victims) {
             self.note_error(format!("could not prune the translation cache: {error}"));
-            return;
+            return Vec::new();
         }
         for fingerprint in &victims {
             self.recency.remove(fingerprint);
         }
+        victims
     }
 
     fn remove_entries(&self, victims: &[[u8; 32]]) -> Result<(), String> {
@@ -458,6 +479,25 @@ impl StoreInner {
             return 0;
         };
         table.stats().map(|stats| stats.stored_bytes()).unwrap_or(0)
+    }
+
+    /// Hands every live, decodable entry to `visit`. Read errors and undecodable
+    /// records are skipped: the rebuild is best-effort.
+    fn for_each_entry(&self, visit: &mut impl FnMut(&CacheKey)) {
+        let Ok(read_txn) = self.db.begin_read() else {
+            return;
+        };
+        let Ok(table) = read_txn.open_table(TABLE) else {
+            return;
+        };
+        let Ok(iter) = table.iter() else {
+            return;
+        };
+        for item in iter.flatten() {
+            if let Some((_, record)) = decode_value(item.1.value()) {
+                visit(&record.key);
+            }
+        }
     }
 
     fn note_error(&mut self, message: String) {
@@ -616,6 +656,7 @@ mod tests {
             prompt_fingerprint: "abc".into(),
             prompt_options: "3:20".into(),
             game_notes: String::new(),
+            prompt_identity: 0,
         }
     }
 
