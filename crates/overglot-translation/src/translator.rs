@@ -1,10 +1,44 @@
 use async_trait::async_trait;
 use overglot_core::{
-    Language, TranslationDeltaSink, TranslationError, TranslationRequest, Translator,
+    EngineKind, TranslationDeltaSink, TranslationError, TranslationRequest, Translator,
 };
 
 use crate::client::OpenAiClient;
+use crate::engine::infer_source_language;
 use crate::prompt::PromptBuilder;
+
+/// A placeholder for an enabled fallback engine that could not be constructed
+/// (a missing credential, an unusable address). It keeps the chain aligned
+/// with the configured engine order and fails every attempt with the original
+/// actionable error, so the request still falls through to the next engine.
+pub struct FailedEngine {
+    kind: EngineKind,
+    reason: String,
+}
+
+impl FailedEngine {
+    pub fn new(kind: EngineKind, reason: impl Into<String>) -> Self {
+        Self {
+            kind,
+            reason: reason.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Translator for FailedEngine {
+    fn name(&self) -> &str {
+        "failed"
+    }
+
+    fn kind(&self) -> EngineKind {
+        self.kind
+    }
+
+    async fn translate(&self, _request: &TranslationRequest) -> Result<String, TranslationError> {
+        Err(TranslationError::Provider(self.reason.clone()))
+    }
+}
 
 /// The pipeline-facing translator: builds the context prompt and calls the
 /// configured OpenAI-compatible client.
@@ -33,6 +67,14 @@ impl Translator for OpenAiTranslator {
         "openai"
     }
 
+    fn kind(&self) -> EngineKind {
+        EngineKind::OpenAi
+    }
+
+    fn streams(&self) -> bool {
+        self.client.streams()
+    }
+
     async fn translate(&self, request: &TranslationRequest) -> Result<String, TranslationError> {
         let source_language = infer_source_language(request.source_text());
         let messages = self.prompt.build_messages(request, source_language);
@@ -58,21 +100,5 @@ impl Translator for OpenAiTranslator {
                 .await
                 .map(|completion| completion.text)
         }
-    }
-}
-
-fn infer_source_language(text: &str) -> Language {
-    let has_japanese = text.chars().any(|character| {
-        matches!(character,
-            '\u{3040}'..='\u{30FF}'
-            | '\u{3400}'..='\u{4DBF}'
-            | '\u{4E00}'..='\u{9FFF}'
-            | '\u{F900}'..='\u{FAFF}'
-        )
-    });
-    if has_japanese {
-        Language::Ja
-    } else {
-        Language::En
     }
 }

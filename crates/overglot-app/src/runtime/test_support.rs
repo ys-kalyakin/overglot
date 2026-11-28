@@ -1,5 +1,7 @@
 //! Shared fixtures for the runtime's unit tests. `cfg(test)`-only.
 
+use std::time::Duration;
+
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -9,8 +11,9 @@ use std::{
 use async_trait::async_trait;
 use overglot_capture::mapping::{GeometryMapping, calibrate};
 use overglot_core::{
-    CaptureInfo, Frame, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayRequest,
-    PanelContent, RedactionRegistry, TranslationError, TranslationRequest, Translator,
+    CaptureInfo, EngineKind, Frame, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle,
+    OverlayRequest, PanelContent, RedactionRegistry, TranslationError, TranslationRequest,
+    Translator,
 };
 use overglot_overlay::picker::{PickerError, PickerOutcome};
 use overglot_settings::SettingsController;
@@ -153,6 +156,10 @@ impl Translator for FakeTranslator {
         "fake"
     }
 
+    fn kind(&self) -> EngineKind {
+        EngineKind::OpenAi
+    }
+
     async fn translate(&self, request: &TranslationRequest) -> Result<String, TranslationError> {
         Ok(format!("переведено {}", request.source_text()))
     }
@@ -203,8 +210,15 @@ pub(super) fn test_runtime_with_overlay() -> (
         poll_gate: poll_gate.clone(),
         creates: creates.clone(),
     });
-    runtime.translation =
-        Some(TranslationService::new(Arc::new(FakeTranslator), 2).expect("translation service"));
+    runtime.translation = Some(
+        TranslationService::new(
+            vec![Arc::new(FakeTranslator)],
+            None,
+            Duration::from_secs(10),
+            2,
+        )
+        .expect("translation service"),
+    );
     (runtime, shown, hides, events, creates, poll_gate)
 }
 

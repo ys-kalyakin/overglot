@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use overglot_core::Language;
+use overglot_core::{EngineKind, Language};
 use overglot_translation::cache::{CacheKey, PersistentCacheConfig, TranslationCache};
 
 fn config() -> PersistentCacheConfig {
@@ -24,6 +24,7 @@ fn key(text: &str) -> CacheKey {
         prompt_options: "3:20".into(),
         game_notes: String::new(),
         prompt_identity: 0,
+        engine: EngineKind::OpenAi,
     }
 }
 

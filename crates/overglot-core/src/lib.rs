@@ -36,8 +36,9 @@ pub use overlay::{
 pub use secret::{RedactingWriter, RedactionRegistry, SecretString};
 pub use status::{Stage, StatusEvent};
 pub use translation::{
-    ContextLine, TranslationContext, TranslationDeltaSink, TranslationError, TranslationRequest,
-    TranslationStyle, TranslationStyleError, Translator,
+    ContextLine, EngineKind, EngineKindError, LanguagePair, TranslationContext,
+    TranslationDeltaSink, TranslationError, TranslationRequest, TranslationStyle,
+    TranslationStyleError, Translator, infer_source_language,
 };
 
 /// The version reported by the application and its crates.

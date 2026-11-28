@@ -642,6 +642,8 @@ fn set_owner_only(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use overglot_core::EngineKind;
+
     use overglot_core::Language;
 
     use super::*;
@@ -657,6 +659,7 @@ mod tests {
             prompt_options: "3:20".into(),
             game_notes: String::new(),
             prompt_identity: 0,
+            engine: EngineKind::OpenAi,
         }
     }
 

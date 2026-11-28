@@ -694,3 +694,81 @@ The settings UI SHALL expose the global idle tuning in the Advanced section: the
 #### Scenario: Help explains the tradeoff
 - **WHEN** the tuning controls are displayed
 - **THEN** the UI explains that a higher unlock threshold and a longer minimum idle time make the lock harder to leave, while the ladder intervals control how quickly sampling slows down and recovers
+
+### Requirement: Capture permission state for the selected monitor
+The Capture page SHALL show whether capture permission applies to the selected game monitor, whether a new grant is needed after a monitor change, and whether a start is in progress. It SHALL surface a failed control request and SHALL NOT state that it is waiting for a system dialog when the request was not delivered.
+
+#### Scenario: Monitor change is saved
+- **WHEN** the user selects a different explicit game monitor
+- **THEN** the setting is saved, the permission chip changes to a needs-renewal state, and the page explains that capture must be granted again for the new monitor
+
+#### Scenario: Capture request is delivered
+- **WHEN** the user presses **Запросить захват** and the running instance accepts the request
+- **THEN** the page reports that capture is starting or waiting for the system dialog until the runtime reports success, an error, or a timeout
+
+#### Scenario: Runtime is unreachable
+- **WHEN** the settings window cannot deliver the capture request to the running instance
+- **THEN** the page shows a connection error and does not claim that a system dialog is pending
+
+#### Scenario: Grant is refreshed externally
+- **WHEN** the runtime stores or clears the capture grant while the settings window is open
+- **THEN** the permission state on the page is refreshed without requiring the window to be reopened
+
+#### Scenario: Same monitor already capturing
+- **WHEN** the user requests capture for a monitor that is already being captured
+- **THEN** the page reports that capture is already active on that monitor instead of waiting for a new dialog
+
+### Requirement: Capture permission setup follows the selected monitor
+The setup checklist SHALL mark capture permission incomplete when a monitor change clears the grant, and SHALL mark it complete again after a successful grant for the selected monitor. It SHALL NOT treat a grant for a different monitor as satisfying the selected monitor.
+
+#### Scenario: Monitor change reopens the setup item
+- **WHEN** the user selects a different game monitor and the previous grant is cleared
+- **THEN** the setup checklist shows capture permission as incomplete until a new grant succeeds
+
+#### Scenario: Successful regrant completes the item
+- **WHEN** the user grants capture for the selected monitor after a monitor change
+- **THEN** the setup checklist marks capture permission complete and the pipeline can start
+
+### Requirement: Bergamot package plan in settings
+
+The Translation page's Bergamot panel SHALL show the package plan for the selected language pair: a single direct package, or the pair of packages used for pivot translation. Download, repair, and remove SHALL apply to every package the plan needs, and the pair's availability SHALL reflect all required packages.
+
+#### Scenario: Download a pivot pair
+- **WHEN** the selected pair needs pivot translation and neither package is installed
+- **THEN** the download action installs both packages, showing progress, and the pair becomes available when both are ready
+
+#### Scenario: Missing leg is visible
+- **WHEN** one pivot package is ready and the other is missing or corrupt
+- **THEN** the panel marks the pair unavailable and names the package that still needs installation or repair
+
+#### Scenario: Remove disables the pair
+- **WHEN** the user removes a package the plan needs
+- **THEN** the pair becomes unavailable without restarting and the panel explains what is missing
+
+#### Scenario: Pair outside the catalog
+- **WHEN** no package or pivot plan exists for the selected pair
+- **THEN** the download action is unavailable and the panel explains that the pair is not published
+
+### Requirement: Bergamot engine download in settings
+
+The Bergamot panel SHALL show whether the prebuilt `translateLocally` engine is available and SHALL offer **Скачать движок** when the catalog has an artifact for the platform. The engine binary SHALL NOT be part of the distribution. When no artifact is catalogued or the download fails, the panel SHALL explain the manual route through `OVERGLOT_BERGAMOT_ENGINE`.
+
+#### Scenario: Download the engine from settings
+- **WHEN** the engine is missing and a release artifact is catalogued
+- **THEN** the panel offers the download, shows progress, verifies the archive and extracted binary, and reports success after the install
+
+#### Scenario: Checksum mismatch
+- **WHEN** the downloaded archive or extracted binary does not match the catalog
+- **THEN** the panel reports an actionable error, installs nothing, and keeps the download action available for a retry
+
+#### Scenario: Manual installation is explained
+- **WHEN** the engine is missing and no artifact is catalogued
+- **THEN** the panel explains where to place the binary or which environment variable to set, and does not offer a dead download action
+
+#### Scenario: Engine already installed
+- **WHEN** the engine is available at a resolved location
+- **THEN** the panel reports it as installed, shows the path, and does not offer the download
+
+#### Scenario: No bundled engine
+- **WHEN** the application is installed from its distribution package
+- **THEN** the engine binary is absent and the panel requires the download or a user-supplied path before Bergamot can translate

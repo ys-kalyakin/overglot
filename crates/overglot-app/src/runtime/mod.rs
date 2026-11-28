@@ -27,13 +27,14 @@ use tracing::{debug, error, info, warn};
 
 use crate::ocr_service::OcrService;
 use crate::pipeline::idle::IdleParams;
-use crate::pipeline::state::{Pipeline, PipelineConfig, PipelineEvent};
+use crate::pipeline::state::{EngineSlot, Pipeline, PipelineConfig, PipelineEvent};
 use crate::region_picker::{ActivePicker, SharedPickerUiState, new_picker_state};
 use crate::translation_service::TranslationService;
 use crate::tray::{TrayAction, TrayHandle, TrayStatus};
 
 mod capture;
 mod commands;
+pub mod engines;
 mod services;
 #[cfg(test)]
 mod test_support;
@@ -49,6 +50,7 @@ pub struct Runtime {
     controller: SettingsController,
     redactions: RedactionRegistry,
     manager: Option<ModelManager>,
+    bergamot_models: overglot_bergamot::BergamotModels,
     capture_granted: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     settings_child: Option<Child>,
@@ -84,6 +86,8 @@ pub struct Runtime {
     pipeline: Option<Pipeline>,
     pipeline_active: bool,
     models_ready: bool,
+    /// Reachability of local engines, refreshed on the publish cadence.
+    local_engines: engines::LocalEngineState,
     status: TrayStatus,
     last_tray_status: Option<TrayStatus>,
     started_at: Instant,
@@ -115,6 +119,9 @@ impl Runtime {
         {
             redactions.add_secret(credential.secret());
         }
+        if let Some(key) = controller.config().translation.deepl.api_key.as_ref() {
+            redactions.add_secret(key);
+        }
         if let Some(token) = &controller.config().capture.restore_token {
             redactions.add_secret(token);
         }
@@ -124,6 +131,9 @@ impl Runtime {
             controller,
             redactions,
             manager,
+            bergamot_models: overglot_bergamot::BergamotModels::with_default_registry(
+                overglot_bergamot::default_bergamot_root(),
+            ),
             capture_granted,
             paused: Arc::new(AtomicBool::new(false)),
             settings_child: None,
@@ -157,6 +167,7 @@ impl Runtime {
             pipeline: None,
             pipeline_active: false,
             models_ready,
+            local_engines: engines::LocalEngineState::default(),
             status: TrayStatus::Idle,
             last_tray_status: None,
             started_at: Instant::now(),
@@ -332,8 +343,7 @@ impl Runtime {
             capture_granted: self.capture_granted.load(Ordering::SeqCst),
             region_confirmed: config.setup.region_confirmed,
             languages_confirmed: config.setup.languages_confirmed,
-            credential_present: !config.translation.openai.api_key_required
-                || resolve_credential(config.translation.openai.api_key.as_ref()).is_some(),
+            credential_present: config.primary_engine_ready(),
             models_ready: self.models_ready,
         }
     }
@@ -446,8 +456,20 @@ impl Runtime {
             target_language: config.general.target_language.clone(),
             game_notes: config.general.game_notes.clone(),
             translation_style: config.general.translation_style,
-            provider: config.translation.openai.provider_id(),
-            model: config.translation.openai.model.clone(),
+            engines: config
+                .translation
+                .engines
+                .iter()
+                .map(|kind| EngineSlot {
+                    kind: *kind,
+                    identity: config.translation.engine_identity(*kind, "", "", None),
+                    model: config.translation.engine_model(*kind, None),
+                })
+                .collect(),
+            bergamot_packages: engines::bergamot_package_ids(
+                &self.bergamot_models,
+                config.general.target_language.trim(),
+            ),
             advance_mode: config.dialogue.advance_mode,
             min_visible_ms: config.dialogue.min_visible_ms,
             max_pending_lines: config.dialogue.max_pending_lines,
@@ -470,12 +492,26 @@ impl Runtime {
         }
     }
 
+    /// Rebuilds the local-engine reachability state from the active chain.
+    fn refresh_local_engines(&mut self) {
+        let config = self.controller.config();
+        self.local_engines = engines::local_engine_state(
+            &config.translation.engines,
+            &config.translation.ollama.host,
+            &self.bergamot_models,
+            config.general.target_language.trim(),
+        );
+    }
+
     fn on_settings_changed(&mut self) {
         let old = self.controller.config().clone();
         self.controller.reload();
         let new = self.controller.config().clone();
         if let Some(credential) = resolve_credential(new.translation.openai.api_key.as_ref()) {
             self.redactions.add_secret(credential.secret());
+        }
+        if let Some(key) = new.translation.deepl.api_key.as_ref() {
+            self.redactions.add_secret(key);
         }
         if let Some(token) = &new.capture.restore_token {
             self.redactions.add_secret(token);
@@ -496,6 +532,7 @@ impl Runtime {
             || old.ocr.min_chars != new.ocr.min_chars
             || old.ocr.threads != new.ocr.threads;
         let translation_changed = old.general.translation_style != new.general.translation_style
+            || old.translation.engines != new.translation.engines
             || old.translation.openai.base_url != new.translation.openai.base_url
             || old.translation.openai.preset != new.translation.openai.preset
             || old.translation.openai.model != new.translation.openai.model
@@ -505,7 +542,9 @@ impl Runtime {
             || old.translation.openai.stream != new.translation.openai.stream
             || old.translation.openai.extra_body != new.translation.openai.extra_body
             || old.translation.openai.api_key_required != new.translation.openai.api_key_required
-            || old.translation.openai.api_key != new.translation.openai.api_key;
+            || old.translation.openai.api_key != new.translation.openai.api_key
+            || old.translation.ollama != new.translation.ollama
+            || old.translation.deepl != new.translation.deepl;
         if old.translation.max_in_flight != new.translation.max_in_flight
             && let Some(translation) = &mut self.translation
         {
@@ -534,8 +573,7 @@ impl Runtime {
         if !translation_changed
             && self.translation.is_none()
             && self.translation_failed
-            && (!new.translation.openai.api_key_required
-                || resolve_credential(new.translation.openai.api_key.as_ref()).is_some())
+            && new.primary_engine_ready()
         {
             self.translation_failed = false;
         }
@@ -599,6 +637,17 @@ impl Runtime {
     }
 
     fn publish_status(&mut self) {
+        if self.last_diagnostics_log.elapsed() >= Duration::from_secs(2) {
+            self.refresh_local_engines();
+            let local = &self.local_engines;
+            if local.ollama.is_some() || !local.bergamot_plans.is_empty() {
+                debug!(
+                    ollama = ?local.ollama,
+                    bergamot = ?local.bergamot_plans,
+                    "local engine state"
+                );
+            }
+        }
         if self.last_diagnostics_log.elapsed() >= Duration::from_secs(2)
             && let Some(pipeline) = &self.pipeline
         {
@@ -608,6 +657,10 @@ impl Runtime {
                 recognized = diagnostics.lines_recognized,
                 translated = diagnostics.lines_translated,
                 displayed = diagnostics.lines_displayed,
+                served_by = ?diagnostics.served_by,
+                fallback_attempts = diagnostics.fallback_attempts,
+                fallback_served = diagnostics.fallback_served,
+                engine_failures = ?diagnostics.engine_failures,
                 queue = diagnostics.display_queue_depth,
                 drops = diagnostics.display_drops,
                 short = diagnostics.short_text_ignored,
@@ -880,6 +933,100 @@ mod tests {
             runtime.translation.is_none(),
             "a profile switch that changes the style must reload the translation client"
         );
+    }
+
+    #[test]
+    fn pipeline_config_builds_engine_slots_for_the_chain() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        let config = runtime.pipeline_config();
+        assert_eq!(config.engines.len(), 1);
+        assert_eq!(config.engines[0].kind, overglot_core::EngineKind::OpenAi);
+        assert_eq!(config.engines[0].identity, "deepseek");
+        assert_eq!(config.engines[0].model, "deepseek-flash");
+
+        runtime
+            .controller
+            .update(|config| {
+                config.translation.engines = vec![
+                    overglot_core::EngineKind::Ollama,
+                    overglot_core::EngineKind::Deepl,
+                    overglot_core::EngineKind::Google,
+                ];
+                config.translation.ollama.model = "qwen2.5:3b".into();
+            })
+            .unwrap();
+        let config = runtime.pipeline_config();
+        assert_eq!(
+            config.engines[0].identity,
+            "ollama:http://127.0.0.1:11434:qwen2.5:3b"
+        );
+        assert_eq!(config.engines[0].model, "qwen2.5:3b");
+        assert_eq!(config.engines[1].kind, overglot_core::EngineKind::Deepl);
+        assert_eq!(config.engines[1].identity, "deepl");
+        assert_eq!(config.engines[1].model, "");
+        assert_eq!(config.engines[2].identity, "google");
+    }
+
+    #[test]
+    fn switching_the_engine_chain_reloads_translation() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert!(runtime.translation.is_some());
+
+        // Simulate the settings window writing the chain while the runtime
+        // still holds the previous in-memory configuration.
+        let path = runtime.controller.path().to_path_buf();
+        let mut external = SettingsController::load(&path);
+        external
+            .update(|config| {
+                config.translation.engines = vec![overglot_core::EngineKind::Google];
+            })
+            .unwrap();
+
+        runtime.on_settings_changed();
+
+        assert!(
+            runtime.translation.is_none(),
+            "an engine switch must rebuild the translation chain"
+        );
+        assert_eq!(
+            runtime.pipeline_config().engines[0].kind,
+            overglot_core::EngineKind::Google
+        );
+    }
+
+    #[test]
+    fn the_primary_engine_credential_gates_setup() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        // The default openai engine requires a key and the test config has
+        // none: setup is gated.
+        assert!(!runtime.setup_facts().credential_present);
+
+        // Google as primary needs no credential at all.
+        runtime
+            .controller
+            .update(|config| {
+                config.translation.engines = vec![overglot_core::EngineKind::Google];
+            })
+            .unwrap();
+        assert!(runtime.setup_facts().credential_present);
+
+        // DeepL as primary needs its own key.
+        runtime
+            .controller
+            .update(|config| {
+                config.translation.engines = vec![overglot_core::EngineKind::Deepl];
+                config.translation.deepl.api_key = None;
+            })
+            .unwrap();
+        assert!(!runtime.setup_facts().credential_present);
+
+        runtime
+            .controller
+            .update(|config| {
+                config.translation.deepl.api_key = Some("test-key".into());
+            })
+            .unwrap();
+        assert!(runtime.setup_facts().credential_present);
     }
 
     #[test]

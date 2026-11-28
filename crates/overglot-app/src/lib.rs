@@ -1,6 +1,7 @@
 //! Application wiring for overglot.
 
 pub mod backends;
+pub mod bergamot_ui;
 pub mod logging;
 pub mod models;
 pub mod ocr_service;

@@ -1,13 +1,32 @@
+use std::sync::mpsc;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use overglot_core::{TranslationError, TranslationRequest, Translator};
-use overglot_translation::{hygiene::clean_output, translator::OpenAiTranslator};
+use overglot_core::{EngineKind, TranslationError, TranslationRequest, Translator};
+use overglot_translation::client::OpenAiClient;
+use overglot_translation::engine::{ChainFailure, translate_chain};
+use overglot_translation::hygiene::clean_output;
 
 use crate::pipeline::state::TranslationTag;
+
+/// One failed engine attempt inside the chain, with its reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineFailure {
+    pub engine: EngineKind,
+    pub reason: String,
+}
+
+impl From<&ChainFailure> for EngineFailure {
+    fn from(failure: &ChainFailure) -> Self {
+        Self {
+            engine: failure.engine,
+            reason: failure.reason.clone(),
+        }
+    }
+}
 
 pub enum TranslationEvent {
     Delta {
@@ -19,6 +38,13 @@ pub enum TranslationEvent {
         tag: TranslationTag,
         result: Result<String, TranslationError>,
         duration_ms: u64,
+        /// The engine that served the line: `Some` on success, `None` when
+        /// the whole chain failed.
+        engine: Option<EngineKind>,
+        /// How many fallback attempts the chain made after the primary.
+        fallbacks: u32,
+        /// The failure reason of each attempted engine, in chain order.
+        failures: Vec<EngineFailure>,
     },
 }
 
@@ -32,10 +58,15 @@ impl TranslationEvent {
 
 /// Runs up to `max_in_flight` translation futures on a private Tokio runtime
 /// and keeps the rest in a FIFO queue. Cancelling one tag aborts only that
-/// request; cancel-all aborts the whole pool.
+/// request; cancel-all aborts the whole pool. Each request walks the ordered
+/// engine chain inside one slot, falling through on any engine failure.
 pub struct TranslationService {
     runtime: Option<tokio::runtime::Runtime>,
-    translator: Arc<dyn Translator>,
+    engines: Vec<Arc<dyn Translator>>,
+    /// The openai engine's client for connection warmup, when the chain has
+    /// one. Kept outside the trait objects because warmup is engine-specific.
+    warmup_client: Option<OpenAiClient>,
+    deadline: Duration,
     results: mpsc::Receiver<TranslationEvent>,
     result_tx: mpsc::Sender<TranslationEvent>,
     in_flight: HashMap<TranslationTag, tokio::task::JoinHandle<()>>,
@@ -45,7 +76,9 @@ pub struct TranslationService {
 
 impl TranslationService {
     pub fn new(
-        translator: Arc<dyn Translator>,
+        engines: Vec<Arc<dyn Translator>>,
+        warmup_client: Option<OpenAiClient>,
+        deadline: Duration,
         max_in_flight: usize,
     ) -> Result<Self, TranslationError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -60,7 +93,9 @@ impl TranslationService {
         let (result_tx, results) = mpsc::channel();
         Ok(Self {
             runtime: Some(runtime),
-            translator,
+            engines,
+            warmup_client,
+            deadline,
             results,
             result_tx,
             in_flight: HashMap::new(),
@@ -69,10 +104,11 @@ impl TranslationService {
         })
     }
 
-    /// Warms the TLS connection. Failures are ignored by design.
-    pub fn warmup(&self, translator: &OpenAiTranslator) {
-        if let Some(runtime) = &self.runtime {
-            let _ = runtime.block_on(translator.client().warmup());
+    /// Warms the TLS connection of the `openai` engine when the chain has
+    /// one. Failures are ignored by design.
+    pub fn warmup(&self) {
+        if let (Some(runtime), Some(client)) = (&self.runtime, &self.warmup_client) {
+            let _ = runtime.block_on(client.warmup());
         }
     }
 
@@ -169,7 +205,8 @@ impl TranslationService {
             let Some((request, tag)) = self.queued.pop_front() else {
                 break;
             };
-            let translator = self.translator.clone();
+            let engines = self.engines.clone();
+            let deadline = self.deadline;
             let result_tx = self.result_tx.clone();
             let delta_tx = self.result_tx.clone();
             let handle = runtime.spawn(async move {
@@ -181,15 +218,44 @@ impl TranslationService {
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     });
                 };
-                let result = translator
-                    .translate_stream(&request, &sink)
-                    .await
-                    .and_then(|raw| clean_output(&raw));
-                let _ = result_tx.send(TranslationEvent::Finished {
-                    tag,
-                    result,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                });
+                // One slot walks the whole chain; streaming partials only
+                // come from attempts whose engine streams.
+                let chain = translate_chain(&engines, &request, Some(deadline), Some(&sink)).await;
+                let event = match chain {
+                    Ok(result) => {
+                        let engine = result.engine;
+                        let fallbacks = result.fallbacks;
+                        let failures: Vec<EngineFailure> =
+                            result.failures.iter().map(EngineFailure::from).collect();
+                        match clean_output(&result.text) {
+                            Ok(text) => TranslationEvent::Finished {
+                                tag,
+                                result: Ok(text),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                engine: Some(engine),
+                                fallbacks,
+                                failures,
+                            },
+                            Err(error) => TranslationEvent::Finished {
+                                tag,
+                                result: Err(error),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                engine: Some(engine),
+                                fallbacks,
+                                failures,
+                            },
+                        }
+                    }
+                    Err(error) => TranslationEvent::Finished {
+                        tag,
+                        result: Err(error),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        engine: None,
+                        fallbacks: 0,
+                        failures: Vec::new(),
+                    },
+                };
+                let _ = result_tx.send(event);
             });
             self.in_flight.insert(tag, handle);
         }
@@ -207,10 +273,16 @@ impl Drop for TranslationService {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use async_trait::async_trait;
-    use overglot_core::{TranslationContext, TranslationDeltaSink, TranslationRequest};
+    use overglot_core::{EngineKind, TranslationContext, TranslationDeltaSink, TranslationRequest};
 
     use super::*;
 
@@ -220,6 +292,10 @@ mod tests {
     impl Translator for FakeTranslator {
         fn name(&self) -> &str {
             "fake"
+        }
+
+        fn kind(&self) -> EngineKind {
+            EngineKind::OpenAi
         }
 
         async fn translate(
@@ -242,6 +318,10 @@ mod tests {
     impl Translator for StreamingTranslator {
         fn name(&self) -> &str {
             "streaming"
+        }
+
+        fn kind(&self) -> EngineKind {
+            EngineKind::OpenAi
         }
 
         async fn translate(
@@ -270,6 +350,10 @@ mod tests {
             "failing-stream"
         }
 
+        fn kind(&self) -> EngineKind {
+            EngineKind::OpenAi
+        }
+
         async fn translate(
             &self,
             _request: &TranslationRequest,
@@ -284,6 +368,52 @@ mod tests {
         ) -> Result<String, TranslationError> {
             sink.send("part");
             Err(TranslationError::Provider("stream failed".into()))
+        }
+    }
+
+    /// Fails with a provider error after a short delay.
+    struct FailingTranslator(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Translator for FailingTranslator {
+        fn name(&self) -> &str {
+            "failing"
+        }
+
+        fn kind(&self) -> EngineKind {
+            EngineKind::Deepl
+        }
+
+        async fn translate(
+            &self,
+            _request: &TranslationRequest,
+        ) -> Result<String, TranslationError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Err(TranslationError::Provider("deepl refused".into()))
+        }
+    }
+
+    /// A plain-text engine: never streams, echoes final text only.
+    struct PlainTextTranslator(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Translator for PlainTextTranslator {
+        fn name(&self) -> &str {
+            "plain"
+        }
+
+        fn kind(&self) -> EngineKind {
+            EngineKind::Google
+        }
+
+        async fn translate(
+            &self,
+            request: &TranslationRequest,
+        ) -> Result<String, TranslationError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(format!("plain: {}", request.source_text()))
         }
     }
 
@@ -311,25 +441,68 @@ mod tests {
         Result<String, TranslationError>,
         Vec<String>,
     ) {
+        wait_full(service)
+            .map(|(tag, result, deltas, _)| (tag, result, deltas))
+            .unwrap()
+    }
+
+    /// The tag, result, streamed deltas and engine metadata of one finish.
+    type FullEvent = (
+        TranslationTag,
+        Result<String, TranslationError>,
+        Vec<String>,
+        FinishedMeta,
+    );
+
+    /// Waits for the next finished event and returns it whole.
+    fn wait_full(service: &mut TranslationService) -> Option<FullEvent> {
         let mut deltas = Vec::new();
         for _ in 0..400 {
             service.poll();
             while let Some(event) = service.try_event() {
                 match event {
                     TranslationEvent::Delta { text, .. } => deltas.push(text),
-                    TranslationEvent::Finished { tag, result, .. } => {
-                        return (tag, result, deltas);
+                    TranslationEvent::Finished {
+                        tag,
+                        result,
+                        engine,
+                        fallbacks,
+                        failures,
+                        ..
+                    } => {
+                        return Some((
+                            tag,
+                            result,
+                            deltas,
+                            FinishedMeta {
+                                engine,
+                                fallbacks,
+                                failures,
+                            },
+                        ));
                     }
                 }
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        panic!("no finished translation event");
+        None
+    }
+
+    struct FinishedMeta {
+        engine: Option<EngineKind>,
+        fallbacks: u32,
+        failures: Vec<EngineFailure>,
     }
 
     #[test]
     fn a_translation_result_is_cleaned_and_tagged() {
-        let mut service = TranslationService::new(Arc::new(FakeTranslator), 2).unwrap();
+        let mut service = TranslationService::new(
+            vec![Arc::new(FakeTranslator)],
+            None,
+            Duration::from_secs(10),
+            2,
+        )
+        .unwrap();
         service.start(request("こんにちは"), tag(7));
         let (event_tag, result, deltas) = wait_finished(&mut service);
         assert_eq!(event_tag, tag(7));
@@ -339,7 +512,13 @@ mod tests {
 
     #[test]
     fn streaming_deltas_are_forwarded_before_the_finished_event() {
-        let mut service = TranslationService::new(Arc::new(StreamingTranslator), 2).unwrap();
+        let mut service = TranslationService::new(
+            vec![Arc::new(StreamingTranslator)],
+            None,
+            Duration::from_secs(10),
+            2,
+        )
+        .unwrap();
         service.start(request("こんにちは"), tag(7));
         let (event_tag, result, deltas) = wait_finished(&mut service);
         assert_eq!(event_tag, tag(7));
@@ -349,7 +528,13 @@ mod tests {
 
     #[test]
     fn a_mid_stream_failure_finishes_with_an_error_and_keeps_deltas() {
-        let mut service = TranslationService::new(Arc::new(FailingStreamTranslator), 2).unwrap();
+        let mut service = TranslationService::new(
+            vec![Arc::new(FailingStreamTranslator)],
+            None,
+            Duration::from_secs(10),
+            2,
+        )
+        .unwrap();
         service.start(request("こんにちは"), tag(7));
         let (event_tag, result, deltas) = wait_finished(&mut service);
         assert_eq!(event_tag, tag(7));
@@ -359,7 +544,13 @@ mod tests {
 
     #[test]
     fn two_requests_run_concurrently_and_deliver_out_of_order() {
-        let mut service = TranslationService::new(Arc::new(FakeTranslator), 2).unwrap();
+        let mut service = TranslationService::new(
+            vec![Arc::new(FakeTranslator)],
+            None,
+            Duration::from_secs(10),
+            2,
+        )
+        .unwrap();
         service.start(request("slow line"), tag(1));
         service.start(request("fast line"), tag(2));
         assert_eq!(service.in_flight(), 2);
@@ -373,7 +564,13 @@ mod tests {
 
     #[test]
     fn the_configured_limit_queues_extra_requests() {
-        let mut service = TranslationService::new(Arc::new(FakeTranslator), 1).unwrap();
+        let mut service = TranslationService::new(
+            vec![Arc::new(FakeTranslator)],
+            None,
+            Duration::from_secs(10),
+            1,
+        )
+        .unwrap();
         service.start(request("slow line"), tag(1));
         service.start(request("fast line"), tag(2));
         assert_eq!(service.in_flight(), 1);
@@ -387,7 +584,13 @@ mod tests {
 
     #[test]
     fn cancelling_one_tag_does_not_cancel_another_request() {
-        let mut service = TranslationService::new(Arc::new(FakeTranslator), 2).unwrap();
+        let mut service = TranslationService::new(
+            vec![Arc::new(FakeTranslator)],
+            None,
+            Duration::from_secs(10),
+            2,
+        )
+        .unwrap();
         service.start(request("slow line"), tag(1));
         service.start(request("fast line"), tag(2));
         service.cancel(tag(1));
@@ -399,7 +602,13 @@ mod tests {
 
     #[test]
     fn cancel_all_stops_in_flight_and_queued_work() {
-        let mut service = TranslationService::new(Arc::new(FakeTranslator), 1).unwrap();
+        let mut service = TranslationService::new(
+            vec![Arc::new(FakeTranslator)],
+            None,
+            Duration::from_secs(10),
+            1,
+        )
+        .unwrap();
         service.start(request("slow line"), tag(1));
         service.start(request("fast line"), tag(2));
         service.cancel_all();
@@ -411,7 +620,13 @@ mod tests {
 
     #[test]
     fn the_limit_can_be_raised_and_lowered_while_running() {
-        let mut service = TranslationService::new(Arc::new(FakeTranslator), 1).unwrap();
+        let mut service = TranslationService::new(
+            vec![Arc::new(FakeTranslator)],
+            None,
+            Duration::from_secs(10),
+            1,
+        )
+        .unwrap();
         service.set_max_in_flight(3);
         assert_eq!(service.max_in_flight(), 3);
         service.start(request("slow 1"), tag(1));
@@ -420,5 +635,122 @@ mod tests {
         assert_eq!(service.in_flight(), 3);
         service.set_max_in_flight(1);
         assert_eq!(service.max_in_flight(), 1);
+    }
+
+    /// 2.3 + 2.5: a failing primary falls through to a working fallback, the
+    /// finished event names the serving engine, and a later line starts from
+    /// the primary again (per-request fallback, no permanent switchover).
+    #[test]
+    fn fallback_serves_each_line_but_the_next_line_starts_from_the_primary() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let mut service = TranslationService::new(
+            vec![
+                Arc::new(FailingTranslator(Arc::clone(&primary_calls))),
+                Arc::new(PlainTextTranslator(Arc::new(AtomicUsize::new(0)))),
+            ],
+            None,
+            Duration::from_secs(10),
+            2,
+        )
+        .unwrap();
+
+        service.start(request("first line"), tag(1));
+        let (event_tag, result, deltas, meta) = wait_full(&mut service).unwrap();
+        assert_eq!(event_tag, tag(1));
+        assert_eq!(result.unwrap(), "plain: first line");
+        assert!(deltas.is_empty(), "the fallback is plain-text: no deltas");
+        assert_eq!(meta.engine, Some(EngineKind::Google));
+        assert_eq!(meta.fallbacks, 1);
+        assert_eq!(
+            meta.failures,
+            vec![EngineFailure {
+                engine: EngineKind::Deepl,
+                reason: "translation provider failed: deepl refused".into(),
+            }]
+        );
+
+        // The next line starts from the primary again: the failing engine is
+        // attempted once more before the fallback serves it.
+        service.start(request("second line"), tag(2));
+        let (_, result, _, meta) = wait_full(&mut service).unwrap();
+        assert_eq!(result.unwrap(), "plain: second line");
+        assert_eq!(meta.engine, Some(EngineKind::Google));
+        assert_eq!(
+            primary_calls.load(Ordering::SeqCst),
+            2,
+            "per-request fallback"
+        );
+    }
+
+    /// 2.4: streaming is restricted to attempts whose engine streams. A
+    /// plain-text primary with streaming enabled delivers a final-only
+    /// result; a fallback after partial text keeps the deltas but replaces
+    /// them with the final text.
+    #[test]
+    fn streaming_comes_only_from_attempts_that_stream() {
+        // Plain-text primary + streaming fallback: no deltas at all because
+        // the primary succeeds without streaming.
+        let mut service = TranslationService::new(
+            vec![
+                Arc::new(PlainTextTranslator(Arc::new(AtomicUsize::new(0)))),
+                Arc::new(StreamingTranslator),
+            ],
+            None,
+            Duration::from_secs(10),
+            2,
+        )
+        .unwrap();
+        service.start(request("こんにちは"), tag(1));
+        let (_, result, deltas, meta) = wait_full(&mut service).unwrap();
+        assert_eq!(result.unwrap(), "plain: こんにちは");
+        assert!(deltas.is_empty(), "a plain-text primary never streams");
+        assert_eq!(meta.engine, Some(EngineKind::Google));
+
+        // Failing streaming primary + plain-text fallback: the partial text
+        // is shown and the fallback's final result replaces it.
+        let mut service = TranslationService::new(
+            vec![
+                Arc::new(FailingStreamTranslator),
+                Arc::new(PlainTextTranslator(Arc::new(AtomicUsize::new(0)))),
+            ],
+            None,
+            Duration::from_secs(10),
+            2,
+        )
+        .unwrap();
+        service.start(request("こんにちは"), tag(2));
+        let (_, result, deltas, meta) = wait_full(&mut service).unwrap();
+        assert_eq!(result.unwrap(), "plain: こんにちは");
+        assert_eq!(
+            deltas,
+            vec!["part"],
+            "partial text was shown before the fallback"
+        );
+        assert_eq!(meta.engine, Some(EngineKind::Google));
+        assert_eq!(meta.fallbacks, 1);
+    }
+
+    /// The whole chain failing surfaces the last failure with no serving
+    /// engine.
+    #[test]
+    fn an_exhausted_chain_reports_no_serving_engine() {
+        let mut service = TranslationService::new(
+            vec![
+                Arc::new(FailingTranslator(Arc::new(AtomicUsize::new(0)))),
+                Arc::new(FailingTranslator(Arc::new(AtomicUsize::new(0)))),
+            ],
+            None,
+            Duration::from_secs(10),
+            2,
+        )
+        .unwrap();
+        service.start(request("こんにちは"), tag(3));
+        let (_, result, _, meta) = wait_full(&mut service).unwrap();
+        assert!(result.is_err());
+        assert_eq!(meta.engine, None);
+        assert_eq!(
+            meta.fallbacks, 0,
+            "the failure event carries no fallback count"
+        );
     }
 }

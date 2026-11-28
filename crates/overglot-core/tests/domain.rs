@@ -1,12 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use overglot_core::{
-    CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, ColorError, ContextLine, Frame,
-    FrameError, FrameSource, GeometryError, Language, OcrEngine, OcrError, OcrOutcome, OutputInfo,
-    OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayPlacement, OverlayRequest,
-    OverlayStyle, PanelContent, PanelEntry, PanelEntryKind, PixelRect, Region, Rgba,
-    SourceLanguage, Stage, StatusEvent, TranslationContext, TranslationError, TranslationRequest,
-    TranslationStyle, Translator,
+    CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, ColorError, ContextLine, EngineKind,
+    Frame, FrameError, FrameSource, GeometryError, Language, OcrEngine, OcrError, OcrOutcome,
+    OutputInfo, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayPlacement,
+    OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind, PixelRect, Region,
+    Rgba, SourceLanguage, Stage, StatusEvent, TranslationContext, TranslationError,
+    TranslationRequest, TranslationStyle, Translator,
 };
 
 #[test]
@@ -343,6 +343,9 @@ async fn translator_is_usable_as_a_trait_object() {
     impl Translator for FakeTranslator {
         fn name(&self) -> &str {
             "fake-translator"
+        }
+        fn kind(&self) -> EngineKind {
+            EngineKind::OpenAi
         }
         async fn translate(
             &self,

@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use overglot_core::{Language, TranslationRequest};
+use overglot_core::{EngineKind, Language, TranslationRequest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -21,7 +21,10 @@ pub use similarity::FuzzyLookupConfig;
 use similarity::{BestMatch, SimilarityIndex};
 
 /// The identity of one cached translation. Every component that can change
-/// the provider output is part of the key.
+/// the provider output is part of the key. The `provider` field carries the
+/// per-engine identity string: `deepseek`/`openai:<url>` for the `openai`
+/// engine (unchanged so existing entries survive), `ollama:<host>:<model>`,
+/// `deepl`, `google`, and `bergamot:<source>-<target>:<package>`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CacheKey {
     pub normalized_text: String,
@@ -39,6 +42,12 @@ pub struct CacheKey {
     /// store records written before this field existed stay valid.
     #[serde(default)]
     pub prompt_identity: u64,
+    /// The engine type that owns the identity in `provider`. Carried for
+    /// outcome tagging; excluded from equality, the hash, and the fingerprint
+    /// because the identity string already separates engines, so store
+    /// records written before this field existed stay valid.
+    #[serde(default)]
+    pub engine: EngineKind,
 }
 
 impl PartialEq for CacheKey {
@@ -111,6 +120,7 @@ fn hash_field(hasher: &mut Sha256, bytes: &[u8]) {
 pub fn cache_key(
     request: &TranslationRequest,
     source_language: Language,
+    engine: EngineKind,
     provider: &str,
     model: &str,
     prompt: &PromptBuilder,
@@ -145,6 +155,30 @@ pub fn cache_key(
         ),
         game_notes: request.context().game_notes().to_owned(),
         prompt_identity: prompt_identity(prompt),
+        engine,
+    }
+}
+
+/// Builds a cache key for a plain-text engine (`bergamot`, `google`, `deepl`).
+/// These engines translate the recognized text as-is: no prompt, style, or
+/// context shapes the output, so the prompt components stay empty.
+pub fn plain_cache_key(
+    request: &TranslationRequest,
+    source_language: Language,
+    engine: EngineKind,
+    provider: &str,
+) -> CacheKey {
+    CacheKey {
+        normalized_text: normalize_source(request.source_text(), source_language),
+        provider: provider.to_owned(),
+        model: String::new(),
+        source_language,
+        target_language: request.context().target_language().to_owned(),
+        prompt_fingerprint: String::new(),
+        prompt_options: String::new(),
+        game_notes: request.context().game_notes().to_owned(),
+        prompt_identity: 0,
+        engine,
     }
 }
 
@@ -521,6 +555,7 @@ mod tests {
             prompt_options: "3:20".into(),
             game_notes: String::new(),
             prompt_identity: 0,
+            engine: EngineKind::OpenAi,
         }
     }
 

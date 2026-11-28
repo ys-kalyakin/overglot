@@ -13,11 +13,12 @@ mod profile;
 pub mod setup;
 
 pub use config::{
-    CONFIG_VERSION, CaptureBackendKind, CaptureConfig, Config, ConfigError, DialogueConfig,
-    GeneralConfig, LEGACY_CONFIG_VERSION, LoadedConfig, OcrConfig, OcrEngineKind, OpenAiConfig,
-    OverlayBackendKind, OverlayConfig, PipelineConfig, ProviderPreset, SetupConfig,
-    TranslationConfig, is_valid_slug,
+    BergamotConfig, CONFIG_VERSION, CaptureBackendKind, CaptureConfig, Config, ConfigError,
+    DeeplConfig, DialogueConfig, GeneralConfig, GoogleConfig, LEGACY_CONFIG_VERSION, LoadedConfig,
+    OcrConfig, OcrEngineKind, OllamaConfig, OpenAiConfig, OverlayBackendKind, OverlayConfig,
+    PipelineConfig, ProviderPreset, SetupConfig, TranslationConfig, is_valid_slug,
 };
+pub use config::{chain_disable, chain_enable, chain_make_primary, chain_move};
 pub use control::{
     ControlClient, ControlCommand, ControlConnection, ControlError, ControlReply, ControlServer,
 };

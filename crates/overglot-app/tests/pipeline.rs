@@ -4,7 +4,7 @@ use overglot_app::pipeline::state::{
     TranslationTag,
 };
 use overglot_core::{
-    AdvanceMode, Frame, Language, OcrError, OcrOutcome, OverlayStyle, PanelContent,
+    AdvanceMode, EngineKind, Frame, Language, OcrError, OcrOutcome, OverlayStyle, PanelContent,
     PlaceholderMode, Region, Stage, StatusEvent, TranslationError, TranslationStyle,
 };
 use overglot_overlay::layout::{PanelLayout, render_panel};
@@ -24,8 +24,12 @@ fn config() -> PipelineConfig {
         target_language: "ru".into(),
         game_notes: String::new(),
         translation_style: TranslationStyle::Neutral,
-        provider: "deepseek".into(),
-        model: "deepseek-flash".into(),
+        engines: vec![overglot_app::pipeline::state::EngineSlot {
+            kind: overglot_core::EngineKind::OpenAi,
+            identity: "deepseek".into(),
+            model: "deepseek-flash".into(),
+        }],
+        bergamot_packages: Vec::new(),
         advance_mode: AdvanceMode::Auto,
         min_visible_ms: 0,
         max_pending_lines: 12,
@@ -158,6 +162,9 @@ impl Harness {
             tag,
             result: Ok(text.into()),
             duration_ms: 80,
+            engine: Some(overglot_core::EngineKind::OpenAi),
+            fallbacks: 0,
+            failures: Vec::new(),
         })
     }
 
@@ -166,12 +173,34 @@ impl Harness {
         tag: TranslationTag,
         error: TranslationError,
     ) -> Vec<PipelineAction> {
+        self.translation_result_meta(
+            tag,
+            Err(error),
+            Some(overglot_core::EngineKind::OpenAi),
+            0,
+            Vec::new(),
+        )
+    }
+
+    /// Delivers a finished result with explicit engine metadata, like the
+    /// service reports a chain attempt.
+    fn translation_result_meta(
+        &mut self,
+        tag: TranslationTag,
+        result: Result<String, TranslationError>,
+        engine: Option<overglot_core::EngineKind>,
+        fallbacks: u32,
+        failures: Vec<overglot_app::translation_service::EngineFailure>,
+    ) -> Vec<PipelineAction> {
         let now = self.now;
         self.handle(PipelineEvent::TranslationResult {
             now_ms: now,
             tag,
-            result: Err(error),
+            result,
             duration_ms: 80,
+            engine,
+            fallbacks,
+            failures,
         })
     }
 
@@ -220,6 +249,16 @@ fn translate_actions(actions: &[PipelineAction]) -> usize {
         .iter()
         .filter(|action| matches!(action, PipelineAction::Translate { .. }))
         .count()
+}
+
+fn first_cache_key(actions: &[PipelineAction]) -> CacheKey {
+    actions
+        .iter()
+        .find_map(|action| match action {
+            PipelineAction::Translate { keys, .. } => Some(keys[0].clone()),
+            _ => None,
+        })
+        .expect("a translation request carries a cache key")
 }
 
 fn panel_texts(panel: &PanelContent) -> Vec<String> {
@@ -1535,6 +1574,7 @@ fn synthetic_key(index: usize) -> CacheKey {
         prompt_options: "3:20".into(),
         game_notes: String::new(),
         prompt_identity: 0,
+        engine: overglot_core::EngineKind::OpenAi,
     }
 }
 
@@ -1608,7 +1648,7 @@ fn settings_change_updates_the_next_request() {
     let mut updated = config();
     updated.target_language = "en".into();
     updated.game_notes = "GTA: San Andreas glossary".into();
-    updated.model = "deepseek-pro".into();
+    updated.engines[0].model = "deepseek-pro".into();
     let actions = h.settings(updated);
     assert!(has_hide(&actions));
     assert_eq!(h.pipeline.config().target_language, "en");
@@ -1637,7 +1677,7 @@ fn a_style_change_creates_a_new_cache_identity_and_request() {
     let neutral_key = actions
         .iter()
         .find_map(|action| match action {
-            PipelineAction::Translate { key, .. } => Some(key.clone()),
+            PipelineAction::Translate { keys, .. } => Some(keys[0].clone()),
             _ => None,
         })
         .expect("the neutral request carries a cache key");
@@ -1664,7 +1704,7 @@ fn a_style_change_creates_a_new_cache_identity_and_request() {
     let gangster_key = actions
         .iter()
         .find_map(|action| match action {
-            PipelineAction::Translate { key, .. } => Some(key.clone()),
+            PipelineAction::Translate { keys, .. } => Some(keys[0].clone()),
             _ => None,
         })
         .expect("the styled request carries a cache key");
@@ -1702,6 +1742,75 @@ fn switching_back_to_a_previous_context_reuses_the_cache() {
     assert!(
         panel.entries().iter().any(|entry| entry.text() == "Привет"),
         "{panel:?}"
+    );
+}
+
+#[test]
+fn a_direct_and_a_pivot_bergamot_identity_do_not_share_cache_entries() {
+    let mut direct = config();
+    direct.engines = vec![overglot_app::pipeline::state::EngineSlot {
+        kind: EngineKind::Bergamot,
+        identity: String::new(),
+        model: String::new(),
+    }];
+    direct.bergamot_packages = vec![("ja-ru".into(), vec!["direct-id".into()])];
+    let mut h = Harness::with_config(direct.clone());
+    h.frame(0);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    let direct_key = first_cache_key(&actions);
+    let tag = h.last_tag();
+    h.translation_result_meta(
+        tag,
+        Ok("Привет".into()),
+        Some(EngineKind::Bergamot),
+        0,
+        Vec::new(),
+    );
+
+    let mut pivot = direct.clone();
+    pivot.bergamot_packages = vec![("ja-ru".into(), vec!["jaen-id".into(), "enru-id".into()])];
+    h.settings(pivot.clone());
+    h.frame(1);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(
+        translate_actions(&actions),
+        1,
+        "the pivot identity must miss the direct entry"
+    );
+    let pivot_key = first_cache_key(&actions);
+    assert_ne!(direct_key, pivot_key);
+    let tag = h.last_tag();
+    h.translation_result_meta(
+        tag,
+        Ok("Здравствуйте".into()),
+        Some(EngineKind::Bergamot),
+        0,
+        Vec::new(),
+    );
+
+    h.settings(direct);
+    h.frame(2);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(
+        translate_actions(&actions),
+        0,
+        "the direct entry is still cached after the pivot"
+    );
+    let panel = h.panel(&actions).expect("cached panel");
+    assert!(
+        panel.entries().iter().any(|entry| entry.text() == "Привет"),
+        "{panel:?}"
+    );
+    assert!(
+        !panel
+            .entries()
+            .iter()
+            .any(|entry| entry.text() == "Здравствуйте"),
+        "the pivot result must not be served for the direct identity: {panel:?}"
     );
 }
 
@@ -2211,4 +2320,121 @@ fn lexical_garbage_never_reaches_translation_or_the_panel() {
     let actions = h.tick(500);
     assert_eq!(translate_actions(&actions), 1);
     assert!(h.panel(&actions).is_some());
+}
+
+/// 6.1: per-line served engine, fallback attempt counts, and per-engine
+/// failure reasons land in the runtime diagnostics.
+#[test]
+fn diagnostics_record_served_engine_fallbacks_and_failure_reasons() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+
+    // The primary fails, the fallback serves the line.
+    let failures = vec![overglot_app::translation_service::EngineFailure {
+        engine: overglot_core::EngineKind::OpenAi,
+        reason: "HTTP 500: broken endpoint".into(),
+    }];
+    h.translation_result_meta(
+        tag,
+        Ok("от запасного".into()),
+        Some(overglot_core::EngineKind::Deepl),
+        1,
+        failures,
+    );
+
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(
+        diagnostics.served_by.get(&overglot_core::EngineKind::Deepl),
+        Some(&1),
+        "the serving engine is visible"
+    );
+    assert_eq!(diagnostics.fallback_attempts, 1);
+    assert_eq!(diagnostics.fallback_served, 1, "deepl was not the primary");
+    assert_eq!(
+        diagnostics
+            .engine_failures
+            .get(&overglot_core::EngineKind::OpenAi),
+        Some(&1)
+    );
+    assert_eq!(
+        diagnostics
+            .last_engine_failure
+            .get(&overglot_core::EngineKind::OpenAi)
+            .map(String::as_str),
+        Some("HTTP 500: broken endpoint")
+    );
+}
+
+/// 4.3: delivering a result for an engine whose key is not in the chain
+/// stores nothing; every engine keeps its own entries and nothing clears the
+/// store.
+#[test]
+fn a_serving_engine_outside_the_chain_stores_nothing_and_keeps_other_entries() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+
+    // Seed the store with an entry under a different engine identity, then
+    // deliver a result served by an engine outside the chain.
+    let other_key = CacheKey {
+        normalized_text: "строка из другого движка".into(),
+        provider: "ollama:http://127.0.0.1:11434:m".into(),
+        model: String::new(),
+        source_language: Language::Ja,
+        target_language: "ru".into(),
+        prompt_fingerprint: "x".into(),
+        prompt_options: "3:20".into(),
+        game_notes: String::new(),
+        prompt_identity: 0,
+        engine: overglot_core::EngineKind::Ollama,
+    };
+    h.pipeline
+        .cache_mut()
+        .store(other_key, "ollama перевод".into());
+
+    h.translation_result_meta(
+        tag,
+        Ok("текст".into()),
+        Some(overglot_core::EngineKind::Bergamot),
+        2,
+        Vec::new(),
+    );
+
+    // The foreign entry survives untouched and the odd result is not cached.
+    assert_eq!(h.pipeline.cache().len(), 1);
+    assert_eq!(
+        h.pipeline.cache().fuzzy_hits() + h.pipeline.cache().fuzzy_misses(),
+        0
+    );
+}
+
+/// 2.3 at the pipeline level: serving a line with the primary is the normal
+/// path; a fallback-served line does not reorder the configured chain.
+#[test]
+fn a_fallback_served_line_does_not_reorder_the_chain() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+    h.translation_result_meta(
+        tag,
+        Ok("от запасного".into()),
+        Some(overglot_core::EngineKind::Deepl),
+        1,
+        Vec::new(),
+    );
+
+    let mut next = h.text("また別の行です");
+    next.extend(h.tick(500));
+    assert!(
+        next.iter()
+            .any(|action| matches!(action, PipelineAction::Translate { .. })),
+        "the next line is dispatched through the configured chain again"
+    );
 }

@@ -5,8 +5,8 @@ use std::{
 };
 
 use overglot_core::{
-    AdvanceMode, GeometryError, OverlayPlacement, OverlayStyle, PlaceholderMode, Region, Rgba,
-    SecretString, SourceLanguage, TextRevealMode, TranslationStyle,
+    AdvanceMode, EngineKind, GeometryError, OverlayPlacement, OverlayStyle, PlaceholderMode,
+    Region, Rgba, SecretString, SourceLanguage, TextRevealMode, TranslationStyle,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -173,16 +173,167 @@ pub struct OverlayConfig {
 pub struct TranslationConfig {
     /// Maximum number of concurrent provider requests.
     pub max_in_flight: usize,
+    /// The ordered fallback chain of enabled engines. The first entry is the
+    /// primary engine; kinds are unique.
+    pub engines: Vec<EngineKind>,
     pub openai: OpenAiConfig,
+    pub ollama: OllamaConfig,
+    pub deepl: DeeplConfig,
+    pub google: GoogleConfig,
+    pub bergamot: BergamotConfig,
 }
 
 impl Default for TranslationConfig {
     fn default() -> Self {
         Self {
             max_in_flight: 3,
+            engines: vec![EngineKind::OpenAi],
             openai: OpenAiConfig::default(),
+            ollama: OllamaConfig::default(),
+            deepl: DeeplConfig::default(),
+            google: GoogleConfig::default(),
+            bergamot: BergamotConfig::default(),
         }
     }
+}
+
+impl TranslationConfig {
+    /// The primary engine: the first entry of the fallback chain.
+    pub fn primary(&self) -> EngineKind {
+        self.engines.first().copied().unwrap_or_default()
+    }
+
+    /// The cache identity string for `kind` (design D4). `source`/`target`
+    /// matter only for bergamot, whose model packages are installed per pair;
+    /// `bergamot_package` is that package's id when one is installed.
+    pub fn engine_identity(
+        &self,
+        kind: EngineKind,
+        source: &str,
+        target: &str,
+        bergamot_package: Option<&str>,
+    ) -> String {
+        match kind {
+            EngineKind::OpenAi => self.openai.provider_id(),
+            EngineKind::Ollama => {
+                format!(
+                    "ollama:{}:{}",
+                    self.ollama.host.trim_end_matches('/'),
+                    self.ollama.model.trim()
+                )
+            }
+            EngineKind::Deepl => "deepl".to_owned(),
+            EngineKind::Google => "google".to_owned(),
+            EngineKind::Bergamot => {
+                let package = bergamot_package.unwrap_or("missing");
+                format!("bergamot:{source}-{target}:{package}")
+            }
+        }
+    }
+
+    /// The model component of the cache key for `kind`; empty for engines
+    /// without a model. For bergamot this is the installed package id.
+    pub fn engine_model(&self, kind: EngineKind, bergamot_package: Option<&str>) -> String {
+        match kind {
+            EngineKind::OpenAi => self.openai.model.clone(),
+            EngineKind::Ollama => self.ollama.model.clone(),
+            EngineKind::Bergamot => bergamot_package.unwrap_or("missing").to_owned(),
+            EngineKind::Deepl | EngineKind::Google => String::new(),
+        }
+    }
+}
+
+/// Local Ollama server settings. The model must be set before the engine can
+/// join the chain.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OllamaConfig {
+    pub host: String,
+    pub model: String,
+    pub stream: bool,
+}
+
+impl Default for OllamaConfig {
+    fn default() -> Self {
+        Self {
+            host: "http://127.0.0.1:11434".to_owned(),
+            model: String::new(),
+            stream: true,
+        }
+    }
+}
+
+/// DeepL API settings. The key decides the free or pro host.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct DeeplConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<SecretString>,
+}
+
+/// Reserved block for the credential-free Google Translate engine.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct GoogleConfig {}
+
+/// Reserved block for the offline Bergamot engine; model packages are managed
+/// as downloaded packages, not as configuration fields.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct BergamotConfig {}
+
+/// Enables `kind` in the chain: an already-enabled kind stays in place, a new
+/// one is appended after the primary. Returns the updated chain.
+pub fn chain_enable(engines: &[EngineKind], kind: EngineKind) -> Vec<EngineKind> {
+    let mut engines = engines.to_vec();
+    if !engines.contains(&kind) {
+        engines.push(kind);
+    }
+    engines
+}
+
+/// Disables `kind` by removing it from the chain. The primary cannot be
+/// disabled while it is the only engine; the caller decides how to surface
+/// that. Returns the updated chain.
+pub fn chain_disable(engines: &[EngineKind], kind: EngineKind) -> Vec<EngineKind> {
+    if engines.len() == 1 && engines[0] == kind {
+        return engines.to_vec();
+    }
+    engines
+        .iter()
+        .copied()
+        .filter(|entry| *entry != kind)
+        .collect()
+}
+
+/// Moves `kind` to the front of the chain, enabling it when needed: the
+/// selected engine becomes the primary.
+pub fn chain_make_primary(engines: &[EngineKind], kind: EngineKind) -> Vec<EngineKind> {
+    let mut rest: Vec<EngineKind> = engines
+        .iter()
+        .copied()
+        .filter(|entry| *entry != kind)
+        .collect();
+    let mut engines = vec![kind];
+    engines.append(&mut rest);
+    engines
+}
+
+/// Moves `kind` one step up or down within the chain. Enabled engines stay
+/// contiguous; the primary position only changes when `kind` swaps with the
+/// first entry. Returns the updated chain.
+pub fn chain_move(engines: &[EngineKind], kind: EngineKind, up: bool) -> Vec<EngineKind> {
+    let mut engines = engines.to_vec();
+    let Some(position) = engines.iter().position(|entry| *entry == kind) else {
+        return engines;
+    };
+    let target = if up {
+        position.checked_sub(1)
+    } else if position + 1 < engines.len() {
+        Some(position + 1)
+    } else {
+        None
+    };
+    if let Some(target) = target {
+        engines.swap(position, target);
+    }
+    engines
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -313,6 +464,26 @@ impl Default for OverlayConfig {
 }
 
 impl Config {
+    /// Whether the primary engine can start: it needs no credential or its
+    /// credential resolves. Fallback engines are checked per request instead.
+    pub fn primary_engine_ready(&self) -> bool {
+        match self.translation.primary() {
+            EngineKind::OpenAi => {
+                !self.translation.openai.api_key_required
+                    || overglot_core::resolve_key(self.translation.openai.api_key.as_ref())
+                        .is_some()
+            }
+            EngineKind::Deepl => self
+                .translation
+                .deepl
+                .api_key
+                .as_ref()
+                .is_some_and(|key| !key.expose().trim().is_empty()),
+            EngineKind::Ollama => !self.translation.ollama.model.trim().is_empty(),
+            EngineKind::Google | EngineKind::Bergamot => true,
+        }
+    }
+
     /// Parses a TOML document. Malformed type-level TOML is an error; values
     /// outside their supported range are replaced by defaults and reported in
     /// the returned warnings.
@@ -733,6 +904,73 @@ impl Config {
             );
             default.translation.max_in_flight
         };
+        // The fallback chain. A config without the key migrates to the
+        // historical single `openai` engine; unknown or duplicate kinds are
+        // dropped with a warning; an emptied list falls back to the default.
+        let engines = match &raw.translation.engines {
+            Some(kinds) => {
+                let mut parsed: Vec<EngineKind> = Vec::with_capacity(kinds.len());
+                for value in kinds {
+                    match value.parse::<EngineKind>() {
+                        Ok(kind) if parsed.contains(&kind) => {
+                            warnings.push(format!(
+                                "translation.engines: duplicate engine `{value}`; keeping the first occurrence"
+                            ));
+                        }
+                        Ok(kind) => parsed.push(kind),
+                        Err(_) => {
+                            warnings.push(format!(
+                                "translation.engines: unknown engine kind `{value}`; dropped"
+                            ));
+                        }
+                    }
+                }
+                if parsed.is_empty() {
+                    warnings.push(
+                        "translation.engines: no usable engines left; using the default chain"
+                            .to_owned(),
+                    );
+                    default.translation.engines.clone()
+                } else {
+                    parsed
+                }
+            }
+            None => default.translation.engines.clone(),
+        };
+        let ollama_host = raw
+            .translation
+            .ollama
+            .as_ref()
+            .map(|raw| raw.host.trim().trim_end_matches('/').to_owned())
+            .filter(|host| !host.is_empty())
+            .filter(|host| host.starts_with("http://") || host.starts_with("https://"))
+            .unwrap_or_else(|| {
+                if let Some(raw) = &raw.translation.ollama
+                    && !raw.host.trim().is_empty()
+                {
+                    warn(&mut warnings, "translation.ollama.host", &raw.host);
+                }
+                default.translation.ollama.host.clone()
+            });
+        let ollama_model = raw
+            .translation
+            .ollama
+            .as_ref()
+            .map(|raw| raw.model.trim().to_owned())
+            .unwrap_or_default();
+        let ollama_stream = raw
+            .translation
+            .ollama
+            .as_ref()
+            .map(|raw| raw.stream)
+            .unwrap_or(default.translation.ollama.stream);
+        let deepl_api_key = raw
+            .translation
+            .deepl
+            .as_ref()
+            .and_then(|raw| raw.api_key.as_deref())
+            .and_then(non_empty)
+            .map(SecretString::new);
         let (provider, provider_prefix) = match raw.translation.openai {
             Some(openai) => (openai, "translation.openai"),
             None => match raw.translation.deepseek {
@@ -875,6 +1113,7 @@ impl Config {
             },
             translation: TranslationConfig {
                 max_in_flight,
+                engines,
                 openai: OpenAiConfig {
                     preset,
                     base_url,
@@ -887,6 +1126,16 @@ impl Config {
                     extra_body,
                     api_key,
                 },
+                ollama: OllamaConfig {
+                    host: ollama_host,
+                    model: ollama_model,
+                    stream: ollama_stream,
+                },
+                deepl: DeeplConfig {
+                    api_key: deepl_api_key,
+                },
+                google: GoogleConfig::default(),
+                bergamot: BergamotConfig::default(),
             },
         };
         (config, warnings)
@@ -1066,6 +1315,38 @@ impl Config {
                     ));
                 }
             }
+        }
+        if self.translation.engines.is_empty() {
+            return Err(invalid(
+                "translation.engines",
+                "must list at least one engine",
+            ));
+        }
+        let mut seen = Vec::new();
+        for kind in &self.translation.engines {
+            if seen.contains(kind) {
+                return Err(invalid(
+                    "translation.engines",
+                    format!("engine `{kind}` is listed twice"),
+                ));
+            }
+            seen.push(*kind);
+        }
+        let ollama = &self.translation.ollama;
+        if ollama.host.trim().is_empty()
+            || (!ollama.host.starts_with("http://") && !ollama.host.starts_with("https://"))
+        {
+            return Err(invalid(
+                "translation.ollama.host",
+                "must start with http:// or https://",
+            ));
+        }
+        if self.translation.engines.contains(&EngineKind::Ollama) && ollama.model.trim().is_empty()
+        {
+            return Err(invalid(
+                "translation.ollama.model",
+                "must not be empty while the ollama engine is enabled",
+            ));
         }
         Ok(())
     }
@@ -1502,7 +1783,16 @@ impl Default for RawOverlay {
 #[serde(default)]
 struct RawTranslation {
     max_in_flight: usize,
+    /// Ordered fallback chain. A config without the key migrates to the
+    /// historical single `openai` engine.
+    engines: Option<Vec<String>>,
     openai: Option<RawOpenAi>,
+    ollama: Option<RawOllama>,
+    deepl: Option<RawDeepl>,
+    /// Reserved; parsed so an unknown-key future stays forward-compatible.
+    google: Option<toml::Table>,
+    /// Reserved; parsed so an unknown-key future stays forward-compatible.
+    bergamot: Option<toml::Table>,
     /// Legacy section; read and migrated on save.
     deepseek: Option<RawDeepSeek>,
 }
@@ -1511,10 +1801,40 @@ impl Default for RawTranslation {
     fn default() -> Self {
         Self {
             max_in_flight: TranslationConfig::default().max_in_flight,
+            engines: None,
             openai: None,
+            ollama: None,
+            deepl: None,
+            google: None,
+            bergamot: None,
             deepseek: None,
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawOllama {
+    host: String,
+    model: String,
+    stream: bool,
+}
+
+impl Default for RawOllama {
+    fn default() -> Self {
+        let config = OllamaConfig::default();
+        Self {
+            host: config.host,
+            model: config.model,
+            stream: config.stream,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawDeepl {
+    api_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

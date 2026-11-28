@@ -14,6 +14,7 @@ name = "overglot"
 path = "src/main.rs"
 
 [dependencies]
+overglot-bergamot.workspace = true
 overglot-core.workspace = true
 overglot-capture.workspace = true
 overglot-ocr.workspace = true

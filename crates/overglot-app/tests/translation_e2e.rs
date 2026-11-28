@@ -31,8 +31,12 @@ fn config() -> PipelineConfig {
         target_language: "ru".into(),
         game_notes: String::new(),
         translation_style: TranslationStyle::Neutral,
-        provider: "openai:test".into(),
-        model: "test-model".into(),
+        engines: vec![overglot_app::pipeline::state::EngineSlot {
+            kind: overglot_core::EngineKind::OpenAi,
+            identity: "openai:test".into(),
+            model: "test-model".into(),
+        }],
+        bergamot_packages: Vec::new(),
         advance_mode: AdvanceMode::Auto,
         min_visible_ms: 1000,
         max_pending_lines: 12,
@@ -142,7 +146,13 @@ fn streaming_and_cache_work_end_to_end() {
     pipeline.start();
     let (request, tag) = start_line(&mut pipeline, "こんにちは世界です", 0);
 
-    let mut service = TranslationService::new(open_translator(&server), 1).unwrap();
+    let mut service = TranslationService::new(
+        vec![open_translator(&server)],
+        None,
+        Duration::from_secs(10),
+        1,
+    )
+    .unwrap();
     service.start(request, tag);
 
     let mut provisional = None;
@@ -173,12 +183,16 @@ fn streaming_and_cache_work_end_to_end() {
                     tag,
                     result,
                     duration_ms,
+                    ..
                 } => {
                     let actions = pipeline.handle(PipelineEvent::TranslationResult {
                         now_ms: now,
                         tag,
                         result,
                         duration_ms,
+                        engine: Some(overglot_core::EngineKind::OpenAi),
+                        fallbacks: 0,
+                        failures: Vec::new(),
                     });
                     for action in actions {
                         if let PipelineAction::ShowPanel(panel) = action {
@@ -210,6 +224,7 @@ fn streaming_and_cache_work_end_to_end() {
         )
         .unwrap(),
         Language::Ja,
+        overglot_core::EngineKind::OpenAi,
         "openai:test",
         "test-model",
         &PromptBuilder::new(3, 20, TranslationStyle::Neutral),
@@ -238,7 +253,13 @@ fn a_cancelled_stream_produces_no_result() {
     let mut pipeline = Pipeline::new(config());
     pipeline.start();
     let (request, tag) = start_line(&mut pipeline, "別の字幕です", 0);
-    let mut service = TranslationService::new(open_translator(&server), 1).unwrap();
+    let mut service = TranslationService::new(
+        vec![open_translator(&server)],
+        None,
+        Duration::from_secs(10),
+        1,
+    )
+    .unwrap();
     service.start(request, tag);
     service.cancel(tag);
 

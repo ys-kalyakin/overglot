@@ -4,7 +4,10 @@ use std::{
     time::Duration,
 };
 
-use overglot_core::{OcrError, OverlayEvent, OverlayRequest, PanelContent};
+use overglot_bergamot::{
+    BergamotModels, BergamotSidecar, BergamotTranslator, SidecarConfig, default_bergamot_root,
+};
+use overglot_core::{EngineKind, OcrError, OverlayEvent, OverlayRequest, PanelContent, Translator};
 use overglot_ocr::engine::PpOcrV6Config;
 use overglot_ocr::engine::PpOcrV6Engine;
 use overglot_ocr::lexicon;
@@ -12,8 +15,11 @@ use overglot_ocr::lexicon_install::{LexiconInstaller, LexiconManifest, default_l
 use overglot_settings::{ProviderPreset, resolve_credential};
 use overglot_translation::{
     client::{OpenAiClient, OpenAiClientConfig, OpenAiPreset},
+    deepl::{DeeplClient, DeeplTranslator},
+    google::{GoogleClient, GoogleTranslator},
+    ollama::{OllamaClient, OllamaClientConfig, OllamaTranslator},
     prompt::PromptBuilder,
-    translator::OpenAiTranslator,
+    translator::{FailedEngine, OpenAiTranslator},
 };
 use tracing::{debug, info, warn};
 
@@ -74,64 +80,49 @@ impl Runtime {
 
     pub(super) fn load_translation(&mut self) {
         let config = self.controller.config().clone();
-        let provider = &config.translation.openai;
-        let credential = resolve_credential(provider.api_key.as_ref());
-        if provider.api_key_required && credential.is_none() {
-            self.translation_failed = true;
-            self.set_error("translation credential is missing");
-            return;
-        }
-        if let Some(credential) = &credential {
-            self.redactions.add_secret(credential.secret());
-        }
-        let extra_body = match provider.extra_body.as_deref() {
-            Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
-                Ok(value) => Some(value),
-                Err(error) => {
+        let translation = &config.translation;
+        // The primary engine gates startup: when it cannot be built,
+        // translation is disabled with an actionable error while capture and
+        // OCR continue. A broken fallback becomes a placeholder that fails
+        // its attempts and falls through.
+        let primary = translation.primary();
+        let mut engines: Vec<Arc<dyn Translator>> = Vec::new();
+        let mut warmup_client = None;
+        for kind in translation.engines.clone() {
+            match build_engine(&config, kind, &mut self.redactions) {
+                Ok(built) => {
+                    if kind == EngineKind::OpenAi {
+                        warmup_client = built.client.clone();
+                    }
+                    engines.push(built.engine);
+                }
+                Err(reason) if kind == primary => {
                     self.translation_failed = true;
-                    self.set_error(format!("invalid extra translation body: {error}"));
+                    self.set_error(reason);
                     return;
                 }
-            },
-            None => None,
-        };
-        let preset = match provider.preset {
-            ProviderPreset::DeepSeek => OpenAiPreset::DeepSeek,
-            ProviderPreset::Generic => OpenAiPreset::Generic,
-        };
-        let client_config = OpenAiClientConfig {
-            base_url: provider.base_url.clone(),
-            model: provider.model.clone(),
-            timeout: Duration::from_millis(provider.timeout_ms),
-            stream: provider.stream,
-            preset,
-            extra_body,
-            ..OpenAiClientConfig::default()
-        };
-        let api_key = credential.map(|credential| credential.secret().clone());
+                Err(reason) => {
+                    warn!(engine = %kind, %reason, "a fallback engine failed to build; it will fail its attempts");
+                    engines.push(Arc::new(FailedEngine::new(kind, reason)));
+                }
+            }
+        }
+        let deadline = Duration::from_millis(translation.openai.timeout_ms);
         let commands = self.commands.clone();
         self.translation_loading = true;
-        info!("loading translation client");
+        info!("loading translation engines");
         thread::Builder::new()
             .name("overglot-translation-load".into())
             .spawn(move || {
                 let result = (|| {
-                    let client = OpenAiClient::new(client_config, api_key)
-                        .map_err(|error| error.to_string())?;
-                    let translator = Arc::new(OpenAiTranslator::new(
-                        client,
-                        PromptBuilder::new(
-                            config.translation.openai.context_lines,
-                            config.translation.openai.min_context_chars,
-                            config.general.translation_style,
-                        ),
-                    ));
                     let service = TranslationService::new(
-                        translator.clone(),
+                        engines,
+                        warmup_client,
+                        deadline,
                         config.translation.max_in_flight,
                     )
                     .map_err(|error| error.to_string())?;
-                    service.warmup(&translator);
+                    service.warmup();
                     Ok(service)
                 })();
                 let _ = commands.send(RuntimeCommand::TranslationLoaded(Box::new(result)));
@@ -145,7 +136,7 @@ impl Runtime {
             Ok(service) => {
                 self.translation = Some(service);
                 self.translation_failed = false;
-                info!("translation client ready");
+                info!("translation engines ready");
                 self.ensure_ready();
             }
             Err(error) => {
@@ -214,11 +205,17 @@ impl Runtime {
                     tag,
                     result,
                     duration_ms,
+                    engine,
+                    fallbacks,
+                    failures,
                 } => self.handle_pipeline(PipelineEvent::TranslationResult {
                     now_ms: self.now_ms(),
                     tag,
                     result,
                     duration_ms,
+                    engine,
+                    fallbacks,
+                    failures,
                 }),
             }
             self.refresh_status_from_pipeline();
@@ -369,6 +366,141 @@ impl Runtime {
         self.latest_panel = None;
         if let Some(mut overlay) = self.overlay.take() {
             overlay.destroy();
+        }
+    }
+}
+
+/// One constructed engine plus the pieces the runtime needs outside the
+/// trait object: the openai client for connection warmup.
+struct BuiltEngine {
+    engine: Arc<dyn Translator>,
+    client: Option<OpenAiClient>,
+}
+
+/// Builds one engine of the configured chain. `Err` carries an actionable
+/// reason: for the primary it disables translation, for a fallback it becomes
+/// a placeholder that fails its attempts.
+fn build_engine(
+    config: &overglot_settings::Config,
+    kind: EngineKind,
+    redactions: &mut overglot_core::RedactionRegistry,
+) -> Result<BuiltEngine, String> {
+    match kind {
+        EngineKind::OpenAi => {
+            let provider = &config.translation.openai;
+            let credential = resolve_credential(provider.api_key.as_ref());
+            if provider.api_key_required && credential.is_none() {
+                return Err("translation credential is missing".into());
+            }
+            if let Some(credential) = &credential {
+                redactions.add_secret(credential.secret());
+            }
+            let extra_body = match provider.extra_body.as_deref() {
+                Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        return Err(format!("invalid extra translation body: {error}"));
+                    }
+                },
+                None => None,
+            };
+            let preset = match provider.preset {
+                ProviderPreset::DeepSeek => OpenAiPreset::DeepSeek,
+                ProviderPreset::Generic => OpenAiPreset::Generic,
+            };
+            let client_config = OpenAiClientConfig {
+                base_url: provider.base_url.clone(),
+                model: provider.model.clone(),
+                timeout: Duration::from_millis(provider.timeout_ms),
+                stream: provider.stream,
+                preset,
+                extra_body,
+                ..OpenAiClientConfig::default()
+            };
+            let api_key = credential.map(|credential| credential.secret().clone());
+            let client =
+                OpenAiClient::new(client_config, api_key).map_err(|error| error.to_string())?;
+            let engine = Arc::new(OpenAiTranslator::new(
+                client.clone(),
+                PromptBuilder::new(
+                    provider.context_lines,
+                    provider.min_context_chars,
+                    config.general.translation_style,
+                ),
+            ));
+            Ok(BuiltEngine {
+                engine,
+                client: Some(client),
+            })
+        }
+        EngineKind::Ollama => {
+            let ollama = &config.translation.ollama;
+            let client = OllamaClient::new(OllamaClientConfig {
+                host: ollama.host.clone(),
+                model: ollama.model.clone(),
+                timeout: Duration::from_millis(config.translation.openai.timeout_ms),
+                stream: ollama.stream,
+            })
+            .map_err(|error| error.to_string())?;
+            let engine = Arc::new(OllamaTranslator::new(
+                client,
+                PromptBuilder::new(
+                    config.translation.openai.context_lines,
+                    config.translation.openai.min_context_chars,
+                    config.general.translation_style,
+                ),
+            ));
+            Ok(BuiltEngine {
+                engine,
+                client: None,
+            })
+        }
+        EngineKind::Deepl => {
+            // DeepL keys come from the engine's own settings block; the
+            // generic OpenAI environment variables do not apply.
+            let key = config
+                .translation
+                .deepl
+                .api_key
+                .as_ref()
+                .map(|key| key.expose().trim().to_owned())
+                .filter(|key| !key.is_empty());
+            let Some(key) = key else {
+                return Err(
+                    "the DeepL engine needs an authentication key; set it in the translation settings"
+                        .into(),
+                );
+            };
+            let secret = overglot_core::SecretString::new(key);
+            redactions.add_secret(&secret);
+            let client = DeeplClient::new(
+                Some(secret),
+                Duration::from_millis(config.translation.openai.timeout_ms),
+            );
+            Ok(BuiltEngine {
+                engine: Arc::new(DeeplTranslator::new(client)),
+                client: None,
+            })
+        }
+        EngineKind::Google => Ok(BuiltEngine {
+            engine: Arc::new(GoogleTranslator::new(GoogleClient::new(
+                Duration::from_millis(config.translation.openai.timeout_ms),
+            ))),
+            client: None,
+        }),
+        EngineKind::Bergamot => {
+            let root = default_bergamot_root();
+            let models = BergamotModels::with_default_registry(root.clone());
+            let sidecar = BergamotSidecar::new(SidecarConfig {
+                binary: None,
+                data_root: root.clone(),
+                config_root: root.join("config"),
+                extra_args: Vec::new(),
+            });
+            Ok(BuiltEngine {
+                engine: Arc::new(BergamotTranslator::new(models, sidecar)),
+                client: None,
+            })
         }
     }
 }

@@ -3,30 +3,31 @@
 use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, Align, Button, Layout, RichText, Sense, TextEdit, Vec2};
-use overglot_core::{SourceLanguage, TextRevealMode, TranslationStyle, environment_key};
+use overglot_core::{
+    EngineKind, SourceLanguage, TextRevealMode, TranslationStyle, environment_key,
+};
 use overglot_settings::{
     CaptureBackendKind, DEFAULT_PROFILE_SLUG, OcrEngineKind, OverlayBackendKind, ProviderPreset,
     SettingsDraft, SetupItem, mask_secret, resolve_credential,
 };
 
 use super::{SettingsApp, SettingsPage, UiCommand, theme};
+use crate::bergamot_ui::{EngineUiState, plan_rows};
 
 impl SettingsApp {
     pub(super) fn overview_page(&mut self, ui: &mut egui::Ui) {
-        let (status, color) = self.status_badge();
-        let runtime = self.runtime_status_text();
+        let status = self.status_badge();
         let facts = self.setup_facts();
         let remaining = facts.remaining();
         let total = SetupItem::ALL.len();
         let done = total - remaining.len();
 
         theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                theme::status_chip(ui, &status, color);
-                if !runtime.trim().is_empty() && !runtime.trim().eq_ignore_ascii_case("idle") {
-                    ui.label(RichText::new(runtime.trim()).small().color(theme::MUTED));
-                }
-            });
+            if let Some((status, color)) = &status {
+                ui.horizontal(|ui| {
+                    theme::status_chip(ui, status, *color);
+                });
+            }
             ui.add_space(10.0);
             if remaining.is_empty() {
                 ui.horizontal(|ui| {
@@ -268,6 +269,170 @@ impl SettingsApp {
         });
 
         ui.add_space(12.0);
+        self.engine_chain_card(ui);
+        self.inline_error(ui, "translation.engines");
+
+        ui.add_space(12.0);
+        self.engine_panel_selector(ui);
+        match self.translation_panel {
+            EngineKind::OpenAi => self.openai_engine_panel(ui),
+            EngineKind::Ollama => self.ollama_engine_panel(ui),
+            EngineKind::Deepl => self.deepl_engine_panel(ui),
+            EngineKind::Google => self.google_engine_panel(ui),
+            EngineKind::Bergamot => self.bergamot_engine_panel(ui),
+        }
+    }
+
+    /// The fallback-chain editor: which engines are enabled, their order, and
+    /// which is primary. The default configuration holds one engine.
+    fn engine_chain_card(&mut self, ui: &mut egui::Ui) {
+        let chain = self.draft.config().translation.engines.clone();
+        let mut enable: Option<EngineKind> = None;
+        let mut disable: Option<EngineKind> = None;
+        let mut make_primary: Option<EngineKind> = None;
+        let mut moves: Vec<(EngineKind, bool)> = Vec::new();
+        let mut configure: Option<EngineKind> = None;
+
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Движки перевода",
+                Some(
+                    "Первый движок — основной. Если строка не переводится основным, она повторяется на следующем движке в этом порядке.",
+                ),
+            );
+            for (index, kind) in chain.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    if index == 0 {
+                        theme::status_chip(ui, "Основной", theme::ACCENT);
+                    } else {
+                        theme::status_chip(ui, &format!("Запасной {}", index), theme::MUTED);
+                    }
+                    ui.label(
+                        RichText::new(kind.display_name())
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    ui.add_enabled_ui(index > 0, |ui| {
+                        if theme::ghost_button(ui, "↑").clicked() {
+                            moves.push((*kind, true));
+                        }
+                    });
+                    ui.add_enabled_ui(index + 1 < chain.len(), |ui| {
+                        if theme::ghost_button(ui, "↓").clicked() {
+                            moves.push((*kind, false));
+                        }
+                    });
+                    if index > 0 && theme::secondary_button(ui, "Сделать основным").clicked()
+                    {
+                        make_primary = Some(*kind);
+                    }
+                    if theme::secondary_button(ui, "Настроить").clicked() {
+                        configure = Some(*kind);
+                    }
+                    let can_disable = chain.len() > 1;
+                    if ui
+                        .add_enabled(can_disable, Button::new("Отключить"))
+                        .clicked()
+                    {
+                        disable = Some(*kind);
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            let available: Vec<EngineKind> = EngineKind::ALL
+                .into_iter()
+                .filter(|kind| !chain.contains(kind))
+                .collect();
+            if !available.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Включить:").color(theme::MUTED));
+                    for kind in available {
+                        if theme::secondary_button(ui, kind.display_name()).clicked() {
+                            enable = Some(kind);
+                        }
+                    }
+                });
+            } else {
+                theme::help_text(ui, "Все движки уже включены.");
+            }
+            theme::help_text(
+                ui,
+                "Все попытки для одной строки укладываются в общий таймаут перевода. Чем длиннее цепочка, тем больший таймаут ей нужен (см. «Дополнительно»).",
+            );
+        });
+
+        if let Some(kind) = enable {
+            let chain = overglot_settings::chain_enable(&chain, kind);
+            self.draft.edit(|config| config.translation.engines = chain);
+            self.translation_panel = kind;
+            self.sync_bergamot_pair();
+        }
+        if let Some(kind) = disable {
+            let chain = overglot_settings::chain_disable(&chain, kind);
+            self.draft
+                .edit(|config| config.translation.engines = chain.clone());
+            if self.translation_panel == kind
+                && let Some(first) = chain.first()
+            {
+                self.translation_panel = *first;
+            }
+        }
+        if let Some(kind) = make_primary {
+            let chain = overglot_settings::chain_make_primary(&chain, kind);
+            self.draft.edit(|config| config.translation.engines = chain);
+            self.translation_panel = kind;
+        }
+        for (kind, up) in moves {
+            let chain = overglot_settings::chain_move(&chain, kind, up);
+            self.draft.edit(|config| config.translation.engines = chain);
+        }
+        if let Some(kind) = configure {
+            self.translation_panel = kind;
+        }
+    }
+
+    /// Switches which engine's settings panel is shown.
+    fn engine_panel_selector(&mut self, ui: &mut egui::Ui) {
+        let chain = self.draft.config().translation.engines.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Настройки:").color(theme::MUTED));
+            for kind in chain {
+                let selected = self.translation_panel == kind;
+                let label = if selected {
+                    RichText::new(kind.display_name())
+                        .strong()
+                        .color(theme::TEXT)
+                } else {
+                    RichText::new(kind.display_name()).color(theme::MUTED)
+                };
+                if ui
+                    .add(
+                        Button::new(label)
+                            .fill(if selected {
+                                theme::SURFACE
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if selected {
+                                    theme::ACCENT
+                                } else {
+                                    theme::BORDER
+                                },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    self.translation_panel = kind;
+                }
+            }
+        });
+    }
+
+    fn openai_engine_panel(&mut self, ui: &mut egui::Ui) {
         let provider = self.draft.config().translation.openai.clone();
         let mut base_url = provider.base_url.clone();
         let mut model = provider.model.clone();
@@ -304,7 +469,7 @@ impl SettingsApp {
         theme::card(ui, |ui| {
             theme::section_title(
                 ui,
-                "Провайдер перевода",
+                "OpenAI-совместимый движок",
                 Some("Любой сервер с OpenAI-совместимым /chat/completions."),
             );
             ui.horizontal_wrapped(|ui| {
@@ -481,6 +646,353 @@ impl SettingsApp {
                 "Полный ключ никогда не отображается, не пишется в лог и не попадает в диагностику.",
             );
         });
+    }
+
+    fn ollama_engine_panel(&mut self, ui: &mut egui::Ui) {
+        let ollama = self.draft.config().translation.ollama.clone();
+        let mut host = ollama.host.clone();
+        let mut model = ollama.model.clone();
+        let mut stream = ollama.stream;
+        let host_error = if self.draft.last_error_field() == Some("translation.ollama.host") {
+            self.draft.last_error_message()
+        } else {
+            None
+        };
+        let model_error = if self.draft.last_error_field() == Some("translation.ollama.model") {
+            self.draft.last_error_message()
+        } else {
+            None
+        };
+        let probe = self.ollama_probe.clone();
+        let mut probe_now = false;
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Локальный Ollama",
+                Some(
+                    "Ollama использует те же подсказки, что и OpenAI-движок: контекст, заметки, стиль и защита от подмены инструкций.",
+                ),
+            );
+            ui.label(RichText::new("Адрес сервера").color(theme::MUTED));
+            if ui
+                .add(
+                    TextEdit::singleline(&mut host)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("http://127.0.0.1:11434")
+                        .font(egui::TextStyle::Monospace),
+                )
+                .changed()
+            {
+                let value = host.trim().trim_end_matches('/').to_owned();
+                self.draft
+                    .edit(move |config| config.translation.ollama.host = value);
+            }
+            if let Some(error) = &host_error {
+                ui.label(RichText::new(error).small().color(theme::ERROR));
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Модель").color(theme::MUTED));
+            if ui
+                .add(
+                    TextEdit::singleline(&mut model)
+                        .desired_width(320.0)
+                        .hint_text("qwen2.5:3b"),
+                )
+                .changed()
+            {
+                let value = model.trim().to_owned();
+                self.draft
+                    .edit(move |config| config.translation.ollama.model = value);
+            }
+            if let Some(error) = &model_error {
+                ui.label(RichText::new(error).small().color(theme::ERROR));
+            }
+            ui.add_space(8.0);
+            if ui.checkbox(&mut stream, "Стриминг ответа").changed() {
+                self.draft.edit(|config| {
+                    config.translation.ollama.stream = stream;
+                });
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if theme::secondary_button(ui, "Проверить сервер").clicked() {
+                    probe_now = true;
+                }
+                match &probe {
+                    Some(Ok(())) => {
+                        theme::status_chip(ui, "Сервер доступен", theme::SUCCESS);
+                    }
+                    Some(Err(error)) => {
+                        theme::status_chip(ui, "Сервер недоступен", theme::ERROR);
+                        ui.label(RichText::new(error).small().color(theme::ERROR));
+                    }
+                    None => {
+                        theme::status_chip(ui, "Не проверен", theme::MUTED);
+                    }
+                }
+            });
+            theme::help_text(
+                ui,
+                "Ollama не требует ключа. Недоступный сервер — обычная ошибка движка: строка переходит к следующему движку цепочки.",
+            );
+        });
+        if probe_now {
+            let host = self.draft.config().translation.ollama.host.clone();
+            self.ollama_probe = Some(
+                match super::super::runtime::engines::probe_ollama_host(
+                    &host,
+                    std::time::Duration::from_millis(1500),
+                ) {
+                    super::super::runtime::engines::EngineHealth::Reachable => Ok(()),
+                    super::super::runtime::engines::EngineHealth::Unreachable(reason) => {
+                        Err(reason)
+                    }
+                    super::super::runtime::engines::EngineHealth::Unknown => Ok(()),
+                },
+            );
+        }
+    }
+
+    fn deepl_engine_panel(&mut self, ui: &mut egui::Ui) {
+        let deepl = self.draft.config().translation.deepl.clone();
+        let stored = deepl.api_key.as_ref().map(|key| mask_secret(key.expose()));
+        let key_error = if self.draft.last_error_field() == Some("translation.deepl.api_key") {
+            self.draft.last_error_message()
+        } else {
+            None
+        };
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "DeepL",
+                Some(
+                    "DeepL переводит распознанный текст как есть: без контекста, заметок и стиля. Ключ с суффиксом :fx использует бесплатный сервер.",
+                ),
+            );
+            if let Some(stored) = &stored {
+                ui.label(
+                    RichText::new(format!("Сохранённый ключ: {stored}"))
+                        .small()
+                        .color(theme::SUCCESS),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Ключ не задан — движок отключён")
+                        .small()
+                        .color(theme::WARNING),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.deepl_key_input)
+                        .password(true)
+                        .hint_text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx")
+                        .desired_width(360.0),
+                );
+                let can_save = !self.deepl_key_input.trim().is_empty();
+                if ui
+                    .add_enabled(can_save, Button::new("Сохранить ключ"))
+                    .clicked()
+                {
+                    let key = self.deepl_key_input.trim().to_owned();
+                    self.draft
+                        .edit(|config| config.translation.deepl.api_key = Some(key.into()));
+                    if self.draft.save(&mut self.controller) {
+                        self.deepl_key_input.clear();
+                        let _ = self.send(super::UiCommand::SettingsChanged);
+                        self.status = Some("Ключ DeepL сохранён".into());
+                    }
+                }
+                if stored.is_some() && ui.button("Удалить ключ").clicked() {
+                    self.draft
+                        .edit(|config| config.translation.deepl.api_key = None);
+                    if self.draft.save(&mut self.controller) {
+                        self.deepl_key_input.clear();
+                        let _ = self.send(super::UiCommand::SettingsChanged);
+                        self.status = Some("Ключ DeepL удалён".into());
+                    }
+                }
+            });
+            if let Some(error) = &key_error {
+                ui.label(RichText::new(error).small().color(theme::ERROR));
+            }
+            theme::help_text(
+                ui,
+                "Без ключа движок сообщает об ошибке, а строка переходит к следующему движку. Ключ хранится как секрет и редактируется в логах и диагностике.",
+            );
+        });
+    }
+
+    fn google_engine_panel(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, |ui| {
+            theme::section_title(ui, "Google Translate", None);
+            ui.label(
+                RichText::new("Ключ не требуется — движок работает сразу.").color(theme::TEXT),
+            );
+            theme::help_text(
+                ui,
+                "Google переводит распознанный текст как есть: без контекста, заметок и стиля. Это публичный веб-сервис: он может ограничивать частоту запросов, и такая ошибка считается обычным сбоем движка с переходом к следующему.",
+            );
+        });
+    }
+
+    fn bergamot_engine_panel(&mut self, ui: &mut egui::Ui) {
+        self.sync_bergamot_pair();
+        let pair = self.bergamot_pair.clone();
+        let target = self
+            .draft
+            .config()
+            .general
+            .target_language
+            .trim()
+            .to_owned();
+        let mut source = match self.bergamot_pair.split_once('-').map(|(source, _)| source) {
+            Some("ja") => "ja",
+            _ => "en",
+        }
+        .to_owned();
+        let label = self.bergamot.state().label();
+        let progress = self.bergamot.state().progress();
+        let busy = self.bergamot.is_busy();
+        let location = self.bergamot_models.root().display().to_string();
+        let rows = plan_rows(&self.bergamot_models, &pair);
+        let registered = !rows.is_empty();
+        let can_download = !busy && registered;
+        let can_remove = !busy
+            && rows
+                .iter()
+                .any(|row| row.status != overglot_bergamot::PackageStatus::Missing);
+        let engine_label = self.engine.state().label();
+        let engine_progress = self.engine.state().progress();
+        let engine_busy = self.engine.is_busy();
+        let engine_downloadable = matches!(
+            self.engine.state(),
+            EngineUiState::Missing | EngineUiState::Error(_)
+        );
+        let engine_installed = matches!(self.engine.state(), EngineUiState::Installed { .. });
+        let bin_path = overglot_bergamot::engine_path().display().to_string();
+        let mut download = false;
+        let mut remove = false;
+        let mut refresh = false;
+        let mut engine_download = false;
+
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Bergamot (офлайн)",
+                Some(
+                    "Локальный перевод без сети. Модели скачиваются пакетами для языковой пары; во время перевода текст не покидает компьютер.",
+                ),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Пара").color(theme::MUTED));
+                egui::ComboBox::from_id_salt("bergamot_source")
+                    .selected_text(if source == "ja" {
+                        "Японский"
+                    } else {
+                        "Английский"
+                    })
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut source, "ja".into(), "Японский");
+                        ui.selectable_value(&mut source, "en".into(), "Английский");
+                    });
+                ui.label(RichText::new(format!("→ {target}")).color(theme::MUTED));
+            });
+            if format!("{source}-{target}") != pair {
+                self.bergamot_pair = format!("{source}-{target}");
+                self.refresh_bergamot();
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new(&label).color(if registered {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            }));
+            if let Some(progress) = progress {
+                theme::progress_bar(ui, progress);
+            }
+            if registered {
+                for row in &rows {
+                    theme::value_row(
+                        ui,
+                        &format!("Пакет {}", row.pair),
+                        format!("{} · {}", row.package, row.status_label()),
+                    );
+                }
+            }
+            if !registered {
+                ui.label(
+                    RichText::new(
+                        "Для этой пары пока не опубликован пакет модели. Bergamot недоступен; оставьте запасной движок в цепочке.",
+                    )
+                    .small()
+                    .color(theme::WARNING),
+                );
+            }
+            theme::value_row(ui, "Расположение", &location);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(can_download, Button::new("Скачать / восстановить"))
+                    .clicked()
+                {
+                    download = true;
+                }
+                if ui
+                    .add_enabled(can_remove, Button::new("Удалить пакет"))
+                    .clicked()
+                {
+                    remove = true;
+                }
+                if ui.button("Обновить").clicked() {
+                    refresh = true;
+                }
+            });
+            theme::help_text(
+                ui,
+                "Пакет проверяется по контрольной сумме; повреждённый файл заменяется при «Скачать / восстановить». Готовность применяется без перезапуска.",
+            );
+            ui.add_space(10.0);
+            ui.label(RichText::new(&engine_label).color(if engine_installed {
+                theme::TEXT
+            } else {
+                theme::WARNING
+            }));
+            if let Some(progress) = engine_progress {
+                theme::progress_bar(ui, progress);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        engine_downloadable && !engine_busy,
+                        Button::new("Скачать движок"),
+                    )
+                    .clicked()
+                {
+                    engine_download = true;
+                }
+            });
+            theme::value_row(ui, "Бинарник", &bin_path);
+            if !engine_installed {
+                theme::help_text(
+                    ui,
+                    "Бинарник скачивается по кнопке и проверяется по SHA-256; в дистрибутив он не входит. Можно также задать OVERGLOT_BERGAMOT_ENGINE.",
+                );
+            }
+        });
+        if download {
+            self.start_bergamot_download();
+        }
+        if remove {
+            self.remove_bergamot();
+        }
+        if engine_download {
+            self.start_engine_download();
+        }
+        if refresh {
+            self.refresh_bergamot();
+            self.refresh_engine();
+        }
     }
 
     pub(super) fn capture_page(&mut self, ui: &mut egui::Ui) {

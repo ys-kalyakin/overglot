@@ -1,0 +1,308 @@
+//! Local-engine reachability: whether the configured Ollama server answers
+//! and which Bergamot model packages are installed. Diagnostics and the
+//! settings window surface these states.
+
+use std::{
+    net::{TcpStream, ToSocketAddrs},
+    time::Duration,
+};
+
+use overglot_bergamot::BergamotModels;
+use overglot_core::EngineKind;
+
+/// How often the runtime refreshes the local-engine states.
+pub const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalEngineState {
+    /// Reachability of the configured Ollama server, when the chain has one.
+    pub ollama: Option<EngineHealth>,
+    /// Bergamot reachability per requested pair (`ja-ru`), with every package
+    /// the catalog plan needs.
+    pub bergamot_plans: Vec<BergamotPlanHealth>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BergamotPlanHealth {
+    /// The requested pair (`ja-ru`).
+    pub pair: String,
+    /// The plan's packages in translation order: the leg pair and its state.
+    pub packages: Vec<(String, BergamotPackageHealth)>,
+    /// Every planned package is installed and verified.
+    pub ready: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineHealth {
+    /// The server accepted a connection.
+    Reachable,
+    /// The server refused, did not answer, or the address is unusable.
+    Unreachable(String),
+    /// Not probed yet.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BergamotPackageHealth {
+    /// Installed and verified for the pair.
+    Installed,
+    /// The pair has no installed package.
+    Missing,
+    /// The pair is not in the registry at all.
+    Unavailable,
+}
+
+/// Checks that something accepts TCP connections at the Ollama host. A
+/// successful connect is the reachability signal; the HTTP API adds
+/// availability details (`OllamaClient::list_models`).
+pub fn probe_ollama_host(host: &str, timeout: Duration) -> EngineHealth {
+    let address = match socket_address(host) {
+        Ok(address) => address,
+        Err(error) => return EngineHealth::Unreachable(error),
+    };
+    match TcpStream::connect_timeout(&address, timeout) {
+        Ok(_) => EngineHealth::Reachable,
+        Err(error) => EngineHealth::Unreachable(error.to_string()),
+    }
+}
+
+/// Resolves an `http(s)://host[:port]` address to the first socket address,
+/// defaulting the port to 11434 like the Ollama server does.
+fn socket_address(host: &str) -> Result<std::net::SocketAddr, String> {
+    let rest = host
+        .strip_prefix("http://")
+        .or_else(|| host.strip_prefix("https://"))
+        .unwrap_or(host);
+    let rest = rest.trim_end_matches('/');
+    let with_port = if rest
+        .rsplit(':')
+        .next()
+        .is_some_and(|last| last.chars().all(|c| c.is_ascii_digit()) && !last.is_empty())
+    {
+        rest.to_owned()
+    } else {
+        format!("{rest}:11434")
+    };
+    with_port
+        .to_socket_addrs()
+        .map_err(|error| format!("could not resolve {rest}: {error}"))?
+        .next()
+        .ok_or_else(|| format!("no address for {rest}"))
+}
+
+/// The package ids the catalog requires for each pair the pipeline can
+/// recognize (`ja`/`en` into `target_language`), in translation order.
+/// Unavailable pairs are omitted.
+pub(crate) fn bergamot_package_ids(
+    models: &BergamotModels,
+    target_language: &str,
+) -> Vec<(String, Vec<String>)> {
+    let target = target_language.trim();
+    let mut packages = Vec::new();
+    for source in ["ja", "en"] {
+        let pair = format!("{source}-{target}");
+        let ids: Vec<String> = models
+            .package_plan(&pair)
+            .package_ids()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if !ids.is_empty() {
+            packages.push((pair, ids));
+        }
+    }
+    packages
+}
+
+/// Builds the local-engine state for the configured chain.
+pub fn local_engine_state(
+    engines: &[EngineKind],
+    ollama_host: &str,
+    bergamot_models: &BergamotModels,
+    target_language: &str,
+) -> LocalEngineState {
+    let mut state = LocalEngineState::default();
+    for kind in engines {
+        match kind {
+            EngineKind::Ollama => {
+                state.ollama = Some(EngineHealth::Unknown);
+            }
+            EngineKind::Bergamot => {
+                for source in ["ja", "en"] {
+                    let pair = format!("{source}-{target_language}");
+                    let plan = bergamot_models.package_plan(&pair);
+                    let packages: Vec<(String, BergamotPackageHealth)> = plan
+                        .packages()
+                        .into_iter()
+                        .map(|(leg_pair, _)| {
+                            let health = match bergamot_models.status(leg_pair) {
+                                overglot_bergamot::PackageStatus::Ready => {
+                                    BergamotPackageHealth::Installed
+                                }
+                                _ if bergamot_models.registry().package(leg_pair).is_some() => {
+                                    BergamotPackageHealth::Missing
+                                }
+                                _ => BergamotPackageHealth::Unavailable,
+                            };
+                            (leg_pair.to_owned(), health)
+                        })
+                        .collect();
+                    if packages.is_empty() {
+                        continue;
+                    }
+                    let ready = packages
+                        .iter()
+                        .all(|(_, health)| *health == BergamotPackageHealth::Installed);
+                    state.bergamot_plans.push(BergamotPlanHealth {
+                        pair,
+                        packages,
+                        ready,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(health) = &mut state.ollama {
+        *health = probe_ollama_host(ollama_host, Duration::from_secs(1));
+    }
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn a_listening_socket_is_reachable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let health = probe_ollama_host(
+            &format!("http://127.0.0.1:{port}"),
+            Duration::from_millis(500),
+        );
+        assert_eq!(health, EngineHealth::Reachable);
+    }
+
+    #[test]
+    fn a_closed_port_is_unreachable() {
+        // Port 1 on loopback is reserved and unbound in practice.
+        let health = probe_ollama_host("http://127.0.0.1:1", Duration::from_millis(500));
+        assert!(matches!(health, EngineHealth::Unreachable(_)));
+    }
+
+    #[test]
+    fn a_malformed_host_is_unreachable_with_a_reason() {
+        let health = probe_ollama_host("this is not a host", Duration::from_millis(500));
+        assert!(matches!(health, EngineHealth::Unreachable(_)));
+    }
+
+    #[test]
+    fn socket_address_defaults_the_ollama_port() {
+        assert_eq!(
+            socket_address("http://127.0.0.1").unwrap().to_string(),
+            "127.0.0.1:11434"
+        );
+        assert_eq!(
+            socket_address("http://127.0.0.1:12345/")
+                .unwrap()
+                .to_string(),
+            "127.0.0.1:12345"
+        );
+        assert!(socket_address("no host here").is_err());
+    }
+
+    const TEST_MODEL: &[u8] = b"model-bytes";
+    const TEST_MODEL_SHA: &str = "357e5d6fafa34d27360fec24b4326d3534905e33c6acdee60198fb078b7b79e5";
+
+    fn test_models(root: &std::path::Path, pairs: &[&str]) -> BergamotModels {
+        let mut text = String::from("version = 1\n");
+        for pair in pairs {
+            text.push_str(&format!(
+                "[packages.{pair}]\nid = \"id-{pair}\"\n[[packages.{pair}.files]]\ndest = \"model.bin\"\nurl = \"https://example.test/{pair}.bin\"\nsha256 = \"{TEST_MODEL_SHA}\"\nsize = {}\n",
+                TEST_MODEL.len()
+            ));
+        }
+        BergamotModels::new(
+            root,
+            overglot_bergamot::BergamotRegistry::from_toml_str(&text).unwrap(),
+        )
+    }
+
+    fn install_test_package(models: &BergamotModels, pair: &str) {
+        let dir = models.root().join("translateLocally").join(pair);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.bin"), TEST_MODEL).unwrap();
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!(
+                "version = 3\nid = \"id-{pair}\"\npair = \"{pair}\"\n\n[[files]]\nname = \"model.bin\"\nsize = {}\nsha256 = \"{TEST_MODEL_SHA}\"\n",
+                TEST_MODEL.len()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bergamot_plans_report_ready_and_partially_ready_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = test_models(dir.path(), &["ja-en", "en-ru"]);
+        install_test_package(&models, "ja-en");
+        let state = local_engine_state(&[EngineKind::Bergamot], "", &models, "ru");
+        assert_eq!(
+            state.bergamot_plans,
+            vec![
+                BergamotPlanHealth {
+                    pair: "ja-ru".into(),
+                    packages: vec![
+                        ("ja-en".into(), BergamotPackageHealth::Installed),
+                        ("en-ru".into(), BergamotPackageHealth::Missing),
+                    ],
+                    ready: false,
+                },
+                BergamotPlanHealth {
+                    pair: "en-ru".into(),
+                    packages: vec![("en-ru".into(), BergamotPackageHealth::Missing)],
+                    ready: false,
+                },
+            ]
+        );
+
+        install_test_package(&models, "en-ru");
+        let state = local_engine_state(&[EngineKind::Bergamot], "", &models, "ru");
+        assert_eq!(state.bergamot_plans.len(), 2);
+        assert!(state.bergamot_plans.iter().all(|plan| plan.ready));
+    }
+
+    #[test]
+    fn a_target_without_a_plan_reports_no_bergamot_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = test_models(dir.path(), &["ja-en", "en-ru"]);
+        let state = local_engine_state(&[EngineKind::Bergamot], "", &models, "de");
+        assert!(state.bergamot_plans.is_empty());
+    }
+
+    #[test]
+    fn the_plan_exposes_direct_pivot_and_unknown_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = BergamotModels::with_default_registry(dir.path());
+        assert_eq!(
+            bergamot_package_ids(&models, "ru"),
+            vec![
+                (
+                    "ja-ru".to_owned(),
+                    vec![
+                        "mozilla-translations-models-jaen-v2.0".to_owned(),
+                        "mozilla-translations-models-enru-v2.0".to_owned(),
+                    ],
+                ),
+                (
+                    "en-ru".to_owned(),
+                    vec!["mozilla-translations-models-enru-v2.0".to_owned()],
+                ),
+            ]
+        );
+        assert!(bergamot_package_ids(&models, "xx").is_empty());
+    }
+}

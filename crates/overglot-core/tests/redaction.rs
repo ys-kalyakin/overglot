@@ -50,3 +50,18 @@ fn writer_redacts_complete_and_partial_lines() {
     assert!(text.contains("[REDACTED]"));
     assert_eq!(text.matches("[REDACTED]").count(), 2);
 }
+
+#[test]
+fn a_deepl_style_key_redacts_like_any_other_secret() {
+    let registry = RedactionRegistry::new();
+    let key = SecretString::new("a1b2c3d4-e5f6-g7h8:fx");
+    registry.add_secret(&key);
+
+    let output = registry.redact("deepl auth failed for a1b2c3d4-e5f6-g7h8:fx; retrying");
+    assert!(!output.contains("a1b2c3d4"), "leaked: {output}");
+    assert!(output.contains("[REDACTED]"));
+
+    // The Debug form of the stored key never reveals the value either.
+    assert!(format!("{key:?}").contains("[REDACTED]"));
+    assert!(format!("{key}").contains("[REDACTED]"));
+}

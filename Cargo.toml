@@ -24,5 +24,6 @@ overglot-core = { path = "crates/overglot-core" }
 overglot-capture = { path = "crates/overglot-capture" }
 overglot-ocr = { path = "crates/overglot-ocr" }
 overglot-translation = { path = "crates/overglot-translation" }
+overglot-bergamot = { path = "crates/overglot-bergamot" }
 overglot-overlay = { path = "crates/overglot-overlay" }
 overglot-settings = { path = "crates/overglot-settings" }

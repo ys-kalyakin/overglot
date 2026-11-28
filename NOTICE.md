@@ -4,6 +4,49 @@ Overglot is licensed under `MIT OR Apache-2.0`. This file carries the
 copyright and source notices for third-party material that is embedded in or
 distributed with the application.
 
+## Bergamot offline engine (translateLocally)
+
+The offline Bergamot engine is not bundled with overglot. Settings downloads
+the pinned prebuilt `translateLocally` release artifact on demand, verifies its
+SHA-256, and installs the extracted binary under the user's data directory.
+
+- Source: https://github.com/XapaJIaMnu/translateLocally
+- Copyright (c) 2021 Nikolay Bogoychev, University of Edinburgh.
+- License: MIT, reproduced below.
+
+The binary is built on the Bergamot/Marian translation engine
+(https://github.com/browsermt/bergamot-translator and
+https://github.com/marian-nmt/marian, MPL-2.0/MIT), with intgemm,
+sentencepiece, and other third-party components. On Linux it dynamically links
+the system Qt 6 libraries (LGPL) and `libarchive` (BSD). The translation models
+are Mozilla's `translations-models` artifacts, distributed under MPL-2.0
+(https://github.com/mozilla/firefox-translations-models); the model package
+catalog records the per-package attribution.
+
+```
+MIT License
+
+Copyright (c) 2021 Nikolay Bogoychev, University of Edinburgh.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## English dictionary (ESDB / SCOWL)
 
 The English dictionary consulted by the gibberish filter in `overglot-ocr`

@@ -79,6 +79,7 @@ pub struct ChatCompletion {
 
 /// OpenAI-compatible chat completions client. Works with DeepSeek, OpenAI, and
 /// local servers that implement the same endpoint.
+#[derive(Clone)]
 pub struct OpenAiClient {
     http: reqwest::Client,
     api_key: Option<SecretString>,

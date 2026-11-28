@@ -1,0 +1,29 @@
+# The prebuilt Bergamot engine catalog.
+#
+# overglot does not build or ship an engine binary. Settings downloads the
+# pinned translateLocally .deb through the button, verifies both the archive
+# and the extracted binary, and installs the binary under
+# $XDG_DATA_HOME/overglot/bergamot/bin/.
+#
+# The upstream `latest` release tag is mutable; the catalog pins the exact
+# the release build by its SHA-256, so a changed artifact fails closed. Mirror
+# the .deb or pin an asset id in the release if the upstream tag moves.
+#
+# Keys are `<os>-<arch>` as reported by Rust's std::env::consts.
+#
+# Validated on Fedora 45 KDE: the binary runs headless in `-p` mode and needs
+# Qt 6 (Core, Gui, Network, Svg, Widgets), libarchive.so.13, glibc >= 2.34,
+# and libstdc++ >= 12.
+
+version = 1
+
+[artifacts.linux-x86_64]
+project = "XapaJIaMnu/translateLocally"
+license = "MIT"
+upstream_version = "0.0.2+8e31cff"
+url = "https://github.com/XapaJIaMnu/translateLocally/releases/download/latest/translateLocally-v0.0.2+8e31cff-Ubuntu-20.04.x86-64.deb"
+size = 10882730
+sha256 = "4e949b3478f7e01aea13cf01ccf2ffbb46883a287423c8b4ce1f9c5e01751256"
+binary_path = "usr/bin/translateLocally"
+binary_size = 46480664
+binary_sha256 = "ed01c8629664501d739bdd2e38f2360c0424952522ea60f3a1a13a315b3a214a"

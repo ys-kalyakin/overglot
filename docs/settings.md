@@ -41,8 +41,9 @@ The settings window has a left navigation rail:
 - **Overlay** — live appearance preview, presets, position, text, panel,
   history, pending placeholder, and dialogue behavior.
 - **Translation** — source and target languages, translation style, context,
-  game information, the OpenAI-compatible endpoint, model, streaming toggle,
-  and credential.
+  game information, the engine chain (enable, order, primary), the selected
+  engine's own panel (OpenAI-compatible, Ollama, DeepL, Google, Bergamot
+  models), and credentials.
 - **Capture** — capture permission, game monitor, subtitle region, capture FPS,
   and OCR model management.
 - **Advanced** — backends, pipeline timing, dialogue queue and concurrency,
@@ -197,7 +198,7 @@ frame or a portal permission grant. The game monitor and **Выбрать на
 
 ## Languages and context
 
-The language, context, game-information, and provider controls are on the
+The language, context, game-information, and engine controls are on the
 Translation page.
 
 - Source mode: `auto`, `ja`, or `en` (per profile).
@@ -213,11 +214,54 @@ Translation page.
   to the active profile and applies to subsequent translations without a
   restart. The cache is not cleared; entries are separated by style and can be
   reused when switching back.
-- Provider preset: DeepSeek, Generic, or Local. DeepSeek fills the default base
-  URL and model; Local fills a loopback URL and makes the key optional
-  (global).
-- Base URL and model: `translation.openai.base_url` and
-  `translation.openai.model` (global).
+- **Движки перевода** (engine chain): every engine type the build supports is
+  listed with its enabled state. The first enabled engine is the primary and
+  is marked **Основной**; the following ones are fallbacks in the displayed
+  order. Enable another engine with its button under **Включить**, reorder
+  with **↑/↓**, promote with **Сделать основным**, and remove with
+  **Отключить**. The last remaining engine cannot be disabled. The default
+  chain holds the single `openai` engine, so translation behavior is
+  unchanged. Every edit auto-saves and applies to subsequent lines without a
+  restart; the cache is not cleared.
+- **Настройки** selects which enabled engine's panel is shown below the chain:
+  - `OpenAI-совместимый движок` — provider preset (DeepSeek, Generic, Local),
+    base URL, model, streaming toggle, credential requirement, extra request
+    fields, and the API key controls. DeepSeek fills the default base URL and
+    model; Local fills a loopback URL and makes the key optional (global).
+    Base URL and model are `translation.openai.base_url` and
+    `translation.openai.model`; streaming is `translation.openai.stream`;
+    the credential requirement is `translation.openai.api_key_required`;
+    extra fields are `translation.openai.extra_body`.
+  - `Локальный Ollama` — server address (`translation.ollama.host`), model
+    (`translation.ollama.model`, required while the engine is enabled),
+    streaming toggle, and a **Проверить сервер** probe. Ollama receives the
+    same context, notes, and style prompt as the OpenAI engine.
+  - `DeepL` — authentication key (`translation.deepl.api_key`) with save and
+    remove controls. A key ending in `:fx` selects the free host. Without a
+    key the engine is disabled with an actionable error; the chain falls
+    through.
+  - `Google Translate` — no settings and no key; it starts working as soon as
+    it is enabled.
+  - `Bergamot (офлайн)` — model-package management for the configured pair:
+    pick the source language, see the package plan (a direct package, or the
+    `ja-en` + `en-ru` pivot pair), each package's state, and download progress,
+    then **Скачать / восстановить**, **Удалить пакет**, or **Обновить**.
+    Download and repair apply to every package the plan needs; removal deletes
+    them all. Packages live in
+    `$XDG_DATA_HOME/overglot/bergamot/translateLocally/<pair>/` and include the
+    generated engine config and `model_info.json`.
+    While a planned package is missing the engine is marked unavailable with an
+    explanation naming the package; a pair without a published package stays
+    unavailable and has no download action.
+    The same panel shows the prebuilt engine: **Скачать движок** when the
+    catalog has an artifact for the platform, its progress, or the installed
+    binary path. The binary is not part of the distribution: the button
+    downloads the pinned `.deb`, verifies it and the extracted binary, and
+    installs `translateLocally` under
+    `$XDG_DATA_HOME/overglot/bergamot/bin/`. When no artifact is catalogued, the
+    panel explains the manual route through `OVERGLOT_BERGAMOT_ENGINE`.
+- **On the config file:** the chain is `translation.engines`, an ordered list
+  of kind names. Old configurations migrate to `["openai"]` automatically.
 - Streaming toggle: `translation.openai.stream` (global, default on).
 - Credential requirement: `translation.openai.api_key_required` (global).
 - Extra request fields: optional JSON object in
@@ -231,8 +275,11 @@ Translation page.
 Changing the languages, context, or game information affects the next request
 and does not clear the translation cache: entries are keyed by the active
 context, and returning to an earlier context can reuse them. Changing the
-provider or model also changes the key; the bounded journal prunes old
-entries.
+active engine, its endpoint, or its model also changes the key; the bounded
+journal prunes old entries, and switching back reuses the earlier entries.
+The overall per-line deadline (`translation.openai.timeout_ms`, default 5 s)
+bounds every engine attempt for one line together, so a longer chain needs a
+larger timeout.
 
 ## Overlay appearance editor
 

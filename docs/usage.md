@@ -310,9 +310,21 @@ automatically on the next launch.
 
 Frames stay on the machine and are processed by the local OCR engine. Only the
 recognized text, the target language, the limited previous-line context, and
-the configured game notes are sent to the configured translation provider. With
-a local OpenAI-compatible endpoint, that text stays on the machine too. Model
-downloads are the only other network traffic. Images are never uploaded.
+the configured game notes are sent to the configured translation engine:
+
+- `openai` and `ollama` receive the full prompt (context, notes, style); a
+  local Ollama server keeps that text on the machine.
+- `deepl` and `google` receive only the recognized text and the language pair.
+- `bergamot` runs entirely offline; nothing leaves the machine.
+
+Selecting `deepl` or `google` adds that third-party service as a text
+recipient; enable them only if that is acceptable. Images are never uploaded.
+Downloads of OCR models, Bergamot model packages, and the prebuilt Bergamot
+engine are the only other network traffic.
+
+When a fallback chain is configured, a line may be sent to more than one
+enabled engine: the primary first, then the next engine when the attempt
+fails.
 
 ## Current limitations
 
@@ -324,5 +336,11 @@ downloads are the only other network traffic. Images are never uploaded.
   dual-monitor check is pending.
 - Live provider latency, streaming time-to-first-token, and the full end-to-end
   run require a real endpoint and one portal grant; see `docs/performance.md`.
+- The Bergamot engine binary is not bundled: offline translation works only
+  after **Скачать движок** installs the pinned `translateLocally` build and the
+  pair's model packages are downloaded. A deployment can replace the model
+  catalog (`OVERGLOT_BERGAMOT_REGISTRY`) or the engine catalog
+  (`OVERGLOT_BERGAMOT_ENGINE_REGISTRY`), and a user can supply a binary through
+  `OVERGLOT_BERGAMOT_ENGINE`.
 - Duplicate/noise filtering has unit and fixture coverage; a live game-session
   check of both blank and active subtitle regions remains pending.

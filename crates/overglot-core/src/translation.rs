@@ -4,6 +4,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::language::Language;
+
 /// A fixed, reviewed translation voice. The id is stable and is stored in the
 /// game profile; the model-facing instructions live in the translation crate.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +99,114 @@ impl FromStr for TranslationStyle {
             other => Err(TranslationStyleError(other.to_owned())),
         }
     }
+}
+
+/// The selectable translation engine types. The list is extensible; adding a
+/// kind does not change the others.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineKind {
+    /// Any OpenAI-compatible chat-completions endpoint.
+    #[default]
+    OpenAi,
+    /// Offline NMT running locally through the Bergamot sidecar.
+    Bergamot,
+    /// The credential-free Google Translate web endpoint.
+    Google,
+    /// A local Ollama server.
+    Ollama,
+    /// The DeepL API.
+    Deepl,
+}
+
+impl EngineKind {
+    /// Every kind in a stable order for the settings UI.
+    pub const ALL: [Self; 5] = [
+        Self::OpenAi,
+        Self::Ollama,
+        Self::Deepl,
+        Self::Google,
+        Self::Bergamot,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Bergamot => "bergamot",
+            Self::Google => "google",
+            Self::Ollama => "ollama",
+            Self::Deepl => "deepl",
+        }
+    }
+
+    /// The name shown in the settings UI and diagnostics.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI-compatible",
+            Self::Bergamot => "Bergamot (offline)",
+            Self::Google => "Google Translate",
+            Self::Ollama => "Ollama",
+            Self::Deepl => "DeepL",
+        }
+    }
+
+    /// Whether the engine type can stream partial text at all. Plain-text
+    /// engines never stream; instruction-capable engines stream when their
+    /// own settings enable it.
+    pub fn streams(self) -> bool {
+        matches!(self, Self::OpenAi | Self::Ollama)
+    }
+}
+
+impl fmt::Display for EngineKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("unsupported translation engine: {0}")]
+pub struct EngineKindError(pub String);
+
+impl FromStr for EngineKind {
+    type Err = EngineKindError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "openai" => Ok(Self::OpenAi),
+            "bergamot" => Ok(Self::Bergamot),
+            "google" => Ok(Self::Google),
+            "ollama" => Ok(Self::Ollama),
+            "deepl" => Ok(Self::Deepl),
+            other => Err(EngineKindError(other.to_owned())),
+        }
+    }
+}
+
+/// The source language inferred from recognized glyphs: Japanese kana/kanji
+/// ranges select Japanese, everything else English.
+pub fn infer_source_language(text: &str) -> Language {
+    let has_japanese = text.chars().any(|character| {
+        matches!(character,
+            '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+        )
+    });
+    if has_japanese {
+        Language::Ja
+    } else {
+        Language::En
+    }
+}
+
+/// The language pair an engine is asked about: the recognized source language
+/// and the configured target language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanguagePair<'a> {
+    pub source: Language,
+    pub target: &'a str,
 }
 
 /// One previous source line and its displayed translation.
@@ -253,6 +363,22 @@ where
 pub trait Translator: Send + Sync {
     fn name(&self) -> &str;
 
+    /// The engine type this translator implements.
+    fn kind(&self) -> EngineKind;
+
+    /// Whether the engine can translate this language pair. An unsupported
+    /// pair is an engine failure; in a chain it falls through to the next
+    /// engine, and as the only engine it is an actionable error.
+    fn supports(&self, _pair: LanguagePair) -> bool {
+        true
+    }
+
+    /// Whether this engine delivers partial text when streaming is enabled.
+    /// Defaults to the engine type's static capability.
+    fn streams(&self) -> bool {
+        self.kind().streams()
+    }
+
     async fn translate(&self, request: &TranslationRequest) -> Result<String, TranslationError>;
 
     /// Translates while forwarding partial text to `sink`. The default keeps
@@ -263,5 +389,80 @@ pub trait Translator: Send + Sync {
         _sink: &dyn TranslationDeltaSink,
     ) -> Result<String, TranslationError> {
         self.translate(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_kinds_parse_from_their_config_names() {
+        for kind in EngineKind::ALL {
+            assert_eq!(kind.as_str().parse::<EngineKind>().unwrap(), kind);
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{}\"", kind.as_str())
+            );
+            assert_eq!(
+                serde_json::from_str::<EngineKind>(&format!("\"{}\"", kind.as_str())).unwrap(),
+                kind
+            );
+        }
+        assert!("transformer".parse::<EngineKind>().is_err());
+        assert!("".parse::<EngineKind>().is_err());
+    }
+
+    #[test]
+    fn engine_display_names_are_unique_and_non_empty() {
+        let names: Vec<&str> = EngineKind::ALL
+            .iter()
+            .map(|kind| kind.display_name())
+            .collect();
+        for name in &names {
+            assert!(!name.trim().is_empty());
+        }
+        let unique: std::collections::HashSet<&str> = names.into_iter().collect();
+        assert_eq!(unique.len(), EngineKind::ALL.len());
+    }
+
+    #[test]
+    fn only_instruction_capable_engines_stream() {
+        assert!(EngineKind::OpenAi.streams());
+        assert!(EngineKind::Ollama.streams());
+        assert!(!EngineKind::Deepl.streams());
+        assert!(!EngineKind::Google.streams());
+        assert!(!EngineKind::Bergamot.streams());
+    }
+
+    #[test]
+    fn the_default_translator_descriptor_covers_every_pair() {
+        struct AnyEngine;
+
+        #[async_trait]
+        impl Translator for AnyEngine {
+            fn name(&self) -> &str {
+                "any"
+            }
+
+            fn kind(&self) -> EngineKind {
+                EngineKind::Google
+            }
+
+            async fn translate(
+                &self,
+                _request: &TranslationRequest,
+            ) -> Result<String, TranslationError> {
+                Ok("ок".into())
+            }
+        }
+
+        let engine = AnyEngine;
+        assert_eq!(engine.kind(), EngineKind::Google);
+        assert!(engine.supports(LanguagePair {
+            source: Language::Ja,
+            target: "ru",
+        }));
+        assert!(!engine.streams(), "google never streams");
     }
 }

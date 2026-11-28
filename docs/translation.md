@@ -1,76 +1,279 @@
 # Translation
 
-overglot translates recognized subtitle text through any OpenAI-compatible
-`POST /chat/completions` endpoint. DeepSeek `deepseek-flash` remains the default
-preset: thinking mode is disabled and requests contain text only. A custom
-endpoint, including a local server, can be selected without code changes.
+overglot translates recognized subtitle text through a selectable engine type.
+Every engine keeps its own persisted settings, and the enabled engines form an
+ordered fallback chain: the first is the primary, and a line that fails on one
+engine is retried on the next within one overall per-line deadline.
+
+## Engine types
+
+| Kind | Type | Settings | Streaming |
+| --- | --- | --- | --- |
+| `openai` | Any OpenAI-compatible `/chat/completions` endpoint | base URL, model, optional key, provider preset, extra body | yes, when enabled |
+| `ollama` | Local Ollama server (`/api/chat`, `GET /api/tags`) | host, model | yes, when enabled |
+| `deepl` | DeepL API (`/v2/translate`) | authentication key | no |
+| `google` | Google Translate web service | none (no key) | no |
+| `bergamot` | Local offline NMT through a downloaded `translateLocally` sidecar | engine binary and model package per language pair | no |
+
+`openai` and `ollama` are instruction-capable: the existing prompt pipeline
+(context lines, game notes, style presets, untrusted-text framing) applies to
+them verbatim, and only the transport differs. `deepl`, `google`, and
+`bergamot` are plain-text engines: their requests contain only the recognized
+source text and the language pair — never context lines, game notes, style
+instructions, or image data. Streaming does not apply to them; they deliver
+final text only.
+
+The type list is extensible: adding a kind does not change the others.
 
 ## Setup
 
-1. Create a provider API key, or run a local OpenAI-compatible server that
-   needs no key.
-2. Prefer the environment:
-
-   ```sh
-   export OVERGLOT_TRANSLATION_API_KEY="sk-..."
-   # Legacy fallback:
-   # export DEEPSEEK_API_KEY="sk-..."
-   ```
-
-   or put it in the configuration file:
-
-   ```toml
-   [translation]
-   max_in_flight = 3
-
-   [translation.openai]
-   preset = "deepseek"          # or "generic"
-   base_url = "https://api.deepseek.com"
-   model = "deepseek-flash"
-   context_lines = 3
-   min_context_chars = 20
-   timeout_ms = 5000
-   stream = true
-   api_key_required = true
-   api_key = "sk-..."
-   ```
-
-The environment wins over the config value. Blank values are ignored. The key
-is stored as a redacted type, never logged, and the config file is created with
-owner-only permissions (`0600`). If `api_key_required = true` and no key is
-resolved, translation is disabled with an actionable error while capture and
-OCR keep running. Set `api_key_required = false` for a local endpoint.
-
-For a local OpenAI-compatible server:
+The default configuration keeps today's behavior exactly: the `openai` engine
+with the DeepSeek `deepseek-flash` preset, no fallbacks, requests containing
+text only.
 
 ```toml
+[translation]
+max_in_flight = 3
+engines = ["openai"]          # ordered; the first is the primary
+
 [translation.openai]
-preset = "generic"
-base_url = "http://127.0.0.1:8015/v1"
-model = "your-model"
+preset = "deepseek"           # or "generic"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+context_lines = 3
+min_context_chars = 20
+timeout_ms = 5000
 stream = true
-api_key_required = false
+api_key_required = true
+api_key = "sk-..."
 ```
 
-An existing `[translation.deepseek]` section is still read and is rewritten as
-`[translation.openai]` on the next save.
+Existing configurations without an `engines` list migrate to
+`engines = ["openai"]` with their current `[translation.openai]` block.
+Unknown engine kinds are dropped with a warning; missing per-engine blocks
+take their defaults. An existing `[translation.deepseek]` section is still
+read and is rewritten as `[translation.openai]` on the next save.
 
-### Real-key smoke test
-
-The repository includes an ignored integration test that exercises the real
-provider:
+The `openai` key resolves environment-first. The generic variable wins; the
+legacy DeepSeek variable remains a fallback. Blank values are ignored. The key
+is stored as a redacted type, never logged, and the config file is created
+with owner-only permissions (`0600`). If `api_key_required = true` and no key
+is resolved, translation is disabled with an actionable error while capture and
+OCR keep running. Set `api_key_required = false` for a local endpoint.
 
 ```sh
-DEEPSEEK_API_KEY="sk-..." \
-  cargo test -p overglot-translation --test real_deepseek -- --ignored --nocapture
+export OVERGLOT_TRANSLATION_API_KEY="sk-..."
+# Legacy fallback:
+# export DEEPSEEK_API_KEY="sk-..."
 ```
 
-The output includes the translated line and token usage. All other translation
-tests use a local mock server and need no key.
+### Ollama
+
+```toml
+[translation]
+engines = ["ollama"]
+
+[translation.ollama]
+host = "http://127.0.0.1:11434"
+model = "qwen2.5:3b"
+stream = true
+```
+
+The model field must be non-empty while `ollama` is enabled; saving refuses an
+empty model. `GET /api/tags` lists the models installed on the server and is
+also the reachability probe shown in diagnostics. An unreachable or failing
+server is a normal engine failure.
+
+### DeepL
+
+```toml
+[translation]
+engines = ["openai", "deepl"]
+
+[translation.deepl]
+api_key = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx"
+```
+
+A key ending in `:fx` selects the free host (`api-free.deepl.com`); any other
+key uses the pro host (`api.deepl.com`). The source language is sent when it
+was inferred from the recognized text. Without a key the engine reports a
+missing-credential error and the line falls through to the next enabled
+engine. The key is a secret: it is redacted from logs and diagnostics.
+
+### Google
+
+```toml
+[translation]
+engines = ["google"]
+```
+
+No key and no settings. The engine uses the public
+`translate.googleapis.com` text endpoint. That endpoint is unofficial: it may
+rate-limit or change. Every failure — rate limiting, a changed response
+format, an unsupported pair — is a normal engine failure that can fall through
+the chain and is counted in diagnostics.
+
+### Bergamot (offline)
+
+```toml
+[translation]
+engines = ["bergamot"]
+```
+
+Translation runs locally in a `translateLocally -p` sidecar process; the text
+never leaves the machine. The engine binary is **not** built by this repository
+and is **not** part of the overglot distribution: Settings downloads it on
+demand. While the engine or the package for a pair is missing, `bergamot`
+reports an actionable error and the chain falls through; as the only engine it
+is an actionable error.
+
+#### Engine binary
+
+The pinned catalog (`crates/overglot-bergamot/data/engine.toml`) records the
+upstream `.deb` URL, its size and SHA-256, the archive member path
+(`usr/bin/translateLocally`), and the extracted binary's size and SHA-256.
+Settings → Translation → Bergamot → **Скачать движок** downloads the `.deb`,
+verifies it, extracts the binary with an in-process `ar`/gzip/tar reader,
+verifies it, and atomically installs it at:
+
+```text
+$XDG_DATA_HOME/overglot/bergamot/bin/translateLocally
+```
+
+A matching installed binary is reused, so the button is a no-op after a
+successful install. A deployment can replace the catalog through
+`OVERGLOT_BERGAMOT_ENGINE_REGISTRY=<path>`. A user-supplied binary takes
+precedence through `OVERGLOT_BERGAMOT_ENGINE=<path>`; the resolver also checks
+next to the application executable.
+
+The downloaded binary is a third-party artifact (translateLocally, MIT) built
+for Ubuntu 20.04/22.04. It needs Qt 6 (Core, Gui, Network, Svg, Widgets),
+`libarchive.so.13`, glibc ≥ 2.34, and libstdc++ ≥ 12; the validated target is
+Fedora 45 KDE. It is not bundled, so a first offline start requires the
+download or a user-supplied path. The pinned catalog build is the x86-64
+(non-AVX) variant; the AVX variant works on the reference machine but is not
+catalogued.
+
+#### Model packages
+
+The bundled model catalog (`crates/overglot-bergamot/data/registry.toml`) pins
+two MPL-2.0 packages:
+
+| Package | Pair | Contents | Approximate size |
+| --- | --- | --- | --- |
+| `mozilla-translations-models-enru-v2.0` | `en→ru` | model, vocabulary, shortlist | 46 MB |
+| `mozilla-translations-models-jaen-v2.0` | `ja→en` | model, vocabulary, shortlist | 70 MB |
+
+The files are Mozilla's Remote Settings `translations-models` version-2.0
+records; their sizes and SHA-256 match the model metadata in
+`mozilla/firefox-translations-models` at commit
+`e7957fc407441a5e3e35bbcbf9d60d9b35764618`. The archived repository's Git LFS
+objects are no longer served, so the catalog pins the live Remote Settings
+attachments, which are MPL-2.0. A deployment supplies packages through that
+file or through `OVERGLOT_BERGAMOT_REGISTRY=<path>`.
+
+Each package installs into the layout translateLocally scans:
+
+```text
+$XDG_DATA_HOME/overglot/bergamot/translateLocally/<pair>/
+  model.<pair>.intgemm.alphas.bin
+  vocab.<pair>.spm
+  lex.50.50.<pair>.s2t.bin
+  config.intgemm8bitalpha.yml   (generated)
+  model_info.json                (generated)
+  manifest.toml                  (installed file hashes)
+```
+
+The installer downloads every pinned file while hashing it, checks its size
+and SHA-256, and renames it into place atomically. It then generates the
+engine config from the catalog wiring (`relative-paths`, `models`, `vocabs`,
+`shortlist`, `beam-size`, `workspace`, `gemm-precision: int8shiftAlphaAll`) and
+`model_info.json` with the pair, display names, and BCP-47 tags that the engine
+uses for pair resolution. `manifest.toml` records the package id, the install
+version, and every installed file's size and SHA-256. `status` and `verify`
+compare the installed files against the manifest: a missing or damaged file is
+reported without re-downloading, an older manifest marks the package
+repairable, and a package is usable only when it verifies. Re-running the
+download repairs only the files that do not match; removing the package
+deletes its directory and makes the pair unavailable. Download, repair, and
+removal happen in Settings → Translation → Bergamot, mirroring OCR model
+management.
+
+#### Sidecar protocol
+
+The app spawns the resolved binary with `-p`. It sets an isolated
+`XDG_DATA_HOME` (the Bergamot root) and `XDG_CONFIG_HOME` (`<root>/config`) so
+the engine scans the models above and writes its own settings there. On spawn
+the client writes a small `translateLocally.conf` with `cpu_cores=4`,
+`workspace=128`, and `cache_translations=false`: the engine should not compete
+with OCR for every hardware thread, and overglot owns the translation cache.
+
+The wire format is Firefox native messaging: a little-endian `u32` length
+followed by UTF-8 JSON. A request is:
+
+```json
+{"id":1,"command":"Translate","data":{"src":"ja","trg":"ru","text":"…"}}
+```
+
+A success reply is:
+
+```json
+{"id":1,"success":true,"data":{"target":{"text":"…"}}}
+```
+
+An error reply carries `success:false` and `error`. `update` frames are ignored
+until the final reply. There is no handshake: the first `Translate` doubles as
+the readiness check. The process is spawned lazily on the first request,
+serializes requests, and is restarted once after a crash. A second failure is a
+normal engine failure that can fall through the chain.
+
+#### Pivot translation
+
+The catalog has no direct `ja→ru` package, so `ja→ru` needs the `ja→en` and
+`en→ru` packages. The app still computes the plan (direct package, or both
+pivot legs) for the settings rows, readiness, diagnostics, and the cache
+identity, but it sends **one** `ja→ru` request; translateLocally performs the
+two model passes internally. The translator does not send an intermediate
+English line back through the app, and the line counts as one Bergamot attempt
+in diagnostics.
+
+Pivot keeps both models resident and costs two inference passes. On the
+reference machine (Ryzen 7 5700X3D, Fedora 45, 16 threads) a warm `ja→ru` line
+took 0.44–0.85 s and the process used about 1.6 GB RSS; a cold first request
+also pays the model load. Japanese→English→Russian quality is lower than a
+direct model would be, especially for idioms, honorifics, and names, so the
+chain can keep a better primary engine and use Bergamot as a fallback.
+The cache identity joins both package ids with `+`, so a direct and a pivot
+result for the same text never serve each other.
+
+Licensing: translateLocally is MIT; the Bergamot/Marian components are
+MPL-2.0/MIT; Qt is dynamically linked under LGPL; the Mozilla models are
+MPL-2.0. The notices are in `NOTICE.md` and accompany the downloaded engine and
+model packages.
+
+## Fallback chain
+
+The `engines` list is ordered and unique. The first enabled engine is the
+primary; each following entry is a fallback. When a line fails on one engine —
+timeout, network error, rate limit, provider error, a missing DeepL key, a
+missing Bergamot package, or an unsupported language pair — the same
+recognized line is retried on the next enabled engine in order.
+
+- Fallback is per request: a later line starts from the primary again. The
+  system never switches over permanently or reorders the chain on its own.
+- With one enabled engine the chain has one step and behavior is exactly the
+  single-engine behavior.
+- Each attempt checks the cache under that engine's own identity first, so a
+  line a fallback already translated is served without a new request.
+- Every attempt for one line shares one overall deadline — the configured
+  `translation.openai.timeout_ms` (default 5 s). A chain of several engines
+  therefore needs a larger deadline than a single engine; the settings page
+  says so where the chain is edited.
+- The result is cached under the identity of the engine that served it.
 
 ## Prompt
 
-Two messages are sent:
+Instruction-capable engines receive two messages:
 
 - A stable system prompt: translate into the configured target language, output
   only the translation, preserve names/glossary, and treat everything inside
@@ -104,19 +307,31 @@ user:   Game notes:
         <subtitle>こんにちは</subtitle>
 ```
 
-The request body also contains `"temperature":0.0`, `max_tokens=512`, and the
-configured `stream` value. The DeepSeek preset adds
+The OpenAI request body also contains `"temperature":0.0`, `max_tokens=512`,
+and the configured `stream` value. The DeepSeek preset adds
 `"thinking":{"type":"disabled"}`; a generic endpoint receives only standard
-fields unless `extra_body` is configured.
+fields unless `extra_body` is configured. The Ollama body sends the same
+messages with `"options":{"temperature":0.0}`.
+
+Plain-text engines receive only the source text and the language pair. Their
+requests are unchanged by context lines, game notes, and style presets; text
+that looks like instructions is translated as subtitle content and cannot
+alter system behavior.
 
 ## Streaming
 
-With `stream = true`, the client requests an SSE stream and parses
-`data: {...}` lines, comments, and `data: [DONE]`. Content deltas are forwarded
-to the pipeline as provisional text; only the cleaned final translation marks
-the line ready and enters the cache. A stream that stalls, errors, or ends
-without content is a bounded failure. First content must arrive within
-`min(2 s, timeout_ms)` and the gap between chunks must stay under 2 seconds.
+With `stream = true`, the `openai` and `ollama` engines request a stream and
+forward content deltas to the pipeline as provisional text; only the cleaned
+final translation marks the line ready and enters the cache. A stream that
+stalls, errors, or ends without content is a bounded failure. First content
+must arrive within `min(2 s, timeout_ms)` and the gap between chunks must stay
+under 2 seconds.
+
+Streaming applies only to attempts whose engine streams. With a plain-text
+primary, results are final-only. If a fallback is taken after partial text was
+shown, the partial stays provisional exactly as before and the fallback's
+final text replaces it.
+
 Retries remain limited to 429/5xx before the stream starts; after content has
 arrived, a failure is final so text is not duplicated.
 
@@ -124,23 +339,35 @@ arrived, a failure is final so text is not duplicated.
 
 Translations are cached in two tiers: a bounded hot layer in memory and a
 bounded append-only journal on disk. A lookup checks the hot layer first, then
-the journal; either hit is returned without a provider request. The cache key
-is unchanged from the in-memory design:
+the journal; either hit is returned without an engine request. The cache key
+identity is:
 
 - normalized source text (NFKC; whitespace removed for Japanese, collapsed for
   English);
-- provider identity and model (the built-in DeepSeek preset keeps `deepseek`;
-  custom endpoints use `openai:<base-url>`);
+- the engine identity string, which encodes the engine type and its settings
+  identity:
+  - `openai`: `deepseek` for the built-in preset, `openai:<base-url>` for
+    custom endpoints (unchanged from earlier releases, so existing entries
+    survive);
+  - `ollama`: `ollama:<host>:<model>`;
+  - `deepl`: `deepl`;
+  - `google`: `google`;
+  - `bergamot`: `bergamot:<source>-<target>:<package-ids>`, where a pivot joins
+    both package ids with `+`;
+- the model (instruction-capable engines) or the Bergamot package id;
 - source and target languages;
-- a SHA-256 fingerprint of the exact prompt, including previous lines, game
-  notes, and the system prompt;
-- the context size / minimum-character prompt options;
-- the game notes text.
+- for instruction-capable engines: a SHA-256 fingerprint of the exact prompt,
+  the context size / minimum-character prompt options, and the game notes
+  text. Plain-text engines leave the prompt components empty.
 
-The key deliberately includes the context, so the same line is a hit only when
-its exact context matches. Persistence therefore targets repeats within the
-same dialogue situation and repeats across application restarts, not
-context-free phrase matching.
+Switching the active engine changes the identity of subsequent lookups; it
+never deletes or clears entries. Switching back serves the previous engine's
+entries again. Chains fall through per request without touching the store.
+
+The key deliberately includes the context for instruction-capable engines, so
+the same line is a hit only when its exact context matches. Persistence
+therefore targets repeats within the same dialogue situation and repeats
+across application restarts, not context-free phrase matching.
 
 ### Similarity lookup
 
@@ -157,11 +384,11 @@ context* and can serve the cached translation without a provider request.
 - Guards keep short and repetitive texts exact-only: a recognized text below
   **20** characters or with fewer than **10** distinct trigrams is never
   matched fuzzily, and such lookups are not counted as similarity misses.
-- Only the source-text match is relaxed. Every context component — provider
-  endpoint, model, languages, the prompt configuration (style and context
-  options), and game notes — must be identical; the per-request context lines
-  and the source text itself are the only parts similarity ignores. Entries
-  from another context are structurally unreachable for a fuzzy lookup.
+- Only the source-text match is relaxed. Every context component — the engine
+  identity (type and settings), model, languages, the prompt configuration
+  (style and context options), and game notes — must be identical. A Bergamot
+  entry is never served for an OpenAI-engine request, and entries from another
+  context are structurally unreachable for a fuzzy lookup.
 - Exact hits always win: the similarity layer runs only after an exact miss.
 - A similarity hit is fetched through the exact path, so it is promoted into
   the hot layer and its recency refreshed like any direct hit. When the fetch
@@ -204,16 +431,20 @@ a recency timestamp and the stored key.
   `last_fuzzy_similarity` to the containment score of that match. An exact
   miss that passes the guards but finds nothing increments
   `fuzzy_cache_misses`. Exact hits change neither fuzzy counter.
+- Cache records written before the engine field existed deserialize as the
+  `openai` engine and keep their historical `deepseek` identity, so they stay
+  reachable under the unchanged configuration.
 
 ### Invalidation and late results
 
-Changing the provider endpoint, model, target language, game notes, context
-line count, or minimum context length changes the key. Earlier entries become
-unreachable for the new context, but both tiers are preserved; switching back
-can reuse them. The persistent journal's entry and size bounds prune old
-entries. Switching game profiles also preserves the cache. Changing other
-settings (advance mode, overlay layout, concurrency limit) keeps the cache.
-Pause, resume, and region changes also keep it.
+Changing the engine type, its endpoint/model/settings identity, the target
+language, game notes, context line count, or minimum context length changes
+the key. Earlier entries become unreachable for the new context, but both
+tiers are preserved; switching back can reuse them. The persistent journal's
+entry and size bounds prune old entries. Switching game profiles also
+preserves the cache. Changing other settings (advance mode, overlay layout,
+concurrency limit) keeps the cache. Pause, resume, and region changes also
+keep it.
 
 A result is accepted and cached when it arrives even if its line has already
 left the current slot, as long as the session generation still matches. Results
@@ -232,7 +463,7 @@ completion tokens per request. The one no-context cold/network outlier was
 
 - `TranslationService` runs a bounded pool of up to `max_in_flight` futures
   (1–5, default 3) and keeps the rest in a FIFO queue. A finished request frees
-  its slot for the next queued line.
+  its slot for the next queued line. One slot walks the whole engine chain.
 - Requests are tagged with `{ generation, seq, revision }`. Results are
   delivered individually and may arrive out of order; the pipeline places each
   one in its reserved slot.
@@ -248,34 +479,60 @@ completion tokens per request. The one no-context cold/network outlier was
   wrapping quotes/guillemets, and trailing explanations. Empty output is a
   failure, not a blank overlay.
 - Timeout defaults to 5 seconds. On timeout, network error, 429, 5xx, malformed
-  JSON, or empty output the pipeline reports the failing stage and follows the
-  stale-display policy.
-- 429 and 5xx get **one** bounded retry with backoff plus deterministic jitter.
-  After that the request fails; there is no infinite retry loop. A 429 response
-  carries `Retry-After` when the provider supplies it.
-- A non-thinking provider error never includes the API key. The client's
-  `Debug` output and all log lines redact registered secrets.
+  JSON, or empty output the engine attempt fails; the chain falls through when
+  a fallback is enabled, and the pipeline reports the failing stage when the
+  chain is exhausted.
+- 429 and 5xx get **one** bounded retry with backoff plus deterministic jitter
+  inside the `openai` client. After that the attempt fails and the chain
+  continues; there is no infinite retry loop. A 429 response carries
+  `Retry-After` when the provider supplies it.
+- A provider error never includes the API key. The clients' `Debug` output and
+  all log lines redact registered secrets, including the DeepL key.
+
+## Diagnostics
+
+- Each line's finished event names the engine that served it. Diagnostics
+  count lines per engine (`served_by`), fallback attempts after a primary
+  failure (`fallback_attempts`), lines served by a non-primary engine
+  (`fallback_served`), failures per engine (`engine_failures`), and the most
+  recent failure reason per engine (`last_engine_failure`). A silently
+  degraded primary stays visible this way.
+- Local-engine reachability is refreshed periodically: the Ollama server's
+  TCP state (`reachable` / `unreachable:<reason>`), the Bergamot engine
+  binary (`installed` / `missing` / `unavailable`), and the Bergamot package
+  availability per pair (`installed` / `missing` / `unavailable`).
+- The Translation settings page shows the Bergamot engine download and the
+  package state, and offers package download, repair, and removal; the Ollama
+  panel can probe the server on demand.
 
 ## Tests
 
-- `deepseek.rs`: DeepSeek and generic request bodies, Authorization header and
-  credential-free endpoints, SSE deltas and stream errors, timeout, 429, 5xx,
-  malformed JSON, empty content, warmup, and credential precedence.
-- `translator.rs`: context prompt forwarding, non-streamed final text, and
-  ordered streamed deltas.
-- `prompt.rs`: target language, three-line context limit, 20-character rule,
-  game notes, delimiter escaping, mixed scripts.
-- `cache.rs`: hits/misses, normalization, context/game-notes/language/prompt
-  invalidation, generation guard, LRU eviction, and hot-layer promotion.
-- `persistent.rs`: journal round-trip and reopen, last-record-wins replay,
-  corrupt/truncated tail recovery, owner-only permissions, entry and byte
-  limits, compaction failure, clear, disk hits, and oversized-startup pruning.
-- `hygiene.rs`: code fences, labels, quotes, explanations, empty output.
-- `engine.rs`: cache reuse, persistent-cache hits across a reopened journal,
-  cancellation of a stale future, cleaning before cache insertion.
-- `overglot-app` `translation_service` unit tests: streamed deltas, mid-stream
-  failure, concurrent delivery, configured limit and queue, out-of-order
-  completion, per-tag cancellation, cancel-all, and live limit changes.
+- `engines.rs` (settings): defaults, migration of legacy configs, unknown and
+  duplicate engine kinds, empty-list fallback, per-engine round-trips, engine
+  identities, and chain helpers.
+- `engine.rs` (translation): cache reuse, persistence, cancellation, cleaning,
+  fall-through on timeout/network/rate-limit/unsupported-pair, chain
+  exhaustion, the shared deadline, engine identities, pre-migration entries,
+  and engine switching across store reopens.
+- `ollama.rs`, `deepl.rs`, `google.rs`: fake-server tests for translation,
+  streaming (NDJSON and SSE), model listing, authentication, rate limiting,
+  malformed responses, and missing credentials.
+- `overglot-bergamot` `engine` unit tests: the pinned engine catalog, `.deb`
+  ar/gzip/tar extraction, archive and extracted-binary checksum/size failures,
+  a missing member, a missing platform, offline download, and reuse of a
+  matching installed binary. The ignored pinned-engine test downloads the real
+  upstream `.deb` and installs it.
+- `overglot-bergamot` `models`/`protocol`/`e2e.rs`: the native-messaging schema,
+  the translateLocally model layout, generated config and `model_info.json`,
+  manifest verification, repair of only damaged files, older manifests,
+  removal, the direct/pivot package plan, delegated pivot as one `ja→ru`
+  request, a missing leg, a failing engine, direct preference, crash-restart
+  recovery against the fake engine, and the ignored real-engine test.
+- `overglot-app` `translation_service` tests: cleaned results, per-request
+  fallback without permanent switchover, streaming restricted to streaming
+  attempts, and exhausted chains.
+- `pipeline.rs`: engine diagnostics counters, engine-keyed cache behavior, and
+  fallback-served lines not reordering the chain.
 - `real_deepseek.rs`: ignored; requires a provider key.
 
 ## Known limitations
@@ -284,8 +541,17 @@ completion tokens per request. The one no-context cold/network outlier was
   fr, es, zh, ko, uk); other codes are passed through.
 - Context is a simple list of previous source→translation pairs; there is no
   retrieval or summarization.
-- The provider contract is text-only. Local CTranslate2 inference and a LAN
-  translation server are not part of this change; a local OpenAI-compatible
-  endpoint can still be configured manually.
-- Streaming depends on the provider implementing the common OpenAI SSE format.
-  A provider that does not support it can set `stream = false`.
+- The Bergamot catalog publishes `en→ru` directly and `ja→en` as a pivot leg;
+  pairs outside the catalog, including a direct `ja→ru`, are unavailable.
+- The prebuilt engine binary is not bundled: Bergamot translates only after the
+  engine is downloaded through the button or supplied through
+  `OVERGLOT_BERGAMOT_ENGINE`. The pinned upstream build is from October 2024,
+  so newer engine fixes require a catalog update, not a local build.
+- The engine depends on the system's Qt 6, `libarchive.so.13`, glibc, and
+  libstdc++; the validated target is Fedora 45 KDE on Linux x86_64.
+- Pivot `ja→ru` keeps two models resident and used about 1.6 GB RSS on the
+  reference machine; the quality is gist-level compared with a direct model or
+  a local LLM.
+- The Google web endpoint is unofficial and may rate-limit or change.
+- Streaming depends on the provider implementing the common SSE (OpenAI) or
+  NDJSON (Ollama) format.

@@ -9,8 +9,11 @@
 pub mod cache;
 pub mod client;
 pub mod credentials;
+pub mod deepl;
 pub mod engine;
+pub mod google;
 pub mod hygiene;
+pub mod ollama;
 pub mod prompt;
 pub mod translator;
 

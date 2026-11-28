@@ -91,14 +91,14 @@ impl ksni::Tray for OverglotTray {
     }
 
     fn title(&self) -> String {
-        if self.active_profile.is_empty() {
-            format!("overglot — {}", self.status.label())
+        let base = if self.active_profile.is_empty() {
+            "overglot".to_owned()
         } else {
-            format!(
-                "overglot — {} — {}",
-                self.active_profile,
-                self.status.label()
-            )
+            format!("overglot — {}", self.active_profile)
+        };
+        match &self.status {
+            TrayStatus::Error(message) => format!("{base} — {message}"),
+            _ => base,
         }
     }
 
@@ -361,6 +361,25 @@ mod tests {
             }),
             TrayStatus::Error("boom".into())
         );
+    }
+
+    #[test]
+    fn transient_pipeline_states_do_not_change_the_title() {
+        let (sender, _receiver) = mpsc::channel();
+        let mut tray = OverglotTray::new(sender);
+        tray.active_profile = "Persona 5 Royal".into();
+        for status in [
+            TrayStatus::Capturing,
+            TrayStatus::Translating,
+            TrayStatus::Showing,
+        ] {
+            tray.status = status;
+            assert_eq!(tray.title(), "overglot — Persona 5 Royal");
+        }
+        tray.status = TrayStatus::Paused;
+        assert_eq!(tray.title(), "overglot — Persona 5 Royal");
+        tray.status = TrayStatus::Error("boom".into());
+        assert!(tray.title().contains("boom"));
     }
 
     #[test]

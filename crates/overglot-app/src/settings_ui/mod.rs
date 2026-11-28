@@ -13,7 +13,11 @@ use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense,
     Stroke, Vec2,
 };
-use overglot_core::OutputInfo;
+use overglot_bergamot::{
+    BergamotModelError, BergamotModels, EngineCatalog, HttpDownloader as BergamotDownloader,
+    current_platform, engine_dir, install_engine, resolve_engine,
+};
+use overglot_core::{EngineKind, OutputInfo};
 use overglot_ocr::models::{HttpDownloader, ModelError, ModelManager, ModelManifest};
 use overglot_overlay::{
     output::query_outputs,
@@ -21,10 +25,11 @@ use overglot_overlay::{
 };
 use overglot_settings::{
     ControlClient, ControlCommand, ControlError, ControlReply, SettingsController, SettingsDraft,
-    SetupFacts, resolve_credential,
+    SetupFacts,
 };
 
 use crate::{
+    bergamot_ui::{BergamotUi, EngineUi, plan_rows},
     models::ModelUi,
     region_picker::{PickerUiState, SharedPickerUiState, picker_request},
 };
@@ -98,18 +103,22 @@ fn capture_permission_state(granted: bool, renewal: bool) -> (&'static str, &'st
     }
 }
 
-fn badge_label(paused: bool, runtime_status: &str) -> String {
-    if paused {
-        return "Пауза".into();
-    }
+/// The persistent UI badge. Active capture/translation phases are deliberately
+/// omitted: the pipeline cycles through them every few seconds, and showing
+/// every transient phase makes the toolbar and Overview flicker.
+fn runtime_badge(paused: bool, runtime_status: &str) -> Option<(String, Color32)> {
     let trimmed = runtime_status.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "" | "idle" => "Ожидание".into(),
-        "starting capture" => "Запуск захвата".into(),
-        "capturing" => "Захват".into(),
-        "translating" => "Перевод".into(),
-        "showing translation" => "Показ перевода".into(),
-        _ => trimmed.to_owned(),
+    let normalized = trimmed.to_ascii_lowercase();
+    if normalized.starts_with("error") {
+        return Some((trimmed.to_owned(), theme::ERROR));
+    }
+    if paused {
+        return Some(("Пауза".into(), theme::WARNING));
+    }
+    match normalized.as_str() {
+        "" | "idle" => Some(("Ожидание".into(), theme::MUTED)),
+        "starting capture" => Some(("Запуск захвата".into(), theme::WARNING)),
+        _ => None,
     }
 }
 
@@ -131,6 +140,24 @@ enum ModelEvent {
         total: Option<u64>,
     },
     Finished(Result<(), ModelError>),
+}
+
+enum BergamotModelEvent {
+    Progress {
+        pair: String,
+        file: String,
+        done: u64,
+        total: Option<u64>,
+    },
+    Finished {
+        pair: String,
+        result: Result<(), BergamotModelError>,
+    },
+}
+
+enum EngineEvent {
+    Progress { done: u64, total: Option<u64> },
+    Finished(Result<PathBuf, BergamotModelError>),
 }
 
 /// Shared handles the settings window observes and uses to steer the runtime.
@@ -173,7 +200,7 @@ impl SettingsPage {
             Self::Overview => "Состояние приложения и быстрые действия",
             Self::Profiles => "Игровые профили и переключение",
             Self::Overlay => "Внешний вид и поведение панели перевода",
-            Self::Translation => "Языки, контекст и OpenAI-совместимый провайдер",
+            Self::Translation => "Языки, контекст, движки перевода и их порядок",
             Self::Capture => "Монитор, регион субтитров и OCR-модели",
             Self::Advanced => "Технические настройки и диагностика",
             Self::Setup => "Шаги, которые нужно пройти до запуска перевода",
@@ -232,6 +259,13 @@ pub(crate) fn page_for_field(field: &str) -> Option<SettingsPage> {
         Some(SettingsPage::Translation)
     } else if field.starts_with("capture.") || field == "region" {
         Some(SettingsPage::Capture)
+    } else if field == "translation.engines"
+        || field.starts_with("translation.ollama.")
+        || field.starts_with("translation.deepl.")
+        || field.starts_with("translation.google.")
+        || field.starts_with("translation.bergamot.")
+    {
+        Some(SettingsPage::Translation)
     } else if field.starts_with("pipeline.")
         || field.starts_with("ocr.")
         || field.starts_with("translation.")
@@ -320,6 +354,20 @@ struct SettingsApp {
     runtime_picker: bool,
     runtime_status: Arc<Mutex<String>>,
     api_key_input: String,
+    deepl_key_input: String,
+    /// Which engine's settings panel is shown on the Translation page.
+    translation_panel: EngineKind,
+    /// The last Ollama reachability result from the manual probe.
+    ollama_probe: Option<Result<(), String>>,
+    /// The language pair whose bergamot package the management section acts
+    /// on, in `source-target` form.
+    bergamot_pair: String,
+    bergamot: BergamotUi,
+    bergamot_models: Arc<BergamotModels>,
+    bergamot_events: Option<Receiver<BergamotModelEvent>>,
+    engine: EngineUi,
+    engine_catalog: EngineCatalog,
+    engine_events: Option<Receiver<EngineEvent>>,
     profile_name_input: String,
     profile_rename_input: String,
     profile_delete: Option<String>,
@@ -372,6 +420,18 @@ impl SettingsApp {
             runtime_picker: handles.runtime_picker,
             runtime_status: handles.runtime_status,
             api_key_input: String::new(),
+            deepl_key_input: String::new(),
+            translation_panel: EngineKind::OpenAi,
+            ollama_probe: None,
+            bergamot_pair: String::new(),
+            bergamot: BergamotUi::new(),
+            bergamot_models: Arc::new(BergamotModels::with_default_registry(
+                overglot_bergamot::default_bergamot_root(),
+            )),
+            bergamot_events: None,
+            engine: EngineUi::new(),
+            engine_catalog: EngineCatalog::with_default_source(),
+            engine_events: None,
             profile_name_input: String::new(),
             profile_rename_input: active_profile_name,
             profile_delete: None,
@@ -388,6 +448,9 @@ impl SettingsApp {
             status: None,
         };
         app.refresh_models();
+        app.translation_panel = app.draft.config().translation.primary();
+        app.sync_bergamot_pair();
+        app.refresh_engine();
         app.page = initial_page(!app.setup_facts().is_complete());
         app
     }
@@ -429,9 +492,9 @@ impl SettingsApp {
             capture_granted: self.capture_granted.load(Ordering::SeqCst),
             region_confirmed: config.setup.region_confirmed,
             languages_confirmed: config.setup.languages_confirmed,
-            credential_present: !config.translation.openai.api_key_required
+            credential_present: config.primary_engine_ready()
                 || !self.api_key_input.trim().is_empty()
-                || resolve_credential(config.translation.openai.api_key.as_ref()).is_some(),
+                || !self.deepl_key_input.trim().is_empty(),
             models_ready: self.models_ready,
         }
     }
@@ -499,6 +562,209 @@ impl SettingsApp {
         self.model.remove_finished(&result);
         self.refresh_models();
         let _ = self.send(UiCommand::SettingsChanged);
+    }
+
+    /// The pair the bergamot section acts on: the configured target language
+    /// with the recognized source the user picked.
+    fn sync_bergamot_pair(&mut self) {
+        if self.bergamot_pair.is_empty() {
+            let target = self
+                .draft
+                .config()
+                .general
+                .target_language
+                .trim()
+                .to_owned();
+            let source = match self.draft.config().general.source_language {
+                overglot_core::SourceLanguage::Ja => "ja",
+                _ => "en",
+            };
+            self.bergamot_pair = format!("{source}-{target}");
+            self.refresh_bergamot();
+        }
+    }
+
+    fn refresh_bergamot(&mut self) {
+        let pair = self.bergamot_pair.clone();
+        if pair.is_empty() {
+            return;
+        }
+        let rows = plan_rows(&self.bergamot_models, &pair);
+        self.bergamot.refresh_plan(&pair, &rows);
+    }
+
+    fn start_bergamot_download(&mut self) {
+        let pair = self.bergamot_pair.clone();
+        if pair.is_empty() || !self.bergamot.begin_download(&pair) {
+            return;
+        }
+        let legs: Vec<String> = self
+            .bergamot_models
+            .package_plan(&pair)
+            .packages()
+            .into_iter()
+            .map(|(leg, _)| leg.to_owned())
+            .collect();
+        if legs.is_empty() {
+            self.bergamot
+                .set_error(format!("no model package is published for the {pair} pair"));
+            return;
+        }
+        let models = Arc::clone(&self.bergamot_models);
+        let (sender, receiver) = mpsc::channel();
+        self.bergamot_events = Some(receiver);
+        thread::spawn(move || {
+            let downloader = BergamotDownloader::new();
+            for leg in legs {
+                let result = models.install_with_progress(
+                    &leg,
+                    &downloader,
+                    true,
+                    &mut |file, done, total| {
+                        let _ = sender.send(BergamotModelEvent::Progress {
+                            pair: pair.clone(),
+                            file: format!("{leg}: {file}"),
+                            done,
+                            total,
+                        });
+                    },
+                );
+                if let Err(error) = result {
+                    let _ = sender.send(BergamotModelEvent::Finished {
+                        pair,
+                        result: Err(error),
+                    });
+                    return;
+                }
+            }
+            let _ = sender.send(BergamotModelEvent::Finished {
+                pair,
+                result: Ok(()),
+            });
+        });
+    }
+
+    fn remove_bergamot(&mut self) {
+        let pair = self.bergamot_pair.clone();
+        if pair.is_empty() || !self.bergamot.begin_remove(&pair) {
+            return;
+        }
+        let legs: Vec<String> = self
+            .bergamot_models
+            .package_plan(&pair)
+            .packages()
+            .into_iter()
+            .map(|(leg, _)| leg.to_owned())
+            .collect();
+        let result = legs
+            .iter()
+            .try_for_each(|leg| self.bergamot_models.remove(leg));
+        self.bergamot.remove_finished(&pair, &result);
+        self.refresh_bergamot();
+        let _ = self.send(UiCommand::SettingsChanged);
+    }
+
+    fn poll_bergamot(&mut self) {
+        let mut finished = None;
+        let mut disconnected = false;
+        if let Some(receiver) = &self.bergamot_events {
+            loop {
+                match receiver.try_recv() {
+                    Ok(BergamotModelEvent::Progress {
+                        pair,
+                        file,
+                        done,
+                        total,
+                    }) => self.bergamot.progress(&pair, file, done, total),
+                    Ok(BergamotModelEvent::Finished { pair, result }) => {
+                        finished = Some((pair, result));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((pair, result)) = finished {
+            self.bergamot_events = None;
+            self.bergamot.download_finished(&pair, &result);
+            if result.is_ok() {
+                self.refresh_bergamot();
+                let _ = self.send(UiCommand::SettingsChanged);
+                self.status = Some("Модель Bergamot готова".into());
+            }
+            return;
+        }
+        if disconnected && self.bergamot.is_busy() {
+            self.bergamot_events = None;
+            self.bergamot
+                .set_error("процесс загрузки моделей Bergamot неожиданно завершился");
+        }
+    }
+
+    fn refresh_engine(&mut self) {
+        let installed = resolve_engine().ok().filter(|path| path.is_file());
+        let downloadable = self.engine_catalog.artifact(&current_platform()).is_some();
+        self.engine.refresh(installed.as_deref(), downloadable);
+    }
+
+    fn start_engine_download(&mut self) {
+        if !self.engine.begin_download() {
+            return;
+        }
+        let catalog = self.engine_catalog.clone();
+        let bin_dir = engine_dir();
+        let (sender, receiver) = mpsc::channel();
+        self.engine_events = Some(receiver);
+        thread::spawn(move || {
+            let result = install_engine(
+                &catalog,
+                &bin_dir,
+                &BergamotDownloader::new(),
+                &mut |done, total| {
+                    let _ = sender.send(EngineEvent::Progress { done, total });
+                },
+            );
+            let _ = sender.send(EngineEvent::Finished(result));
+        });
+    }
+
+    fn poll_engine(&mut self) {
+        let mut finished = None;
+        let mut disconnected = false;
+        if let Some(receiver) = &self.engine_events {
+            loop {
+                match receiver.try_recv() {
+                    Ok(EngineEvent::Progress { done, total }) => self.engine.progress(done, total),
+                    Ok(EngineEvent::Finished(result)) => {
+                        finished = Some(result);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = finished {
+            self.engine_events = None;
+            self.engine.download_finished(&result);
+            if result.is_ok() {
+                let _ = self.send(UiCommand::SettingsChanged);
+                self.status = Some("Движок Bergamot установлен".into());
+            }
+            return;
+        }
+        if disconnected && self.engine.is_busy() {
+            self.engine_events = None;
+            self.engine
+                .set_error("процесс загрузки движка Bergamot неожиданно завершился");
+        }
     }
 
     fn poll_models(&mut self) {
@@ -714,23 +980,11 @@ impl SettingsApp {
         }
     }
 
-    fn status_badge(&self) -> (String, Color32) {
-        let paused = self.paused.load(Ordering::SeqCst);
-        let runtime = self.runtime_status_text();
-        let normalized = runtime.trim().to_ascii_lowercase();
-        if normalized.starts_with("error") {
-            return (runtime.trim().to_owned(), theme::ERROR);
-        }
-        let color = if paused {
-            theme::WARNING
-        } else if normalized.is_empty() || normalized == "idle" {
-            theme::MUTED
-        } else if normalized == "starting capture" {
-            theme::WARNING
-        } else {
-            theme::SUCCESS
-        };
-        (badge_label(paused, &runtime), color)
+    fn status_badge(&self) -> Option<(String, Color32)> {
+        runtime_badge(
+            self.paused.load(Ordering::SeqCst),
+            &self.runtime_status_text(),
+        )
     }
 
     fn page_header(&mut self, ui: &mut egui::Ui, title: &str, subtitle: &str) {
@@ -811,8 +1065,9 @@ impl SettingsApp {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let (label, color) = self.status_badge();
-            theme::status_chip(ui, &label, color);
+            if let Some((label, color)) = self.status_badge() {
+                theme::status_chip(ui, &label, color);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button(RichText::new("Ещё").color(theme::MUTED), |ui| {
                     if ui.button("Открыть папку конфига").clicked() {
@@ -977,6 +1232,8 @@ impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_models();
+        self.poll_bergamot();
+        self.poll_engine();
         self.poll_picker(&ctx);
         self.poll_profile_changes();
         if self.draft.auto_save(&mut self.controller, Instant::now()) {
@@ -1025,7 +1282,11 @@ impl eframe::App for SettingsApp {
             )
             .show(ui, |ui| self.page_content(ui));
 
-        if self.model.is_busy() || self.draft.is_dirty() || self.picker_active() {
+        if self.model.is_busy()
+            || self.bergamot.is_busy()
+            || self.draft.is_dirty()
+            || self.picker_active()
+        {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
@@ -1097,11 +1358,26 @@ mod tests {
     }
 
     #[test]
-    fn badge_labels_starting_capture_distinctly() {
-        assert_eq!(badge_label(false, "Starting capture"), "Запуск захвата");
-        assert_eq!(badge_label(false, "Capturing"), "Захват");
-        assert_eq!(badge_label(false, "Idle"), "Ожидание");
-        assert_eq!(badge_label(true, "Starting capture"), "Пауза");
+    fn runtime_badges_show_only_stable_states() {
+        assert_eq!(
+            runtime_badge(false, "Starting capture"),
+            Some(("Запуск захвата".into(), theme::WARNING))
+        );
+        assert_eq!(runtime_badge(false, "Capturing"), None);
+        assert_eq!(runtime_badge(false, "Translating"), None);
+        assert_eq!(runtime_badge(false, "Showing translation"), None);
+        assert_eq!(
+            runtime_badge(false, "Idle"),
+            Some(("Ожидание".into(), theme::MUTED))
+        );
+        assert_eq!(
+            runtime_badge(true, "Capturing"),
+            Some(("Пауза".into(), theme::WARNING))
+        );
+        assert_eq!(
+            runtime_badge(false, "Error: boom"),
+            Some(("Error: boom".into(), theme::ERROR))
+        );
     }
 
     #[test]
@@ -1190,6 +1466,22 @@ mod tests {
             page_for_field("pipeline.idle_enter_threshold"),
             Some(SettingsPage::Advanced)
         );
+        assert_eq!(
+            page_for_field("translation.ollama.host"),
+            Some(SettingsPage::Translation)
+        );
+        assert_eq!(
+            page_for_field("translation.ollama.model"),
+            Some(SettingsPage::Translation)
+        );
+        assert_eq!(
+            page_for_field("translation.deepl.api_key"),
+            Some(SettingsPage::Translation)
+        );
+        assert_eq!(
+            page_for_field("translation.engines"),
+            Some(SettingsPage::Translation)
+        );
         assert_eq!(page_for_field("version"), None);
     }
 
@@ -1210,6 +1502,86 @@ mod tests {
             ControlCommand::PickRegion
         );
         assert_eq!(control_command(UiCommand::Quit), ControlCommand::Quit);
+    }
+
+    #[test]
+    fn enabling_ollama_without_a_model_shows_an_inline_error_on_the_translation_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overglot").join("config.toml");
+        let mut controller = SettingsController::load(path);
+        let mut draft = SettingsDraft::new(controller.config());
+
+        draft.edit(|config| {
+            config.translation.engines = overglot_settings::chain_enable(
+                &config.translation.engines,
+                overglot_core::EngineKind::Ollama,
+            );
+        });
+        assert!(
+            !draft.save(&mut controller),
+            "an enabled engine must be configured"
+        );
+        let field = draft.last_error_field().expect("a validation error");
+        assert_eq!(field, "translation.ollama.model");
+        assert_eq!(
+            page_for_field(field),
+            Some(SettingsPage::Translation),
+            "the error points at the engine panel"
+        );
+
+        // Filling the model makes the same draft save and apply.
+        draft.edit(|config| config.translation.ollama.model = "qwen2.5:3b".into());
+        assert!(draft.save(&mut controller));
+        assert_eq!(
+            controller.config().translation.engines,
+            vec![
+                overglot_core::EngineKind::OpenAi,
+                overglot_core::EngineKind::Ollama
+            ]
+        );
+    }
+
+    #[test]
+    fn engine_chain_edits_persist_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("overglot").join("config.toml");
+        let mut controller = SettingsController::load(&config_path);
+        let mut draft = SettingsDraft::new(controller.config());
+
+        draft.edit(|config| {
+            config.translation.engines = overglot_settings::chain_enable(
+                &overglot_settings::chain_enable(
+                    &config.translation.engines,
+                    overglot_core::EngineKind::Deepl,
+                ),
+                overglot_core::EngineKind::Google,
+            );
+            config.translation.deepl.api_key = Some("key".into());
+        });
+        assert!(draft.save(&mut controller));
+
+        // Reordering persists as configured.
+        draft.edit(|config| {
+            config.translation.engines = overglot_settings::chain_make_primary(
+                &config.translation.engines,
+                overglot_core::EngineKind::Google,
+            );
+        });
+        assert!(draft.save(&mut controller));
+
+        let reloaded = SettingsController::load(&config_path);
+        assert_eq!(
+            reloaded.config().translation.engines,
+            vec![
+                overglot_core::EngineKind::Google,
+                overglot_core::EngineKind::OpenAi,
+                overglot_core::EngineKind::Deepl
+            ]
+        );
+        assert_eq!(
+            reloaded.config().translation.primary(),
+            overglot_core::EngineKind::Google
+        );
     }
 
     #[test]

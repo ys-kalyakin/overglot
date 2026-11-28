@@ -398,6 +398,7 @@ mod tests {
             prompt_options: "3:20".into(),
             game_notes: String::new(),
             prompt_identity: 42,
+            engine: overglot_core::EngineKind::OpenAi,
         }
     }
 

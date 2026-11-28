@@ -1,15 +1,16 @@
 use std::collections::{HashMap, VecDeque};
 
 use overglot_core::{
-    AdvanceMode, ContextLine, Frame, Language, OcrError, OcrOutcome, PanelContent, PanelEntry,
-    PlaceholderMode, Region, Stage, StatusEvent, TranslationContext, TranslationError,
+    AdvanceMode, ContextLine, EngineKind, Frame, Language, OcrError, OcrOutcome, PanelContent,
+    PanelEntry, PlaceholderMode, Region, Stage, StatusEvent, TranslationContext, TranslationError,
     TranslationRequest, TranslationStyle,
 };
-use overglot_translation::cache::{CacheKey, TranslationCache, cache_key};
+use overglot_translation::cache::{CacheKey, TranslationCache, cache_key, plain_cache_key};
 use overglot_translation::prompt::PromptBuilder;
 
 use crate::pipeline::gate::FrameGate;
 use crate::pipeline::idle::{FrameDecision, IdleController, IdleParams};
+use crate::translation_service::EngineFailure;
 
 use super::heuristics::{
     collapse_adjacent_duplicate_entries, ends_sentence, is_growth, is_jitter, is_truncation,
@@ -25,6 +26,27 @@ pub struct TranslationTag {
     pub revision: u64,
 }
 
+/// One entry of the fallback chain as the pipeline sees it: the engine kind
+/// plus the cache-key components for that engine's settings identity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineSlot {
+    pub kind: EngineKind,
+    /// The engine identity string (D4). Empty for bergamot, whose identity is
+    /// built per line from the installed package.
+    pub identity: String,
+    /// The model component of the cache key; empty for plain-text engines.
+    pub model: String,
+}
+
+/// How the chain served one line: which engine answered, how many fallbacks
+/// were attempted, and why the earlier engines failed.
+#[derive(Clone, Debug, Default)]
+pub struct EngineOutcome {
+    pub engine: Option<EngineKind>,
+    pub fallbacks: u32,
+    pub failures: Vec<EngineFailure>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineConfig {
     pub settle_ms: u64,
@@ -37,8 +59,11 @@ pub struct PipelineConfig {
     pub target_language: String,
     pub game_notes: String,
     pub translation_style: TranslationStyle,
-    pub provider: String,
-    pub model: String,
+    /// The ordered fallback chain. The first slot is the primary engine.
+    pub engines: Vec<EngineSlot>,
+    /// The package ids the catalog requires per pair (`ja-ru`), in
+    /// translation order, used to build the bergamot cache identity per line.
+    pub bergamot_packages: Vec<(String, Vec<String>)>,
     pub advance_mode: AdvanceMode,
     pub min_visible_ms: u64,
     pub max_pending_lines: usize,
@@ -62,8 +87,12 @@ impl Default for PipelineConfig {
             target_language: "ru".to_owned(),
             game_notes: String::new(),
             translation_style: TranslationStyle::Neutral,
-            provider: "deepseek".to_owned(),
-            model: "deepseek-flash".to_owned(),
+            engines: vec![EngineSlot {
+                kind: EngineKind::OpenAi,
+                identity: "deepseek".to_owned(),
+                model: "deepseek-flash".to_owned(),
+            }],
+            bergamot_packages: Vec::new(),
             advance_mode: AdvanceMode::Auto,
             min_visible_ms: 1000,
             max_pending_lines: 12,
@@ -95,7 +124,8 @@ pub enum PipelineAction {
     },
     Translate {
         request: Box<TranslationRequest>,
-        key: CacheKey,
+        /// One cache key per engine, aligned with the configured chain.
+        keys: Box<[CacheKey]>,
         tag: TranslationTag,
     },
     CancelTranslation {
@@ -135,6 +165,13 @@ pub enum PipelineEvent {
         tag: TranslationTag,
         result: Result<String, TranslationError>,
         duration_ms: u64,
+        /// The engine that served the line: `Some` on success, `None` when
+        /// the whole chain failed.
+        engine: Option<EngineKind>,
+        /// How many fallback attempts the chain made after the primary.
+        fallbacks: u32,
+        /// The failure reason of each attempted engine, in chain order.
+        failures: Vec<EngineFailure>,
     },
     Pause {
         now_ms: u64,
@@ -172,6 +209,16 @@ pub struct Diagnostics {
     pub last_ocr_ms: Option<u64>,
     pub translation_requests: u64,
     pub translation_errors: u64,
+    /// How many lines each engine served, including cache hits.
+    pub served_by: HashMap<EngineKind, u64>,
+    /// Fallback attempts made after a primary failure.
+    pub fallback_attempts: u64,
+    /// Lines served by an engine that was not the primary.
+    pub fallback_served: u64,
+    /// Failed attempts counted per engine.
+    pub engine_failures: HashMap<EngineKind, u64>,
+    /// The most recent failure reason per engine.
+    pub last_engine_failure: HashMap<EngineKind, String>,
     pub last_translation_ms: Option<u64>,
     pub translation_ttft_ms: Option<u64>,
     pub translation_partial_updates: u64,
@@ -241,7 +288,7 @@ pub(super) struct Line {
 
 #[derive(Clone, Debug)]
 struct PendingRequest {
-    key: CacheKey,
+    keys: Box<[CacheKey]>,
 }
 
 pub struct Pipeline {
@@ -318,6 +365,16 @@ impl Pipeline {
         self.state.clone()
     }
 
+    /// Read-only inspection of the translation cache, for tests and status.
+    pub fn cache(&self) -> &TranslationCache {
+        &self.cache
+    }
+
+    /// Mutable access used by tests to seed entries.
+    pub fn cache_mut(&mut self) -> &mut TranslationCache {
+        &mut self.cache
+    }
+
     pub fn diagnostics(&self) -> &Diagnostics {
         &self.diagnostics
     }
@@ -365,7 +422,21 @@ impl Pipeline {
                 tag,
                 result,
                 duration_ms,
-            } => self.on_translation_result(now_ms, tag, result, duration_ms, &mut actions),
+                engine,
+                fallbacks,
+                failures,
+            } => self.on_translation_result(
+                now_ms,
+                tag,
+                result,
+                duration_ms,
+                EngineOutcome {
+                    engine,
+                    fallbacks,
+                    failures,
+                },
+                &mut actions,
+            ),
             PipelineEvent::Pause { now_ms } => self.pause(now_ms, &mut actions),
             PipelineEvent::Resume { now_ms: _ } => self.resume(&mut actions),
             PipelineEvent::SourceEnded { now_ms: _ } => self.source_ended(&mut actions),
@@ -922,16 +993,10 @@ impl Pipeline {
                 return;
             }
         };
-        let key = cache_key(
-            &request,
-            language,
-            &self.config.provider,
-            &self.config.model,
-            &self.prompt,
-        );
+        let keys = self.build_keys(&request, language);
         let disk_hits_before = self.cache.disk_hits();
         let fuzzy_hits_before = self.cache.fuzzy_hits();
-        if let Some(cached) = self.cache.lookup(&key).map(str::to_owned) {
+        if let Some(cached) = self.cache.lookup(&keys[0]).map(str::to_owned) {
             if self.cache.disk_hits() > disk_hits_before {
                 self.diagnostics.disk_cache_hits += 1;
             }
@@ -942,6 +1007,58 @@ impl Pipeline {
         }
         self.translation_queue.push_back((seq, revision));
         self.pump_translations(now_ms, actions);
+    }
+
+    /// Builds one cache key per engine of the chain, aligned with the
+    /// configured order: instruction-capable engines hash the prompt, plain
+    /// text engines key on the text and pair only.
+    fn build_keys(&self, request: &TranslationRequest, language: Language) -> Box<[CacheKey]> {
+        self.config
+            .engines
+            .iter()
+            .map(|slot| self.engine_key(slot, request, language))
+            .collect()
+    }
+
+    fn engine_key(
+        &self,
+        slot: &EngineSlot,
+        request: &TranslationRequest,
+        language: Language,
+    ) -> CacheKey {
+        match slot.kind {
+            EngineKind::OpenAi | EngineKind::Ollama => cache_key(
+                request,
+                language,
+                slot.kind,
+                &slot.identity,
+                &slot.model,
+                &self.prompt,
+            ),
+            EngineKind::Bergamot => {
+                let target = request.context().target_language();
+                let pair = format!("{}-{}", language.as_str(), target);
+                let packages = self
+                    .config
+                    .bergamot_packages
+                    .iter()
+                    .find(|(key, _)| *key == pair)
+                    .map(|(_, ids)| ids.as_slice());
+                let identity = match packages {
+                    Some(ids) if !ids.is_empty() => format!(
+                        "bergamot:{}-{}:{}",
+                        language.as_str(),
+                        target,
+                        ids.join("+")
+                    ),
+                    _ => format!("bergamot:{}-{}:missing", language.as_str(), target),
+                };
+                plain_cache_key(request, language, slot.kind, &identity)
+            }
+            EngineKind::Deepl | EngineKind::Google => {
+                plain_cache_key(request, language, slot.kind, &slot.identity)
+            }
+        }
     }
 
     /// Copies the fuzzy-hit delta into the diagnostics after a served lookup.
@@ -984,17 +1101,11 @@ impl Pipeline {
                         continue;
                     }
                 };
-            let key = cache_key(
-                &request,
-                language,
-                &self.config.provider,
-                &self.config.model,
-                &self.prompt,
-            );
+            let keys = self.build_keys(&request, language);
             let disk_hits_before = self.cache.disk_hits();
             let fuzzy_hits_before = self.cache.fuzzy_hits();
             let fuzzy_misses_before = self.cache.fuzzy_misses();
-            if let Some(cached) = self.cache.lookup(&key).map(str::to_owned) {
+            if let Some(cached) = self.cache.lookup(&keys[0]).map(str::to_owned) {
                 if self.cache.disk_hits() > disk_hits_before {
                     self.diagnostics.disk_cache_hits += 1;
                 }
@@ -1008,7 +1119,7 @@ impl Pipeline {
             }
             self.diagnostics.translation_requests += 1;
             self.pending_requests
-                .insert((seq, revision), PendingRequest { key: key.clone() });
+                .insert((seq, revision), PendingRequest { keys });
             let tag = TranslationTag {
                 generation: self.generation,
                 seq,
@@ -1021,12 +1132,54 @@ impl Pipeline {
             }));
             actions.push(PipelineAction::Translate {
                 request: Box::new(request),
-                key,
+                keys: self
+                    .pending_requests
+                    .get(&(seq, revision))
+                    .map(|pending| pending.keys.clone())
+                    .unwrap_or_default(),
                 tag,
             });
         }
         self.diagnostics.translation_in_flight = self.pending_requests.len();
         self.diagnostics.translation_queued = self.translation_queue.len();
+    }
+
+    /// The cache key of the serving engine, looked up by kind in the chain.
+    /// A kind outside the chain (or a failed chain) leaves nothing to store.
+    fn serving_key(&self, keys: &[CacheKey], engine: Option<EngineKind>) -> Option<CacheKey> {
+        let engine = engine?;
+        self.config
+            .engines
+            .iter()
+            .position(|slot| slot.kind == engine)
+            .and_then(|index| keys.get(index))
+            .cloned()
+    }
+
+    /// Records served-engine and fallback counters for one finished slot.
+    fn record_engine_diagnostics(&mut self, outcome: &EngineOutcome) {
+        if let Some(engine) = outcome.engine {
+            *self.diagnostics.served_by.entry(engine).or_insert(0) += 1;
+            if self
+                .config
+                .engines
+                .first()
+                .is_some_and(|primary| primary.kind != engine)
+            {
+                self.diagnostics.fallback_served += 1;
+            }
+        }
+        self.diagnostics.fallback_attempts += u64::from(outcome.fallbacks);
+        for failure in &outcome.failures {
+            *self
+                .diagnostics
+                .engine_failures
+                .entry(failure.engine)
+                .or_insert(0) += 1;
+            self.diagnostics
+                .last_engine_failure
+                .insert(failure.engine, failure.reason.clone());
+        }
     }
 
     fn context_for(&self, seq: u64) -> Result<TranslationContext, TranslationError> {
@@ -1083,8 +1236,11 @@ impl Pipeline {
         tag: TranslationTag,
         result: Result<String, TranslationError>,
         duration_ms: u64,
+        outcome: EngineOutcome,
         actions: &mut Vec<PipelineAction>,
     ) {
+        self.record_engine_diagnostics(&outcome);
+        let engine = outcome.engine;
         let pending = self.pending_requests.remove(&(tag.seq, tag.revision));
         if pending.is_none() || tag.generation != self.generation {
             self.diagnostics.late_results += 1;
@@ -1096,8 +1252,10 @@ impl Pipeline {
 
         match result {
             Ok(text) => {
-                if let Some(pending) = pending {
-                    self.cache.store(pending.key, text.clone());
+                if let Some(pending) = pending
+                    && let Some(key) = self.serving_key(&pending.keys, engine)
+                {
+                    self.cache.store(key, text.clone());
                 }
                 let matches = self
                     .line(tag.seq)

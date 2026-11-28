@@ -1,5 +1,5 @@
 use overglot_core::{
-    ContextLine, Language, TranslationContext, TranslationRequest, TranslationStyle,
+    ContextLine, EngineKind, Language, TranslationContext, TranslationRequest, TranslationStyle,
 };
 use overglot_translation::cache::{
     CacheKey, FuzzyLookupConfig, PersistentCacheConfig, TranslationCache, cache_key,
@@ -24,7 +24,14 @@ fn key(
     request: &TranslationRequest,
     prompt: &PromptBuilder,
 ) -> overglot_translation::cache::CacheKey {
-    cache_key(request, Language::Ja, "deepseek", "deepseek-flash", prompt)
+    cache_key(
+        request,
+        Language::Ja,
+        EngineKind::OpenAi,
+        "deepseek",
+        "deepseek-flash",
+        prompt,
+    )
 }
 
 #[test]
@@ -102,8 +109,22 @@ fn game_notes_target_language_provider_and_model_invalidate_the_key() {
     assert_ne!(key(&base, &prompt), key(&notes, &prompt));
     assert_ne!(key(&base, &prompt), key(&target, &prompt));
 
-    let provider = cache_key(&base, Language::Ja, "other", "deepseek-flash", &prompt);
-    let model = cache_key(&base, Language::Ja, "deepseek", "other-model", &prompt);
+    let provider = cache_key(
+        &base,
+        Language::Ja,
+        EngineKind::OpenAi,
+        "other",
+        "deepseek-flash",
+        &prompt,
+    );
+    let model = cache_key(
+        &base,
+        Language::Ja,
+        EngineKind::OpenAi,
+        "deepseek",
+        "other-model",
+        &prompt,
+    );
     assert_ne!(key(&base, &prompt), provider);
     assert_ne!(key(&base, &prompt), model);
 }
