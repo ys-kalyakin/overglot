@@ -33,10 +33,19 @@ growth_settle_ms = 1000
 similarity = 0.85
 linger_ms = 2500
 min_text_chars = 15
+idle_enter_threshold = 0.02
+idle_unlock_threshold = 0.10
+idle_text_similarity = 0.95
+idle_passes = 3
+idle_min_ms = 2000
+idle_sample_ms = 1500
+idle_deep_sample_ms = 4000
+idle_burst_samples = 8
 
 [dialogue]
 advance_mode = "auto"
 text_reveal = "typewriter"
+static_content_idle = false
 min_visible_ms = 1000
 max_pending_lines = 12
 

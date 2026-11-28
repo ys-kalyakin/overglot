@@ -40,6 +40,7 @@ fn config() -> PipelineConfig {
         slot_lines: 2,
         placeholder: PlaceholderMode::Source,
         max_in_flight: 2,
+        idle: Default::default(),
     }
 }
 

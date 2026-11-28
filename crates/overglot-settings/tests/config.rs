@@ -29,8 +29,17 @@ fn defaults_match_the_design() {
     assert_eq!(config.pipeline.similarity, 0.85);
     assert_eq!(config.pipeline.linger_ms, 2500);
     assert_eq!(config.pipeline.min_text_chars, 15);
+    assert_eq!(config.pipeline.idle_enter_threshold, 0.02);
+    assert_eq!(config.pipeline.idle_unlock_threshold, 0.10);
+    assert_eq!(config.pipeline.idle_text_similarity, 0.95);
+    assert_eq!(config.pipeline.idle_passes, 3);
+    assert_eq!(config.pipeline.idle_min_ms, 2000);
+    assert_eq!(config.pipeline.idle_sample_ms, 1500);
+    assert_eq!(config.pipeline.idle_deep_sample_ms, 4000);
+    assert_eq!(config.pipeline.idle_burst_samples, 8);
     assert_eq!(config.dialogue.advance_mode, AdvanceMode::Auto);
     assert_eq!(config.dialogue.text_reveal, TextRevealMode::Typewriter);
+    assert!(!config.dialogue.static_content_idle);
     assert_eq!(config.dialogue.min_visible_ms, 1000);
     assert_eq!(config.dialogue.max_pending_lines, 12);
     assert_eq!(config.overlay.backend, OverlayBackendKind::Auto);
@@ -106,6 +115,14 @@ settle_ms = 999999
 similarity = 2.0
 linger_ms = 999999
 min_text_chars = 101
+idle_enter_threshold = 2.0
+idle_unlock_threshold = 0.001
+idle_text_similarity = 1.5
+idle_passes = 0
+idle_min_ms = 999999
+idle_sample_ms = 50
+idle_deep_sample_ms = 100
+idle_burst_samples = 0
 
 [dialogue]
 advance_mode = "sometimes"
@@ -159,6 +176,14 @@ timeout_ms = 1
     assert_eq!(config.pipeline.similarity, 0.85);
     assert_eq!(config.pipeline.linger_ms, 2500);
     assert_eq!(config.pipeline.min_text_chars, 15);
+    assert_eq!(config.pipeline.idle_enter_threshold, 0.02);
+    assert_eq!(config.pipeline.idle_unlock_threshold, 0.10);
+    assert_eq!(config.pipeline.idle_text_similarity, 0.95);
+    assert_eq!(config.pipeline.idle_passes, 3);
+    assert_eq!(config.pipeline.idle_min_ms, 2000);
+    assert_eq!(config.pipeline.idle_sample_ms, 1500);
+    assert_eq!(config.pipeline.idle_deep_sample_ms, 4000);
+    assert_eq!(config.pipeline.idle_burst_samples, 8);
     assert_eq!(config.dialogue.advance_mode, AdvanceMode::Auto);
     assert_eq!(config.dialogue.min_visible_ms, 1000);
     assert_eq!(config.dialogue.max_pending_lines, 12);
@@ -200,6 +225,14 @@ timeout_ms = 1
         "pipeline.similarity",
         "pipeline.linger_ms",
         "pipeline.min_text_chars",
+        "pipeline.idle_enter_threshold",
+        "pipeline.idle_unlock_threshold",
+        "pipeline.idle_text_similarity",
+        "pipeline.idle_passes",
+        "pipeline.idle_min_ms",
+        "pipeline.idle_sample_ms",
+        "pipeline.idle_deep_sample_ms",
+        "pipeline.idle_burst_samples",
         "dialogue.advance_mode",
         "dialogue.min_visible_ms",
         "dialogue.max_pending_lines",
@@ -221,6 +254,33 @@ timeout_ms = 1
         "translation.deepseek.context_lines",
         "translation.deepseek.min_context_chars",
         "translation.deepseek.timeout_ms",
+    ] {
+        assert!(
+            warnings.iter().any(|w| w.contains(field)),
+            "missing warning for {field}: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn conflicting_idle_pairs_fall_back_to_defaults() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+[pipeline]
+idle_enter_threshold = 0.5
+idle_unlock_threshold = 0.01
+idle_sample_ms = 2000
+idle_deep_sample_ms = 600
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.pipeline.idle_enter_threshold, 0.02);
+    assert_eq!(config.pipeline.idle_unlock_threshold, 0.10);
+    assert_eq!(config.pipeline.idle_sample_ms, 1500);
+    assert_eq!(config.pipeline.idle_deep_sample_ms, 4000);
+    for field in [
+        "pipeline.idle_unlock_threshold",
+        "pipeline.idle_deep_sample_ms",
     ] {
         assert!(
             warnings.iter().any(|w| w.contains(field)),
@@ -542,6 +602,18 @@ fn invalid_dialogue_ranges_refuse_to_save() {
 
     let mut config = Config::default();
     config.pipeline.min_text_chars = 101;
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.pipeline.idle_unlock_threshold = 0.01;
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.pipeline.idle_deep_sample_ms = 1000;
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.pipeline.idle_passes = 0;
     assert!(config.save(&path).is_err());
 
     let mut config = Config::default();

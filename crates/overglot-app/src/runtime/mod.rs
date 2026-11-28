@@ -26,6 +26,7 @@ use overglot_translation::cache::{
 use tracing::{debug, error, info, warn};
 
 use crate::ocr_service::OcrService;
+use crate::pipeline::idle::IdleParams;
 use crate::pipeline::state::{Pipeline, PipelineConfig, PipelineEvent};
 use crate::region_picker::{ActivePicker, SharedPickerUiState, new_picker_state};
 use crate::translation_service::TranslationService;
@@ -69,6 +70,9 @@ pub struct Runtime {
     capture_failed: bool,
     capture_used_token: bool,
     capture_frames_seen: u64,
+    /// Earliest time the capture poll may forward the next frame to the
+    /// pipeline; the static-content idle mode stretches this interval.
+    next_sample_due_ms: u64,
     calibration_error: Option<String>,
     ocr: Option<OcrService>,
     ocr_loading: bool,
@@ -141,6 +145,7 @@ impl Runtime {
             capture_failed: false,
             capture_used_token: false,
             capture_frames_seen: 0,
+            next_sample_due_ms: 0,
             calibration_error: None,
             ocr: None,
             ocr_loading: false,
@@ -419,6 +424,7 @@ impl Runtime {
         }
         self.pipeline = Some(pipeline);
         self.pipeline_active = true;
+        self.next_sample_due_ms = 0;
         self.calibration_error = None;
         self.status = TrayStatus::Capturing;
         info!("pipeline started");
@@ -427,6 +433,7 @@ impl Runtime {
     fn pipeline_config(&self) -> PipelineConfig {
         let config = self.controller.config();
         let text_reveal = config.dialogue.text_reveal;
+        let active_sample_ms = 1000 / u64::from(config.capture.fps.max(1));
         PipelineConfig {
             settle_ms: text_reveal.effective_settle_ms(config.pipeline.settle_ms),
             growth_settle_ms: text_reveal
@@ -448,6 +455,18 @@ impl Runtime {
             slot_lines: config.overlay.style.slot_lines,
             placeholder: config.overlay.style.placeholder,
             max_in_flight: config.translation.max_in_flight,
+            idle: IdleParams {
+                enabled: config.dialogue.static_content_idle,
+                enter_threshold: config.pipeline.idle_enter_threshold,
+                unlock_threshold: config.pipeline.idle_unlock_threshold,
+                text_similarity: config.pipeline.idle_text_similarity,
+                passes: config.pipeline.idle_passes,
+                min_idle_ms: config.pipeline.idle_min_ms,
+                idle_sample_ms: config.pipeline.idle_sample_ms,
+                deep_sample_ms: config.pipeline.idle_deep_sample_ms,
+                burst_samples: config.pipeline.idle_burst_samples,
+                active_sample_ms,
+            },
         }
     }
 
@@ -596,6 +615,13 @@ impl Runtime {
                 transient = diagnostics.transient_lines_dropped,
                 truncated = diagnostics.truncated_variants_suppressed,
                 last_skip = ?diagnostics.last_skip_reason,
+                idle_locked = diagnostics.idle_lock_active,
+                idle_enters = diagnostics.idle_lock_enters,
+                idle_exits = diagnostics.idle_lock_exits,
+                idle_ms = diagnostics.idle_time_ms,
+                cadence_transitions = diagnostics.cadence_transitions,
+                fast_bursts = diagnostics.fast_bursts,
+                sample_interval_ms = pipeline.sampling_interval_ms(),
                 "pipeline diagnostics"
             );
         }
@@ -779,6 +805,59 @@ mod tests {
 
         runtime.apply_profile(&slug).unwrap();
         assert_eq!(runtime.pipeline_config().settle_ms, 0);
+    }
+
+    #[test]
+    fn pipeline_config_maps_the_idle_settings() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        let idle = runtime.pipeline_config().idle;
+        assert!(!idle.enabled);
+        assert_eq!(idle.enter_threshold, 0.02);
+        assert_eq!(idle.unlock_threshold, 0.10);
+        assert_eq!(idle.text_similarity, 0.95);
+        assert_eq!(idle.passes, 3);
+        assert_eq!(idle.min_idle_ms, 2000);
+        assert_eq!(idle.idle_sample_ms, 1500);
+        assert_eq!(idle.deep_sample_ms, 4000);
+        assert_eq!(idle.burst_samples, 8);
+        // The active interval derives from the capture fps.
+        runtime
+            .controller
+            .update(|config| config.capture.fps = 5)
+            .unwrap();
+        assert_eq!(runtime.pipeline_config().idle.active_sample_ms, 200);
+
+        runtime
+            .controller
+            .update(|config| {
+                config.dialogue.static_content_idle = true;
+                config.pipeline.idle_passes = 5;
+                config.pipeline.idle_enter_threshold = 0.03;
+            })
+            .unwrap();
+        let idle = runtime.pipeline_config().idle;
+        assert!(idle.enabled);
+        assert_eq!(idle.passes, 5);
+        assert_eq!(idle.enter_threshold, 0.03);
+    }
+
+    #[test]
+    fn switching_profiles_applies_the_idle_mode_toggle() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert!(!runtime.pipeline_config().idle.enabled);
+
+        let slug = runtime.controller.create_profile("Idle game").unwrap();
+        runtime
+            .controller
+            .update(|config| config.dialogue.static_content_idle = true)
+            .unwrap();
+        assert!(runtime.pipeline_config().idle.enabled);
+
+        runtime.apply_profile("default").unwrap();
+        assert!(!runtime.pipeline_config().idle.enabled);
+
+        runtime.apply_profile(&slug).unwrap();
+        assert!(runtime.pipeline_config().idle.enabled);
     }
 
     #[test]

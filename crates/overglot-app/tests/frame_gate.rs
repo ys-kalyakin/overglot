@@ -77,3 +77,53 @@ fn signature_is_stable_for_the_same_frame() {
     let b = frame(100, 100, [200, 200, 200, 255]);
     assert_ne!(signature(&a), signature(&b));
 }
+
+#[test]
+fn observe_reports_graded_change_scores() {
+    let mut gate = FrameGate::new(0.002);
+    let a = frame(100, 100, [0, 0, 0, 255]);
+    let first = gate.observe(&a);
+    assert!(first.changed);
+    assert_eq!(first.score, 1.0);
+
+    // A single sampled pixel of noise stays below the idle enter threshold.
+    let mut bytes = a.rgba().to_vec();
+    set_pixel(&mut bytes, 100, 10, 10, [255, 255, 255, 255]);
+    let b = Frame::new(1, 2, 100, 100, bytes).unwrap();
+    let quiet = gate.observe(&b);
+    assert!(!quiet.changed);
+    assert!(quiet.score > 0.0 && quiet.score < 0.02);
+
+    // A glyph-sized block of changes is a real change with a graded score.
+    let mut bytes = a.rgba().to_vec();
+    for y in 40..50 {
+        for x in 20..60 {
+            set_pixel(&mut bytes, 100, x, y, [255, 255, 255, 255]);
+        }
+    }
+    let c = Frame::new(1, 2, 100, 100, bytes).unwrap();
+    let busy = gate.observe(&c);
+    assert!(busy.changed);
+    assert!(busy.score > 0.005);
+}
+
+#[test]
+fn dimension_change_scores_a_full_change() {
+    let mut gate = FrameGate::new(0.002);
+    let a = frame(100, 100, [0, 0, 0, 255]);
+    gate.observe(&a);
+    let b = frame(101, 100, [0, 0, 0, 255]);
+    let observation = gate.observe(&b);
+    assert!(observation.changed);
+    assert_eq!(observation.score, 1.0);
+}
+
+#[test]
+fn identical_frames_score_zero() {
+    let mut gate = FrameGate::new(0.002);
+    let a = frame(100, 100, [0, 0, 0, 255]);
+    gate.observe(&a);
+    let quiet = gate.observe(&a);
+    assert!(!quiet.changed);
+    assert_eq!(quiet.score, 0.0);
+}

@@ -28,6 +28,28 @@ impl FrameSignature {
             .count();
         changed as f32 / self.samples.len() as f32 > tolerance
     }
+
+    /// The graded fraction of samples whose luminance differs by more than
+    /// the noise floor. 1.0 when the dimensions changed, 0.0 when there is
+    /// nothing to compare.
+    pub fn change_fraction(&self, other: &Self) -> f32 {
+        if self.width != other.width
+            || self.height != other.height
+            || self.samples.len() != other.samples.len()
+        {
+            return 1.0;
+        }
+        if self.samples.is_empty() {
+            return 0.0;
+        }
+        let changed = self
+            .samples
+            .iter()
+            .zip(&other.samples)
+            .filter(|(left, right)| left.abs_diff(**right) > 16)
+            .count();
+        changed as f32 / self.samples.len() as f32
+    }
 }
 
 pub fn signature(frame: &Frame) -> FrameSignature {
@@ -54,6 +76,16 @@ pub fn signature(frame: &Frame) -> FrameSignature {
     }
 }
 
+/// Whether a frame would be submitted to OCR and how much of it changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GateObservation {
+    /// The gate verdict: submit the frame to OCR.
+    pub changed: bool,
+    /// The graded fraction of samples that changed. 1.0 for the first frame
+    /// after construction or reset and for dimension changes.
+    pub score: f32,
+}
+
 /// Latest-frame change detector used to skip OCR on static subtitles.
 pub struct FrameGate {
     last: Option<FrameSignature>,
@@ -75,12 +107,27 @@ impl FrameGate {
     /// Returns true when the frame should be submitted to OCR. The first frame
     /// after construction or reset always counts as changed.
     pub fn changed(&mut self, frame: &Frame) -> bool {
+        self.observe(frame).changed
+    }
+
+    /// Observes a frame and returns the changed verdict together with the
+    /// graded change score used by the static-content idle mode.
+    pub fn observe(&mut self, frame: &Frame) -> GateObservation {
         let current = signature(frame);
-        let changed = self
-            .last
-            .as_ref()
-            .is_none_or(|previous| previous.differs(&current, self.tolerance));
+        let observation = match &self.last {
+            None => GateObservation {
+                changed: true,
+                score: 1.0,
+            },
+            Some(previous) => {
+                let score = previous.change_fraction(&current);
+                GateObservation {
+                    changed: score >= 1.0 || score > self.tolerance,
+                    score,
+                }
+            }
+        };
         self.last = Some(current);
-        changed
+        observation
     }
 }

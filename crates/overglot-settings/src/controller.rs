@@ -125,6 +125,7 @@ impl SettingsController {
             setup: candidate.setup.clone(),
             advance_mode: candidate.dialogue.advance_mode,
             text_reveal: candidate.dialogue.text_reveal,
+            static_content_idle: candidate.dialogue.static_content_idle,
         };
         profile_candidate.validate()?;
 
@@ -136,6 +137,7 @@ impl SettingsController {
         global_candidate.setup = self.global.setup.clone();
         global_candidate.dialogue.advance_mode = self.global.dialogue.advance_mode;
         global_candidate.dialogue.text_reveal = self.global.dialogue.text_reveal;
+        global_candidate.dialogue.static_content_idle = self.global.dialogue.static_content_idle;
         global_candidate.validate()?;
 
         self.profiles
@@ -645,6 +647,65 @@ mod tests {
         let slug = controller.create_profile("New game").unwrap();
         let (profile, _) = controller.profiles.load(&slug).unwrap();
         assert_eq!(profile.text_reveal, TextRevealMode::Instant);
+    }
+
+    #[test]
+    fn idle_mode_is_saved_in_the_active_profile_not_the_global_default() {
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.dialogue.static_content_idle = true)
+            .unwrap();
+
+        let store = ProfileStore::new(controller.profiles_dir());
+        let (profile, warnings) = store.load(DEFAULT_PROFILE_SLUG).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(profile.static_content_idle);
+
+        let global = Config::load(controller.path()).config;
+        assert!(!global.dialogue.static_content_idle);
+
+        let reloaded = SettingsController::load(controller.path());
+        assert!(reloaded.config().dialogue.static_content_idle);
+    }
+
+    #[test]
+    fn duplicate_profile_copies_the_idle_mode() {
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.dialogue.static_content_idle = true)
+            .unwrap();
+        let slug = controller
+            .duplicate_profile(DEFAULT_PROFILE_SLUG, "Idle copy")
+            .unwrap();
+        let (profile, _) = controller.profiles.load(&slug).unwrap();
+        assert!(profile.static_content_idle);
+    }
+
+    #[test]
+    fn rename_profile_preserves_the_idle_mode() {
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.dialogue.static_content_idle = true)
+            .unwrap();
+        controller
+            .rename_profile(DEFAULT_PROFILE_SLUG, "Renamed")
+            .unwrap();
+        let (profile, _) = controller.profiles.load(DEFAULT_PROFILE_SLUG).unwrap();
+        assert!(profile.static_content_idle);
+    }
+
+    #[test]
+    fn new_profile_uses_the_global_idle_mode_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overglot").join("config.toml");
+        let mut global = Config::default();
+        global.dialogue.static_content_idle = true;
+        global.save(&path).unwrap();
+
+        let mut controller = SettingsController::load(&path);
+        let slug = controller.create_profile("New game").unwrap();
+        let (profile, _) = controller.profiles.load(&slug).unwrap();
+        assert!(profile.static_content_idle);
     }
 }
 

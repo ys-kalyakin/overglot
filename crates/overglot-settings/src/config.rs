@@ -111,6 +111,26 @@ pub struct PipelineConfig {
     /// Minimum recognized source length before a line may be displayed.
     /// Zero disables the filter.
     pub min_text_chars: usize,
+    /// Region-change score below which a sample counts as quiet for the
+    /// static-content idle ladder.
+    pub idle_enter_threshold: f32,
+    /// Region-change score above which a sample is a real change that can
+    /// release the idle lock. Must exceed `idle_enter_threshold`.
+    pub idle_unlock_threshold: f32,
+    /// Normalized text similarity for two OCR passes to count as the same
+    /// content when entering the idle lock.
+    pub idle_text_similarity: f32,
+    /// Consecutive similar OCR passes required to enter the idle lock.
+    pub idle_passes: u32,
+    /// The idle lock cannot release before this much idle time has passed.
+    pub idle_min_ms: u64,
+    /// Sampling interval while the idle ladder is stretched to idle.
+    pub idle_sample_ms: u64,
+    /// Sampling interval while the idle ladder is stretched to deep idle.
+    pub idle_deep_sample_ms: u64,
+    /// Samples taken at the active interval after a change returns from a
+    /// long still period.
+    pub idle_burst_samples: u32,
 }
 
 /// Pacing policy and bounds for the dialogue panel.
@@ -120,6 +140,10 @@ pub struct DialogueConfig {
     /// How the active game reveals subtitle text. `Instant` disables the
     /// settle waits; `Typewriter` uses the global pipeline timings.
     pub text_reveal: TextRevealMode,
+    /// Whether the active profile may enter the static-content idle lock,
+    /// which stops OCR and translation while the subtitle content stays
+    /// static and keeps the last overlay state visible.
+    pub static_content_idle: bool,
     /// Minimum time a ready translation stays visible in auto mode.
     pub min_visible_ms: u64,
     /// Bound on lines waiting to enter the visible history.
@@ -131,6 +155,7 @@ impl Default for DialogueConfig {
         Self {
             advance_mode: AdvanceMode::Auto,
             text_reveal: TextRevealMode::Typewriter,
+            static_content_idle: false,
             min_visible_ms: 1000,
             max_pending_lines: 12,
         }
@@ -266,6 +291,14 @@ impl Default for PipelineConfig {
             similarity: 0.85,
             linger_ms: 2500,
             min_text_chars: 15,
+            idle_enter_threshold: 0.02,
+            idle_unlock_threshold: 0.10,
+            idle_text_similarity: 0.95,
+            idle_passes: 3,
+            idle_min_ms: 2000,
+            idle_sample_ms: 1500,
+            idle_deep_sample_ms: 4000,
+            idle_burst_samples: 8,
         }
     }
 }
@@ -417,6 +450,106 @@ impl Config {
                 raw.pipeline.min_text_chars,
             );
             default.pipeline.min_text_chars
+        };
+        let mut idle_enter_threshold = finite_unit(raw.pipeline.idle_enter_threshold)
+            .unwrap_or_else(|| {
+                warn(
+                    &mut warnings,
+                    "pipeline.idle_enter_threshold",
+                    raw.pipeline.idle_enter_threshold,
+                );
+                default.pipeline.idle_enter_threshold
+            });
+        let mut idle_unlock_threshold = finite_unit(raw.pipeline.idle_unlock_threshold)
+            .unwrap_or_else(|| {
+                warn(
+                    &mut warnings,
+                    "pipeline.idle_unlock_threshold",
+                    raw.pipeline.idle_unlock_threshold,
+                );
+                default.pipeline.idle_unlock_threshold
+            });
+        if idle_unlock_threshold <= idle_enter_threshold {
+            warn_pair(
+                &mut warnings,
+                "pipeline.idle_unlock_threshold",
+                idle_unlock_threshold,
+                "pipeline.idle_enter_threshold",
+                idle_enter_threshold,
+            );
+            idle_enter_threshold = default.pipeline.idle_enter_threshold;
+            idle_unlock_threshold = default.pipeline.idle_unlock_threshold;
+        }
+        let idle_text_similarity =
+            finite_unit(raw.pipeline.idle_text_similarity).unwrap_or_else(|| {
+                warn(
+                    &mut warnings,
+                    "pipeline.idle_text_similarity",
+                    raw.pipeline.idle_text_similarity,
+                );
+                default.pipeline.idle_text_similarity
+            });
+        let idle_passes = if (1..=10).contains(&raw.pipeline.idle_passes) {
+            raw.pipeline.idle_passes
+        } else {
+            warn(
+                &mut warnings,
+                "pipeline.idle_passes",
+                raw.pipeline.idle_passes,
+            );
+            default.pipeline.idle_passes
+        };
+        let idle_min_ms = if raw.pipeline.idle_min_ms <= 60_000 {
+            raw.pipeline.idle_min_ms
+        } else {
+            warn(
+                &mut warnings,
+                "pipeline.idle_min_ms",
+                raw.pipeline.idle_min_ms,
+            );
+            default.pipeline.idle_min_ms
+        };
+        let mut idle_sample_ms = if (200..=10_000).contains(&raw.pipeline.idle_sample_ms) {
+            raw.pipeline.idle_sample_ms
+        } else {
+            warn(
+                &mut warnings,
+                "pipeline.idle_sample_ms",
+                raw.pipeline.idle_sample_ms,
+            );
+            default.pipeline.idle_sample_ms
+        };
+        let mut idle_deep_sample_ms = if (500..=30_000).contains(&raw.pipeline.idle_deep_sample_ms)
+        {
+            raw.pipeline.idle_deep_sample_ms
+        } else {
+            warn(
+                &mut warnings,
+                "pipeline.idle_deep_sample_ms",
+                raw.pipeline.idle_deep_sample_ms,
+            );
+            default.pipeline.idle_deep_sample_ms
+        };
+        if idle_deep_sample_ms < idle_sample_ms {
+            warn_pair(
+                &mut warnings,
+                "pipeline.idle_deep_sample_ms",
+                idle_deep_sample_ms,
+                "pipeline.idle_sample_ms",
+                idle_sample_ms,
+            );
+            idle_sample_ms = default.pipeline.idle_sample_ms;
+            idle_deep_sample_ms = default.pipeline.idle_deep_sample_ms;
+        }
+        let idle_burst_samples = if (1..=64).contains(&raw.pipeline.idle_burst_samples) {
+            raw.pipeline.idle_burst_samples
+        } else {
+            warn(
+                &mut warnings,
+                "pipeline.idle_burst_samples",
+                raw.pipeline.idle_burst_samples,
+            );
+            default.pipeline.idle_burst_samples
         };
 
         let advance_mode = match raw.dialogue.advance_mode.as_str() {
@@ -720,10 +853,19 @@ impl Config {
                 similarity,
                 linger_ms,
                 min_text_chars,
+                idle_enter_threshold,
+                idle_unlock_threshold,
+                idle_text_similarity,
+                idle_passes,
+                idle_min_ms,
+                idle_sample_ms,
+                idle_deep_sample_ms,
+                idle_burst_samples,
             },
             dialogue: DialogueConfig {
                 advance_mode,
                 text_reveal,
+                static_content_idle: raw.dialogue.static_content_idle,
                 min_visible_ms,
                 max_pending_lines,
             },
@@ -806,6 +948,66 @@ impl Config {
         }
         if self.pipeline.min_text_chars > 100 {
             return Err(invalid("pipeline.min_text_chars", "must be <= 100"));
+        }
+        if !(0.0..=1.0).contains(&self.pipeline.idle_enter_threshold)
+            || !self.pipeline.idle_enter_threshold.is_finite()
+        {
+            return Err(invalid(
+                "pipeline.idle_enter_threshold",
+                format!("{} is outside 0..=1", self.pipeline.idle_enter_threshold),
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.pipeline.idle_unlock_threshold)
+            || !self.pipeline.idle_unlock_threshold.is_finite()
+            || self.pipeline.idle_unlock_threshold <= self.pipeline.idle_enter_threshold
+        {
+            return Err(invalid(
+                "pipeline.idle_unlock_threshold",
+                format!(
+                    "{} must be in 0..=1 and exceed idle_enter_threshold",
+                    self.pipeline.idle_unlock_threshold
+                ),
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.pipeline.idle_text_similarity)
+            || !self.pipeline.idle_text_similarity.is_finite()
+        {
+            return Err(invalid(
+                "pipeline.idle_text_similarity",
+                format!("{} is outside 0..=1", self.pipeline.idle_text_similarity),
+            ));
+        }
+        if !(1..=10).contains(&self.pipeline.idle_passes) {
+            return Err(invalid(
+                "pipeline.idle_passes",
+                format!("{} is outside 1..=10", self.pipeline.idle_passes),
+            ));
+        }
+        if self.pipeline.idle_min_ms > 60_000 {
+            return Err(invalid("pipeline.idle_min_ms", "must be <= 60000"));
+        }
+        if !(200..=10_000).contains(&self.pipeline.idle_sample_ms) {
+            return Err(invalid(
+                "pipeline.idle_sample_ms",
+                format!("{} is outside 200..=10000", self.pipeline.idle_sample_ms),
+            ));
+        }
+        if !(500..=30_000).contains(&self.pipeline.idle_deep_sample_ms)
+            || self.pipeline.idle_deep_sample_ms < self.pipeline.idle_sample_ms
+        {
+            return Err(invalid(
+                "pipeline.idle_deep_sample_ms",
+                format!(
+                    "{} must be in 500..=30000 and not below idle_sample_ms",
+                    self.pipeline.idle_deep_sample_ms
+                ),
+            ));
+        }
+        if !(1..=64).contains(&self.pipeline.idle_burst_samples) {
+            return Err(invalid(
+                "pipeline.idle_burst_samples",
+                format!("{} is outside 1..=64", self.pipeline.idle_burst_samples),
+            ));
         }
         if self.dialogue.min_visible_ms > 10_000 {
             return Err(invalid("dialogue.min_visible_ms", "must be <= 10000"));
@@ -946,6 +1148,20 @@ fn invalid(field: &'static str, message: impl Display) -> ConfigError {
 
 fn warn(warnings: &mut Vec<String>, field: &str, value: impl Display) {
     warnings.push(format!("{field}: invalid value `{value}`; using default"));
+}
+
+/// Reports a pair of related fields that are individually valid but
+/// inconsistent with each other; both fall back to their defaults.
+fn warn_pair(
+    warnings: &mut Vec<String>,
+    field: &str,
+    value: impl Display,
+    other_field: &str,
+    other_value: impl Display,
+) {
+    warnings.push(format!(
+        "{field}: value `{value}` conflicts with {other_field} `{other_value}`; using defaults for both"
+    ));
 }
 
 fn warn_region(warnings: &mut Vec<String>, region: &RawRegion, error: GeometryError) {
@@ -1184,6 +1400,14 @@ struct RawPipeline {
     similarity: f32,
     linger_ms: u64,
     min_text_chars: usize,
+    idle_enter_threshold: f32,
+    idle_unlock_threshold: f32,
+    idle_text_similarity: f32,
+    idle_passes: u32,
+    idle_min_ms: u64,
+    idle_sample_ms: u64,
+    idle_deep_sample_ms: u64,
+    idle_burst_samples: u32,
 }
 
 impl Default for RawPipeline {
@@ -1195,6 +1419,14 @@ impl Default for RawPipeline {
             similarity: pipeline.similarity,
             linger_ms: pipeline.linger_ms,
             min_text_chars: pipeline.min_text_chars,
+            idle_enter_threshold: pipeline.idle_enter_threshold,
+            idle_unlock_threshold: pipeline.idle_unlock_threshold,
+            idle_text_similarity: pipeline.idle_text_similarity,
+            idle_passes: pipeline.idle_passes,
+            idle_min_ms: pipeline.idle_min_ms,
+            idle_sample_ms: pipeline.idle_sample_ms,
+            idle_deep_sample_ms: pipeline.idle_deep_sample_ms,
+            idle_burst_samples: pipeline.idle_burst_samples,
         }
     }
 }
@@ -1204,6 +1436,7 @@ impl Default for RawPipeline {
 struct RawDialogue {
     advance_mode: String,
     text_reveal: String,
+    static_content_idle: bool,
     min_visible_ms: u64,
     max_pending_lines: usize,
 }
@@ -1214,6 +1447,7 @@ impl Default for RawDialogue {
         Self {
             advance_mode: dialogue.advance_mode.as_str().into(),
             text_reveal: dialogue.text_reveal.as_str().into(),
+            static_content_idle: dialogue.static_content_idle,
             min_visible_ms: dialogue.min_visible_ms,
             max_pending_lines: dialogue.max_pending_lines,
         }

@@ -1,3 +1,4 @@
+use overglot_app::pipeline::idle::IdleParams;
 use overglot_app::pipeline::state::{
     Diagnostics, Pipeline, PipelineAction, PipelineConfig, PipelineEvent, PipelineState,
     TranslationTag,
@@ -32,7 +33,17 @@ fn config() -> PipelineConfig {
         slot_lines: 2,
         placeholder: PlaceholderMode::Source,
         max_in_flight: 3,
+        idle: Default::default(),
     }
+}
+
+fn idle_config() -> PipelineConfig {
+    let mut config = config();
+    config.idle = IdleParams {
+        enabled: true,
+        ..IdleParams::default()
+    };
+    config
 }
 
 fn frame(seed: u8) -> Frame {
@@ -1163,6 +1174,215 @@ fn region_change_resets_the_gate_and_hides() {
 }
 
 #[test]
+fn idle_mode_locks_after_similar_passes_and_keeps_the_panel() {
+    let mut h = Harness::with_config(idle_config());
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(600);
+    h.frame(30);
+    h.text("こんにちは世界です");
+    h.tick(600);
+    h.frame(60);
+    h.text("こんにちは世界です");
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.idle_lock_enters, 1);
+    assert!(diagnostics.idle_lock_active);
+
+    // While locked, changed frames skip OCR and the panel keeps its state.
+    let actions = h.frame(90);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    assert!(!has_hide(&actions));
+    assert_eq!(h.pipeline.diagnostics().last_skip_reason, Some("idle-lock"));
+    assert!(h.pipeline.diagnostics().frames_skipped_idle >= 1);
+}
+
+#[test]
+fn idle_mode_disabled_keeps_running_ocr() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.frame(30);
+    h.text("こんにちは世界です");
+    h.frame(60);
+    h.text("こんにちは世界です");
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.idle_lock_enters, 0);
+    assert!(!diagnostics.idle_lock_active);
+    assert_eq!(diagnostics.frames_skipped_idle, 0);
+    assert_eq!(diagnostics.ocr_runs, 3);
+}
+
+#[test]
+fn idle_lock_releases_on_real_change_after_min_idle() {
+    let mut h = Harness::with_config(idle_config());
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(600);
+    h.frame(30);
+    h.text("こんにちは世界です");
+    h.tick(600);
+    h.frame(60);
+    h.text("こんにちは世界です");
+    // A real change before the minimum idle time skips OCR.
+    h.tick(100);
+    let actions = h.frame(90);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    assert!(h.pipeline.diagnostics().idle_lock_active);
+
+    // Once the minimum idle time has passed, the latched change releases and
+    // the next frame is forced through OCR.
+    h.tick(2100);
+    assert!(!h.pipeline.diagnostics().idle_lock_active);
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.idle_lock_exits, 1);
+    assert!(diagnostics.idle_time_ms >= 2000);
+    let actions = h.frame(90);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+}
+
+#[test]
+fn idle_lock_releases_on_the_changing_frame_after_min_idle() {
+    let mut h = Harness::with_config(idle_config());
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(600);
+    h.frame(30);
+    h.text("こんにちは世界です");
+    h.tick(600);
+    h.frame(60);
+    h.text("こんにちは世界です");
+    // Past the minimum idle time, the real-change frame itself releases the
+    // lock and is dispatched to OCR.
+    h.tick(2100);
+    let actions = h.frame(90);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.idle_lock_exits, 1);
+    assert!(!diagnostics.idle_lock_active);
+}
+
+#[test]
+fn manual_pause_overrides_the_idle_lock() {
+    let mut h = Harness::with_config(idle_config());
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.frame(30);
+    h.text("こんにちは世界です");
+    h.frame(60);
+    h.text("こんにちは世界です");
+    assert!(h.pipeline.diagnostics().idle_lock_active);
+
+    let actions = h.handle(PipelineEvent::Pause { now_ms: h.now });
+    assert!(has_hide(&actions), "pausing hides the overlay");
+    assert!(!h.pipeline.diagnostics().idle_lock_active);
+
+    h.handle(PipelineEvent::Resume { now_ms: h.now });
+    // The lock and pass streak were cleared, so the next frame runs OCR.
+    let actions = h.frame(90);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+}
+
+#[test]
+fn region_change_clears_the_idle_lock() {
+    let mut h = Harness::with_config(idle_config());
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.frame(30);
+    h.text("こんにちは世界です");
+    h.frame(60);
+    h.text("こんにちは世界です");
+    assert!(h.pipeline.diagnostics().idle_lock_active);
+
+    h.handle(PipelineEvent::RegionChanged {
+        now_ms: h.now,
+        region: Region::default(),
+    });
+    assert!(!h.pipeline.diagnostics().idle_lock_active);
+    let actions = h.frame(0);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+}
+
+#[test]
+fn settings_change_applies_the_idle_mode_toggle() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.frame(30);
+    h.text("こんにちは世界です");
+    // Enabling the idle mode through a settings change starts a fresh pass
+    // streak.
+    h.settings(idle_config());
+    h.frame(60);
+    h.text("こんにちは世界です");
+    h.frame(90);
+    h.text("こんにちは世界です");
+    h.frame(120);
+    h.text("こんにちは世界です");
+    assert_eq!(h.pipeline.diagnostics().idle_lock_enters, 1);
+    let actions = h.frame(150);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+}
+
+#[test]
+fn adaptive_cadence_stretches_and_bursts_after_stillness() {
+    let mut h = Harness::with_config(idle_config());
+    h.frame(0);
+    h.ocr(Ok(OcrOutcome::NoText));
+    // Identical frames are quiet samples: the ladder stretches and the gate
+    // skips OCR while capture keeps running.
+    for _ in 0..4 {
+        h.frame(0);
+    }
+    assert_eq!(h.pipeline.sampling_interval_ms(), 1500);
+    for _ in 0..8 {
+        h.frame(0);
+    }
+    assert_eq!(h.pipeline.sampling_interval_ms(), 4000);
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.ocr_runs, 1, "still frames do not rerun OCR");
+
+    // A real change after deep stillness starts a fast-detection burst.
+    let actions = h.frame(30);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.fast_bursts, 1);
+    assert_eq!(h.pipeline.sampling_interval_ms(), 250);
+    assert!(diagnostics.cadence_transitions >= 3);
+}
+
+#[test]
 fn shutdown_cancels_and_destroys_the_overlay() {
     let mut h = Harness::new();
     h.frame(0);
@@ -1189,6 +1409,13 @@ fn diagnostics_defaults_are_empty() {
     assert_eq!(diagnostics.duplicate_lines_suppressed, 0);
     assert_eq!(diagnostics.short_text_ignored, 0);
     assert_eq!(diagnostics.truncated_variants_suppressed, 0);
+    assert_eq!(diagnostics.frames_skipped_idle, 0);
+    assert_eq!(diagnostics.idle_lock_enters, 0);
+    assert_eq!(diagnostics.idle_lock_exits, 0);
+    assert_eq!(diagnostics.idle_time_ms, 0);
+    assert!(!diagnostics.idle_lock_active);
+    assert_eq!(diagnostics.cadence_transitions, 0);
+    assert_eq!(diagnostics.fast_bursts, 0);
     assert_eq!(diagnostics.last_skip_reason, None);
 }
 

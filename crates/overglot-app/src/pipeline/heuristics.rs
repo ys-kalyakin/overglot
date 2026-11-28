@@ -111,7 +111,7 @@ pub(super) fn ends_sentence(text: &str) -> bool {
     )
 }
 
-fn text_similarity(left: &str, right: &str) -> f32 {
+pub(super) fn text_similarity(left: &str, right: &str) -> f32 {
     let left: Vec<char> = left.chars().collect();
     let right: Vec<char> = right.chars().collect();
     let max = left.len().max(right.len());

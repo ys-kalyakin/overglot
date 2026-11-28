@@ -28,6 +28,9 @@ pub struct Profile {
     pub setup: SetupConfig,
     pub advance_mode: AdvanceMode,
     pub text_reveal: TextRevealMode,
+    /// Whether the pipeline may enter the static-content idle lock for this
+    /// game. Off when a profile file does not set it.
+    pub static_content_idle: bool,
 }
 
 impl Default for Profile {
@@ -39,6 +42,7 @@ impl Default for Profile {
             setup: SetupConfig::default(),
             advance_mode: AdvanceMode::Auto,
             text_reveal: TextRevealMode::Typewriter,
+            static_content_idle: false,
         }
     }
 }
@@ -59,6 +63,7 @@ impl Profile {
             },
             advance_mode: config.dialogue.advance_mode,
             text_reveal: config.dialogue.text_reveal,
+            static_content_idle: config.dialogue.static_content_idle,
         }
     }
 
@@ -68,6 +73,7 @@ impl Profile {
         config.setup = self.setup.clone();
         config.dialogue.advance_mode = self.advance_mode;
         config.dialogue.text_reveal = self.text_reveal;
+        config.dialogue.static_content_idle = self.static_content_idle;
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -173,6 +179,7 @@ impl Profile {
                 },
                 advance_mode,
                 text_reveal,
+                static_content_idle: raw.dialogue.static_content_idle,
             },
             warnings,
         ))
@@ -188,6 +195,7 @@ impl Profile {
             dialogue: ProfileDialogue {
                 advance_mode: self.advance_mode,
                 text_reveal: self.text_reveal,
+                static_content_idle: self.static_content_idle,
             },
             setup: self.setup.clone(),
         };
@@ -531,6 +539,7 @@ struct ProfileDoc<'a> {
 struct ProfileDialogue {
     advance_mode: AdvanceMode,
     text_reveal: TextRevealMode,
+    static_content_idle: bool,
 }
 
 #[derive(Deserialize)]
@@ -602,6 +611,7 @@ impl Default for RawProfileRegion {
 struct RawProfileDialogue {
     advance_mode: String,
     text_reveal: String,
+    static_content_idle: bool,
 }
 
 impl Default for RawProfileDialogue {
@@ -609,6 +619,7 @@ impl Default for RawProfileDialogue {
         Self {
             advance_mode: "auto".to_owned(),
             text_reveal: "typewriter".to_owned(),
+            static_content_idle: false,
         }
     }
 }
@@ -644,10 +655,12 @@ mod tests {
         profile.general.target_language = "en".into();
         profile.advance_mode = AdvanceMode::Manual;
         profile.text_reveal = TextRevealMode::Instant;
+        profile.static_content_idle = true;
         profile.setup.region_confirmed = true;
         let text = profile.to_toml_string().unwrap();
         assert!(text.contains("translation_style = \"neutral\""), "{text}");
         assert!(text.contains("text_reveal = \"instant\""), "{text}");
+        assert!(text.contains("static_content_idle = true"), "{text}");
         let (parsed, warnings) = Profile::parse_str(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(parsed, profile);
@@ -676,6 +689,7 @@ languages_confirmed = true
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(profile.advance_mode, AdvanceMode::Manual);
         assert_eq!(profile.text_reveal, TextRevealMode::Typewriter);
+        assert!(!profile.static_content_idle);
     }
 
     #[test]

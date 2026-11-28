@@ -792,6 +792,81 @@ impl SettingsApp {
             changed
         });
 
+        ui.add_space(12.0);
+        self.draft.edit_if_changed(|config| {
+            let mut changed = false;
+            theme::section_title(
+                ui,
+                "Простой при статичном содержимом",
+                Some("Глобальные пороги режима, который включается в профиле."),
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Порог входа в простой",
+                &mut config.pipeline.idle_enter_threshold,
+                0.0..=1.0,
+                "",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Порог выхода из простоя",
+                &mut config.pipeline.idle_unlock_threshold,
+                0.0..=1.0,
+                "",
+            );
+            theme::help_text(
+                ui,
+                "Выход срабатывает, только когда изменение превысило порог выхода и прошло минимальное время простоя. Значения между порогами не меняют состояние.",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Сходство текста для простоя",
+                &mut config.pipeline.idle_text_similarity,
+                0.0..=1.0,
+                "",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Проходов OCR подряд",
+                &mut config.pipeline.idle_passes,
+                1..=10,
+                "",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Минимальное время простоя",
+                &mut config.pipeline.idle_min_ms,
+                0..=60_000,
+                " мс",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Интервал выборки в простое",
+                &mut config.pipeline.idle_sample_ms,
+                200..=10_000,
+                " мс",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Интервал глубокой выборки",
+                &mut config.pipeline.idle_deep_sample_ms,
+                500..=30_000,
+                " мс",
+            );
+            changed |= theme::slider_row(
+                ui,
+                "Длина быстрой серии",
+                &mut config.pipeline.idle_burst_samples,
+                1..=64,
+                "",
+            );
+            theme::help_text(
+                ui,
+                "Более высокий порог выхода и большее минимальное время делают выход из простоя сложнее; интервалы определяют, как быстро выборка замедляется и восстанавливается. После долгой паузы включается короткая серия на активном интервале, чтобы не пропустить начало новой реплики.",
+            );
+            changed
+        });
+
         self.inline_error(ui, "pipeline.");
         self.inline_error(ui, "dialogue.");
         self.inline_error(ui, "translation.");
@@ -876,6 +951,32 @@ impl SettingsApp {
             };
             theme::value_row(ui, "Настройка", setup_label);
         });
+
+        ui.add_space(12.0);
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Простой при статичном содержимом",
+                Some("Настройка сохраняется в активном профиле."),
+            );
+            self.draft.edit_if_changed(|config| {
+                let mut idle = config.dialogue.static_content_idle;
+                if ui
+                    .checkbox(&mut idle, "Пауза распознавания при статичных субтитрах")
+                    .changed()
+                {
+                    config.dialogue.static_content_idle = idle;
+                    true
+                } else {
+                    false
+                }
+            });
+            theme::help_text(
+                ui,
+                "Пока текст в субтитрах остаётся прежним, распознавание и перевод приостанавливаются, а панель показывает последний перевод: статичные меню и катсцены перестают нагружать процессор.",
+            );
+        });
+        self.inline_error(ui, "dialogue.static_content_idle");
 
         ui.add_space(12.0);
         theme::card(ui, |ui| {

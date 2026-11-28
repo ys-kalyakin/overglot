@@ -383,10 +383,20 @@ impl Runtime {
     }
 
     pub(super) fn poll_capture(&mut self) {
+        let forwarding =
+            self.picker.is_none() && self.pipeline_active && !self.paused.load(Ordering::SeqCst);
+        let now = self.now_ms();
+        // The static-content idle mode stretches the sampling interval through
+        // its ladder. When a pull is not due, the newest frame stays in the
+        // latest-frame slot and intermediate frames are missed, which is the
+        // slot's designed behavior. The capture session itself stays up.
+        let sampling_due = now >= self.next_sample_due_ms;
         let mut latest = None;
         let mut ended = None;
         if let Some(source) = &mut self.capture {
-            latest = source.latest();
+            if !forwarding || sampling_due {
+                latest = source.latest();
+            }
             if source.is_ended() {
                 ended = Some(
                     source
@@ -397,8 +407,13 @@ impl Runtime {
         }
         if let Some(frame) = latest {
             self.capture_frames_seen = self.capture_frames_seen.saturating_add(1);
-            if self.picker.is_none() && self.pipeline_active && !self.paused.load(Ordering::SeqCst)
-            {
+            if forwarding {
+                let interval = self
+                    .pipeline
+                    .as_ref()
+                    .map(|pipeline| pipeline.sampling_interval_ms())
+                    .unwrap_or(0);
+                self.next_sample_due_ms = now.saturating_add(interval);
                 // OCR and translation work on the confirmed subtitle region,
                 // never on the whole monitor.
                 match crop_region(&frame, self.controller.config().region) {
@@ -550,12 +565,106 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use overglot_core::{CaptureError, Region, SecretString};
+    use std::{collections::VecDeque, time::Duration};
+
+    use overglot_core::{CaptureError, Frame, Region, SecretString};
     use overglot_overlay::picker::PickerError;
     use overglot_settings::SettingsController;
 
     use super::*;
-    use crate::runtime::test_support::{set_capture, set_grant};
+    use crate::pipeline::state::Pipeline;
+    use crate::runtime::test_support::{frame, set_capture, set_grant};
+
+    /// A frame source that hands out pre-queued frames on demand so tests can
+    /// drive `poll_capture` deterministically.
+    struct QueuedCapture {
+        info: CaptureInfo,
+        frames: VecDeque<Frame>,
+    }
+
+    impl overglot_core::FrameSource for QueuedCapture {
+        fn info(&self) -> &CaptureInfo {
+            &self.info
+        }
+
+        fn latest(&mut self) -> Option<Frame> {
+            self.frames.pop_front()
+        }
+
+        fn is_ended(&self) -> bool {
+            false
+        }
+    }
+
+    fn queued_runtime(idle_enabled: bool, idle_sample_ms: u64) -> Runtime {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime
+            .controller
+            .update(|config| {
+                config.capture.fps = 10;
+                config.dialogue.static_content_idle = idle_enabled;
+                config.pipeline.idle_sample_ms = idle_sample_ms;
+                config.pipeline.idle_deep_sample_ms = (idle_sample_ms * 2).max(500);
+            })
+            .unwrap();
+        let mut pipeline = Pipeline::new(runtime.pipeline_config());
+        let _ = pipeline.start();
+        runtime.pipeline = Some(pipeline);
+        runtime.pipeline_active = true;
+        runtime
+    }
+
+    fn forwarded_frames(runtime: &Runtime) -> u64 {
+        runtime
+            .pipeline
+            .as_ref()
+            .expect("test runtime has a pipeline")
+            .diagnostics()
+            .frames_seen
+    }
+
+    fn queued_capture(count: usize) -> QueuedCapture {
+        QueuedCapture {
+            info: CaptureInfo::new(2560, 1440, Some("DP-1".into()), None),
+            frames: VecDeque::from(std::iter::repeat_n(frame(0), count).collect::<Vec<_>>()),
+        }
+    }
+
+    #[test]
+    fn capture_polling_paces_frame_forwarding_by_the_sampling_interval() {
+        let mut runtime = queued_runtime(false, 300);
+        runtime.capture = Some(Box::new(queued_capture(3)));
+        runtime.poll_capture();
+        assert_eq!(forwarded_frames(&runtime), 1);
+        runtime.poll_capture();
+        assert_eq!(forwarded_frames(&runtime), 1, "inside the interval");
+        // The active interval is 100 ms at the test's fps of 10.
+        std::thread::sleep(Duration::from_millis(120));
+        runtime.poll_capture();
+        assert_eq!(forwarded_frames(&runtime), 2);
+    }
+
+    #[test]
+    fn capture_polling_stretches_with_the_idle_ladder() {
+        let mut runtime = queued_runtime(true, 300);
+        runtime.capture = Some(Box::new(queued_capture(8)));
+        // Walk the ladder to the idle level: the first sample counts as a
+        // change, four identical samples stretch the interval to 300 ms.
+        for expected in 1..=5u64 {
+            runtime.poll_capture();
+            assert_eq!(forwarded_frames(&runtime), expected);
+            std::thread::sleep(Duration::from_millis(110));
+        }
+        // Inside the stretched interval no frame is forwarded.
+        runtime.poll_capture();
+        let seen = forwarded_frames(&runtime);
+        std::thread::sleep(Duration::from_millis(150));
+        runtime.poll_capture();
+        assert_eq!(forwarded_frames(&runtime), seen, "still inside 300 ms");
+        std::thread::sleep(Duration::from_millis(200));
+        runtime.poll_capture();
+        assert_eq!(forwarded_frames(&runtime), seen + 1);
+    }
 
     #[test]
     fn only_a_different_explicit_monitor_is_a_target_change() {

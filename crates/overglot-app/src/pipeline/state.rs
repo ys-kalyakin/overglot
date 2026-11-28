@@ -9,6 +9,7 @@ use overglot_translation::cache::{CacheKey, TranslationCache, cache_key};
 use overglot_translation::prompt::PromptBuilder;
 
 use crate::pipeline::gate::FrameGate;
+use crate::pipeline::idle::{FrameDecision, IdleController, IdleParams};
 
 use super::heuristics::{
     collapse_adjacent_duplicate_entries, ends_sentence, is_growth, is_jitter, is_truncation,
@@ -45,6 +46,7 @@ pub struct PipelineConfig {
     pub slot_lines: u32,
     pub placeholder: PlaceholderMode,
     pub max_in_flight: usize,
+    pub idle: IdleParams,
 }
 
 impl Default for PipelineConfig {
@@ -69,6 +71,7 @@ impl Default for PipelineConfig {
             slot_lines: 2,
             placeholder: PlaceholderMode::Source,
             max_in_flight: 3,
+            idle: IdleParams::default(),
         }
     }
 }
@@ -197,6 +200,13 @@ pub struct Diagnostics {
     pub overlay_renders: u64,
     pub overlay_last_render_ms: Option<u64>,
     pub overlay_superseded_updates: u64,
+    pub frames_skipped_idle: u64,
+    pub idle_lock_enters: u64,
+    pub idle_lock_exits: u64,
+    pub idle_time_ms: u64,
+    pub idle_lock_active: bool,
+    pub cadence_transitions: u64,
+    pub fast_bursts: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +268,7 @@ pub struct Pipeline {
     source_present: bool,
     linger_deadline: Option<u64>,
     linger_expired: bool,
+    idle: IdleController,
     diagnostics: Diagnostics,
 }
 
@@ -273,10 +284,12 @@ impl Pipeline {
             config.min_context_chars,
             config.translation_style,
         );
+        let idle = IdleController::new(config.idle.clone());
         Self {
             config,
             prompt,
             gate: FrameGate::new(0.002),
+            idle,
             cache,
             state: PipelineState::Idle,
             started: false,
@@ -311,6 +324,13 @@ impl Pipeline {
 
     pub fn config(&self) -> &PipelineConfig {
         &self.config
+    }
+
+    /// The interval the capture poll should pace frame forwarding by: the
+    /// active fps period, or the stretched ladder interval while the idle
+    /// mode adapts the cadence.
+    pub fn sampling_interval_ms(&self) -> u64 {
+        self.idle.sampling_interval_ms()
     }
 
     pub fn start(&mut self) -> Vec<PipelineAction> {
@@ -387,9 +407,30 @@ impl Pipeline {
         if matches!(self.state, PipelineState::Error { .. }) {
             self.state = PipelineState::Watching;
         }
-        if !self.gate.changed(&frame) {
+        let was_locked = self.idle.is_locked();
+        let lock_age_before = self.idle.lock_age_ms(now_ms);
+        let interval_before = self.idle.sampling_interval_ms();
+        let observation = self.gate.observe(&frame);
+        let decision = self.idle.observe_frame(now_ms, observation.score);
+        if was_locked && !self.idle.is_locked() {
+            self.record_idle_exit(lock_age_before);
+            // Force the next frame through OCR so the changed content is
+            // recognized even though the gate already stored its signature.
+            self.gate.reset();
+        }
+        self.diagnostics.fast_bursts = self.idle.bursts_started();
+        if self.idle.sampling_interval_ms() != interval_before {
+            self.diagnostics.cadence_transitions += 1;
+        }
+        if !observation.changed {
             self.diagnostics.frames_skipped_unchanged += 1;
             self.diagnostics.last_skip_reason = Some("unchanged");
+            return;
+        }
+        if decision == FrameDecision::SkipLocked {
+            self.diagnostics.frames_skipped_idle += 1;
+            self.diagnostics.last_skip_reason = Some("idle-lock");
+            self.queued_frame = None;
             return;
         }
         if self.ocr_in_flight {
@@ -408,6 +449,15 @@ impl Pipeline {
             frame,
             generation: self.ocr_generation,
         });
+    }
+
+    fn record_idle_exit(&mut self, lock_age: Option<u64>) {
+        self.diagnostics.idle_lock_exits += 1;
+        self.diagnostics.idle_time_ms = self
+            .diagnostics
+            .idle_time_ms
+            .saturating_add(lock_age.unwrap_or(0));
+        self.diagnostics.idle_lock_active = false;
     }
 
     fn on_ocr_result(
@@ -460,7 +510,12 @@ impl Pipeline {
             }
         }
 
-        if let Some(frame) = self.queued_frame.take() {
+        // While the idle lock holds, no further OCR is dispatched; a queued
+        // frame is dropped and the next frame after the release is forced
+        // through the gate.
+        if !self.idle.is_locked()
+            && let Some(frame) = self.queued_frame.take()
+        {
             self.dispatch_ocr(now_ms, frame, actions);
         }
     }
@@ -483,6 +538,11 @@ impl Pipeline {
             self.diagnostics.last_skip_reason = Some("short");
             self.handle_no_text(now_ms, actions);
             return;
+        }
+        let entered_idle = self.idle.note_ocr_text(now_ms, Some(&text));
+        if entered_idle {
+            self.diagnostics.idle_lock_enters += 1;
+            self.diagnostics.idle_lock_active = true;
         }
         self.source_present = true;
         self.linger_deadline = None;
@@ -639,6 +699,7 @@ impl Pipeline {
     }
 
     fn handle_no_text(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        self.idle.note_ocr_text(now_ms, None);
         // A line that never survived its settle window is an OCR false
         // positive, not part of the dialogue history.
         let dropped = self.discard_provisional_tail();
@@ -678,6 +739,18 @@ impl Pipeline {
         }
         if matches!(self.state, PipelineState::Error { .. }) {
             self.update_state();
+        }
+
+        let was_locked = self.idle.is_locked();
+        let lock_age_before = self.idle.lock_age_ms(now_ms);
+        let interval_before = self.idle.sampling_interval_ms();
+        self.idle.tick(now_ms);
+        if was_locked && !self.idle.is_locked() {
+            self.record_idle_exit(lock_age_before);
+            self.gate.reset();
+        }
+        if self.idle.sampling_interval_ms() != interval_before {
+            self.diagnostics.cadence_transitions += 1;
         }
 
         let due: Vec<u64> = self
@@ -1185,6 +1258,8 @@ impl Pipeline {
         self.queued_frame = None;
         self.cancel_all(actions);
         self.clear_dialogue(actions);
+        self.idle.reset();
+        self.diagnostics.idle_lock_active = false;
         self.state = PipelineState::Paused;
         actions.push(PipelineAction::Hide);
         actions.push(PipelineAction::Status(StatusEvent::Paused));
@@ -1201,6 +1276,7 @@ impl Pipeline {
         self.ocr_in_flight = false;
         self.ocr_generation += 1;
         self.generation += 1;
+        self.idle.reset();
     }
 
     fn source_ended(&mut self, actions: &mut Vec<PipelineAction>) {
@@ -1211,6 +1287,8 @@ impl Pipeline {
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.context.clear();
+        self.idle.reset();
+        self.diagnostics.idle_lock_active = false;
         self.state = PipelineState::Error {
             stage: Stage::Capture,
             message: "capture stream ended".into(),
@@ -1231,6 +1309,8 @@ impl Pipeline {
         self.clear_dialogue(actions);
         self.context.clear();
         self.gate.reset();
+        self.idle.reset();
+        self.diagnostics.idle_lock_active = false;
         self.state = PipelineState::Watching;
         actions.push(PipelineAction::Hide);
     }
@@ -1245,6 +1325,8 @@ impl Pipeline {
             self.config.min_context_chars,
             self.config.translation_style,
         );
+        self.idle = IdleController::new(self.config.idle.clone());
+        self.diagnostics.idle_lock_active = false;
         self.region_changed(actions);
     }
 
@@ -1257,6 +1339,8 @@ impl Pipeline {
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.context.clear();
+        self.idle.reset();
+        self.diagnostics.idle_lock_active = false;
         self.state = PipelineState::Idle;
         self.started = false;
         self.paused = false;

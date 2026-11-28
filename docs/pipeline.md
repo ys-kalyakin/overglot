@@ -273,7 +273,8 @@ not block others.
 
 `Pipeline::diagnostics()` exposes:
 
-- `frames_seen`, `frames_skipped_unchanged`, `frames_skipped_paused`;
+- `frames_seen`, `frames_skipped_unchanged`, `frames_skipped_paused`,
+  `frames_skipped_idle`;
 - `ocr_runs`, `ocr_errors`, `last_ocr_ms`;
 - `translation_requests`, `translation_errors`, `last_translation_ms`;
 - `cache_hits`, `disk_cache_hits`, `fuzzy_cache_hits`, `fuzzy_cache_misses`,
@@ -284,7 +285,42 @@ not block others.
 - `display_queue_depth`, `display_wait_ms`, `display_drops`;
 - `translation_in_flight`, `translation_queued`, `requests_cancelled`;
 - `last_skip_reason` (`paused`, `unchanged`, `ocr-busy`, `provisional`,
-  `duplicate`, `short`, `truncated`).
+  `duplicate`, `short`, `truncated`, `idle-lock`);
+- `idle_lock_enters`, `idle_lock_exits`, `idle_time_ms`, `idle_lock_active`,
+  `cadence_transitions`, `fast_bursts`.
+
+## Static-content idle mode
+
+Enabled per game profile (off by default). Entry is text-driven: when
+recognized text stays similar across `idle_passes` consecutive OCR passes
+(similarity ≥ `idle_text_similarity`), the pipeline enters an idle lock. OCR
+dispatch stops, queued frames are dropped, and no new translation requests are
+made, while the tick machinery keeps running: settling, display, linger, and
+in-flight translations complete normally. The overlay keeps its last state —
+the lock is not a pause.
+
+Release is change-driven with hysteresis. A frame whose change score (the
+graded fraction of differing samples behind the frame gate) exceeds
+`idle_unlock_threshold` latches a pending release; the lock opens at the first
+frame or tick where the minimum idle time (`idle_min_ms`) has also passed, the
+gate is reset so the changed content is OCR'd immediately, and the last overlay
+state stays visible until new translations arrive. Scores between
+`idle_enter_threshold` and `idle_unlock_threshold` hold the current state, so
+borderline noise cannot cycle the lock.
+
+While the idle mode is enabled the sampling cadence adapts through the same
+score. Quiet samples (score ≤ `idle_enter_threshold`) stretch the interval
+through an active/idle/deep-idle ladder (`idle_sample_ms`,
+`idle_deep_sample_ms`); a real change after deep stillness starts a
+fast-detection burst of `idle_burst_samples` samples at the active interval so
+the start of a new dialogue is not missed. The capture session and fps are
+untouched; only `poll_capture` paces its frame forwarding. With the mode
+disabled the interval stays at the active fps period.
+
+Manual pause overrides the lock: pause hides the overlay as usual, and both
+pause and resume, region changes, settings changes, source end, and shutdown
+clear the lock and the pass streak. Pause/resume, profile switches, and
+settings changes also reset the ladder.
 
 ## Tests
 
@@ -311,7 +347,11 @@ not block others.
 - pause/resume, cache reuse across pause, settings changes, key-preserving
   settings changes, and a disk-backed hit after reopening the pipeline;
 - OCR failure recovery, translation failure slots, source end, region change,
-  shutdown, and the new diagnostics counters.
+  shutdown, and the new diagnostics counters;
+- static-content idle lock: entry after similar passes, animated frames still
+  locking, disabled mode, release after the minimum idle time (latched and
+  same-frame), pause and region-change overrides, settings-change toggle,
+  and the adaptive sampling ladder with its fast-detection burst.
 
 Frame gating has its own tests in `tests/frame_gate.rs`. Concurrent scheduling
 at the service level is covered by `translation_service` unit tests.

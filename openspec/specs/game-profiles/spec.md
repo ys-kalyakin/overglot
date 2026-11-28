@@ -7,7 +7,7 @@ Defines named per-game configuration overrides, their lifecycle, active selectio
 ## Requirements
 
 ### Requirement: Named per-game profiles
-The system SHALL maintain named profiles that override a fixed set of game-specific settings — subtitle region, source-language mode, target language, game information, dialogue advance mode, subtitle text reveal mode, and translation style — on top of global settings. Provider, credential, OCR models and tuning, capture backend and output, pipeline timing, and overlay appearance SHALL remain global.
+The system SHALL maintain named profiles that override a fixed set of game-specific settings — subtitle region, source-language mode, target language, game information, dialogue advance mode, subtitle text reveal mode, static-content idle mode, and translation style — on top of global settings. Provider, credential, OCR models and tuning, capture backend and output, pipeline timing, and overlay appearance SHALL remain global.
 
 #### Scenario: Create a profile
 - **WHEN** the user creates a profile named `Elden Ring`
@@ -28,6 +28,10 @@ The system SHALL maintain named profiles that override a fixed set of game-speci
 #### Scenario: New profile starts from defaults
 - **WHEN** the user creates a profile without duplicating another
 - **THEN** it does not inherit the previous profile's game information, language pair, translation style, text reveal mode, or region confirmation
+
+#### Scenario: Idle mode is per profile
+- **WHEN** the user enables the static-content idle mode for one profile
+- **THEN** only that profile has it enabled and the other profiles remain off
 
 ### Requirement: Profile lifecycle
 The system SHALL let the user create, duplicate, rename, delete, and select profiles. Duplicating SHALL copy the source profile's overrides and setup confirmations. Renaming SHALL preserve the profile's overrides, confirmations, and active selection. The `default` profile SHALL NOT be deletable; deleting the active profile SHALL select `default`.
@@ -99,7 +103,7 @@ Selecting a profile SHALL apply its overrides through the running instance witho
 
 #### Scenario: Switch while running
 - **WHEN** the user selects profile B while profile A is translating a line
-- **THEN** the pipeline resets, B's region, languages, game information, advance mode, text reveal mode, and translation style apply, and the application does not restart
+- **THEN** the pipeline resets, B's region, languages, game information, advance mode, text reveal mode, static-content idle mode, and translation style apply, and the application does not restart
 
 #### Scenario: In-flight result from the previous profile
 - **WHEN** a translation requested under profile A arrives after switching to profile B
@@ -192,4 +196,27 @@ The system SHALL store an explicit subtitle text reveal mode per profile, `typew
 
 #### Scenario: Explicit mode
 - **WHEN** observed OCR timing suggests a different reveal style
+- **THEN** the pipeline keeps the configured mode
+
+### Requirement: Per-game static-content idle mode
+The system SHALL store an explicit static-content idle mode per profile, defaulting to off when absent, and SHALL apply it to the running pipeline on profile switch without a restart. The system SHALL NOT infer or change the mode from observed content.
+
+#### Scenario: Missing mode
+- **WHEN** a profile file has no static-content idle mode
+- **THEN** the profile uses off and continues without error
+
+#### Scenario: Profile switch
+- **WHEN** the active profile changes from idle-off to idle-on or back
+- **THEN** the running pipeline uses the new mode without restarting the application
+
+#### Scenario: Duplicate and rename
+- **WHEN** a profile is duplicated or renamed
+- **THEN** the duplicate copies the mode and the renamed profile preserves it
+
+#### Scenario: Restart restores the mode
+- **WHEN** the application restarts after the mode was saved in the active profile
+- **THEN** that saved mode is restored
+
+#### Scenario: Explicit mode
+- **WHEN** observed content stability suggests a different mode
 - **THEN** the pipeline keeps the configured mode

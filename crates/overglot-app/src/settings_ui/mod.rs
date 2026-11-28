@@ -206,7 +206,7 @@ pub(crate) fn initial_page(setup_incomplete: bool) -> SettingsPage {
 }
 
 pub(crate) fn page_for_field(field: &str) -> Option<SettingsPage> {
-    if field.starts_with("profile.") {
+    if field.starts_with("profile.") || field == "dialogue.static_content_idle" {
         return Some(SettingsPage::Profiles);
     }
     if field == "overlay.style"
@@ -1181,6 +1181,14 @@ mod tests {
         assert_eq!(
             page_for_field("profile.active"),
             Some(SettingsPage::Profiles)
+        );
+        assert_eq!(
+            page_for_field("dialogue.static_content_idle"),
+            Some(SettingsPage::Profiles)
+        );
+        assert_eq!(
+            page_for_field("pipeline.idle_enter_threshold"),
+            Some(SettingsPage::Advanced)
         );
         assert_eq!(page_for_field("version"), None);
     }

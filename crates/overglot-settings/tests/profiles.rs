@@ -97,6 +97,42 @@ fn update_splits_profile_and_global_fields() {
 }
 
 #[test]
+fn update_splits_the_idle_mode_toggle_into_the_active_profile() {
+    let (_dir, mut controller) = controller();
+    controller
+        .update(|config| config.dialogue.static_content_idle = true)
+        .unwrap();
+
+    let profile_text = fs::read_to_string(controller.profiles_dir().join("default.toml")).unwrap();
+    let global_text = fs::read_to_string(controller.path()).unwrap();
+    assert!(
+        profile_text.contains("static_content_idle = true"),
+        "{profile_text}"
+    );
+    // The global document keeps its own value as the default for new profiles.
+    assert!(
+        global_text.contains("static_content_idle = false"),
+        "{global_text}"
+    );
+}
+
+#[test]
+fn selecting_a_profile_applies_its_idle_mode() {
+    let (_dir, mut controller) = controller();
+    controller
+        .update(|config| config.dialogue.static_content_idle = true)
+        .unwrap();
+    let slug = controller.create_profile("Idle off game").unwrap();
+    // A new profile starts from the global default (off)...
+    assert!(!controller.config().dialogue.static_content_idle);
+    // ...and switching back restores the saved toggle without a restart.
+    controller.select_profile(DEFAULT_PROFILE_SLUG).unwrap();
+    assert!(controller.config().dialogue.static_content_idle);
+    controller.select_profile(&slug).unwrap();
+    assert!(!controller.config().dialogue.static_content_idle);
+}
+
+#[test]
 fn profiles_create_duplicate_rename_and_delete() {
     let (_dir, mut controller) = controller();
     controller.set_region(region()).unwrap();
