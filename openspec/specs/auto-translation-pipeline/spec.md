@@ -33,15 +33,31 @@ The pipeline SHALL run OCR only when the captured region differs from the last f
 - **THEN** the frame is treated as unchanged and OCR is skipped
 
 ### Requirement: Settling and typewriter handling
-Before translating new text, the pipeline SHALL wait until the text has been stable for the configured settle time, defaulting to 0.5 seconds. A settle time of 0 SHALL disable the wait and confirm the line on the next pipeline tick. If the text is still growing as in a typewriter reveal, it SHALL wait until the sentence ends or the configured growth settle time passes; a growth settle time of 0 SHALL disable that wait.
+Before translating new text, the pipeline SHALL wait until the text has been stable for the effective settle time. The active profile's text reveal mode SHALL select the effective values: `instant` uses zero for both waits, and `typewriter` uses the configured settle time (default 0.5 seconds) and growth time. A zero wait SHALL confirm the line on the next pipeline tick. A growing typewriter line SHALL wait until the sentence ends or the growth time passes.
 
 #### Scenario: Instant subtitle
-- **WHEN** a complete subtitle appears at once and the settle time is the default
+- **WHEN** a typewriter profile uses the default settle time and a complete subtitle appears at once
 - **THEN** it is translated after it has been stable for the settle time
 
 #### Scenario: Instant text with settle disabled
-- **WHEN** the settle time is 0 and a complete subtitle appears at once
+- **WHEN** the effective settle time is 0 and a complete subtitle appears at once
 - **THEN** the line is confirmed on the next pipeline tick and translation starts without a settle wait
+
+#### Scenario: Instant profile
+- **WHEN** the active profile's mode is `instant` and a complete subtitle appears at once
+- **THEN** the line is confirmed on the next pipeline tick without a settle wait
+
+#### Scenario: Instant profile growth
+- **WHEN** the active profile's mode is `instant` and a recognized line grows
+- **THEN** the updated line is confirmed on the next tick and translated without a growth wait
+
+#### Scenario: Typewriter profile waits
+- **WHEN** the active profile's mode is `typewriter` and a line grows before the sentence ends
+- **THEN** the effective growth wait is the global growth time
+
+#### Scenario: Missing mode
+- **WHEN** the active profile has no text reveal mode
+- **THEN** the effective settle and growth waits are the global configured values
 
 #### Scenario: Typewriter reveal
 - **WHEN** the text changes from a partial line to a longer version of the same line
@@ -52,8 +68,12 @@ Before translating new text, the pipeline SHALL wait until the text has been sta
 - **THEN** the pipeline waits the growth settle time before translating
 
 #### Scenario: Growth wait disabled
-- **WHEN** the growth settle time is 0 and a line grows
+- **WHEN** the effective growth wait is 0 and a line grows
 - **THEN** the line is confirmed on the next tick without an additional growth wait
+
+#### Scenario: Profile switch changes timing
+- **WHEN** the active profile changes from `instant` to `typewriter` or back
+- **THEN** subsequent lines use the new effective waits without restarting the application
 
 ### Requirement: Duplicate suppression
 The pipeline SHALL treat a different text as OCR jitter only when the difference is limited to a small number of characters relative to the line length and the text is not longer than the current line. It SHALL treat a longer text that preserves most of the current line as growth, even when OCR noise changes part of the prefix. A suppressed update SHALL NOT freeze the slot's source text against later genuine changes.
@@ -339,7 +359,7 @@ While a translation is streaming, the pipeline SHALL display partial translated 
 - **THEN** the slot keeps its placeholder until the final translation arrives
 
 ### Requirement: Profile switch isolation
-When the active game profile changes, the pipeline SHALL reset the dialogue session: it SHALL bump the session generation, cancel in-flight translation requests, clear the line table and display queue, reset the frame gate, and hide the overlay. It SHALL then continue with the new profile's region, languages, game information, and advance mode. It SHALL NOT clear the translation cache, and results from the previous session SHALL NOT be displayed or cached.
+When the active game profile changes, the pipeline SHALL reset the dialogue session: it SHALL bump the session generation, cancel in-flight translation requests, clear the line table and display queue, reset the frame gate, and hide the overlay. It SHALL then continue with the new profile's region, languages, game information, advance mode, and text reveal mode. It SHALL NOT clear the translation cache, and results from the previous session SHALL NOT be displayed or cached.
 
 #### Scenario: Switch mid-session
 - **WHEN** the active profile changes while a line is settling or translating

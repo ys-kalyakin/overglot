@@ -7,14 +7,14 @@ Defines named per-game configuration overrides, their lifecycle, active selectio
 ## Requirements
 
 ### Requirement: Named per-game profiles
-The system SHALL maintain named profiles that override a fixed set of game-specific settings — subtitle region, source-language mode, target language, game information, dialogue advance mode, and translation style — on top of global settings. Provider, credential, OCR models and tuning, capture backend and output, pipeline timing, and overlay appearance SHALL remain global.
+The system SHALL maintain named profiles that override a fixed set of game-specific settings — subtitle region, source-language mode, target language, game information, dialogue advance mode, subtitle text reveal mode, and translation style — on top of global settings. Provider, credential, OCR models and tuning, capture backend and output, pipeline timing, and overlay appearance SHALL remain global.
 
 #### Scenario: Create a profile
 - **WHEN** the user creates a profile named `Elden Ring`
 - **THEN** the profile becomes selectable, uses the global defaults for its overrides, and starts with an unconfirmed region and language pair
 
 #### Scenario: Apply overrides
-- **WHEN** the active profile sets Japanese-to-Russian, a subtitle region, game notes, manual advance mode, and the `fantasy` translation style
+- **WHEN** the active profile sets Japanese-to-Russian, a subtitle region, game notes, manual advance mode, `instant` text reveal, and the `fantasy` translation style
 - **THEN** the effective configuration uses those values while the global provider, OCR, capture, timing, and overlay settings stay unchanged
 
 #### Scenario: Global settings are shared
@@ -27,7 +27,7 @@ The system SHALL maintain named profiles that override a fixed set of game-speci
 
 #### Scenario: New profile starts from defaults
 - **WHEN** the user creates a profile without duplicating another
-- **THEN** it does not inherit the previous profile's game information, language pair, translation style, or region confirmation
+- **THEN** it does not inherit the previous profile's game information, language pair, translation style, text reveal mode, or region confirmation
 
 ### Requirement: Profile lifecycle
 The system SHALL let the user create, duplicate, rename, delete, and select profiles. Duplicating SHALL copy the source profile's overrides and setup confirmations. Renaming SHALL preserve the profile's overrides, confirmations, and active selection. The `default` profile SHALL NOT be deletable; deleting the active profile SHALL select `default`.
@@ -57,11 +57,11 @@ The system SHALL persist profiles as owner-only TOML files under the XDG configu
 
 #### Scenario: Restart restores the active profile
 - **WHEN** the application restarts after selecting a profile
-- **THEN** that profile is active and its region, languages, game information, advance mode, and translation style are restored
+- **THEN** that profile is active and its region, languages, game information, advance mode, text reveal mode, and translation style are restored
 
 #### Scenario: Migrate a version-1 configuration
 - **WHEN** the application loads a configuration written before profiles existed
-- **THEN** its region, languages, game information, advance mode, and setup confirmations become the `default` profile with the `neutral` translation style, and the global settings are preserved
+- **THEN** its region, languages, game information, advance mode, and setup confirmations become the `default` profile with the `neutral` translation style and the `typewriter` text reveal mode, and the global settings are preserved
 
 #### Scenario: Corrupt active profile at startup
 - **WHEN** the active profile cannot be read or parsed at startup
@@ -99,7 +99,7 @@ Selecting a profile SHALL apply its overrides through the running instance witho
 
 #### Scenario: Switch while running
 - **WHEN** the user selects profile B while profile A is translating a line
-- **THEN** the pipeline resets, B's region, languages, game information, advance mode, and translation style apply, and the application does not restart
+- **THEN** the pipeline resets, B's region, languages, game information, advance mode, text reveal mode, and translation style apply, and the application does not restart
 
 #### Scenario: In-flight result from the previous profile
 - **WHEN** a translation requested under profile A arrives after switching to profile B
@@ -166,3 +166,30 @@ The system SHALL let the user select a profile from the tray, the CLI, and the s
 #### Scenario: Settings selection
 - **WHEN** the user selects a profile in the settings window
 - **THEN** the window reloads the active profile's values and the running instance applies the switch
+
+### Requirement: Per-game subtitle text reveal
+The system SHALL store an explicit subtitle text reveal mode per profile, `typewriter` or `instant`, defaulting to `typewriter` when absent, and SHALL derive the effective settle and growth waits from it. `instant` SHALL set both effective waits to zero; `typewriter` SHALL use the global settle and growth values. The system SHALL NOT infer or change the mode from observed timing.
+
+#### Scenario: Instant profile
+- **WHEN** the active profile's mode is `instant` and a complete line is recognized
+- **THEN** the line is confirmed on the next pipeline tick without a settle wait, and a growing line receives no growth wait
+
+#### Scenario: Typewriter profile
+- **WHEN** the active profile's mode is `typewriter`
+- **THEN** the effective settle and growth waits are the global configured values
+
+#### Scenario: Missing mode
+- **WHEN** a profile file has no text reveal mode
+- **THEN** the profile uses `typewriter` and continues to use the global waits without error
+
+#### Scenario: Duplicate and rename
+- **WHEN** a profile is duplicated or renamed
+- **THEN** the duplicate copies the mode and the renamed profile preserves it
+
+#### Scenario: Profile switch
+- **WHEN** the active profile changes from `typewriter` to `instant` or back
+- **THEN** subsequent lines use the new effective waits without restarting the application
+
+#### Scenario: Explicit mode
+- **WHEN** observed OCR timing suggests a different reveal style
+- **THEN** the pipeline keeps the configured mode
