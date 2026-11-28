@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use overglot_core::{Language, OcrError, OcrOutcome, SourceLanguage};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::lexicon::{self, Verdict};
+
 /// One recognized line with its confidence and top-left position.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextLine {
@@ -112,6 +114,11 @@ pub fn assemble(mut lines: Vec<TextLine>, options: &TextOptions) -> Result<OcrOu
         normalized.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     if text.is_empty() {
+        return Ok(OcrOutcome::NoText);
+    }
+    // English blocks get a final lexical plausibility check on the whole
+    // assembled subtitle; Japanese keeps the existing filters (design D2).
+    if language == Language::En && lexicon::english_block_verdict(&text) == Verdict::Reject {
         return Ok(OcrOutcome::NoText);
     }
     let confidence =
@@ -715,5 +722,111 @@ mod tests {
             .text(),
             Some("こんにちは")
         );
+    }
+
+    /// Skips English lexical scenario tests when the list was not fetched
+    /// before building; CI and prepared checkouts always embed it.
+    fn require_lexicon() -> bool {
+        if lexicon::lexicon_available() {
+            return true;
+        }
+        eprintln!("skipping: lexicon not embedded; run scripts/fetch-lexicon.sh");
+        false
+    }
+
+    #[test]
+    fn observed_garbage_blocks_produce_no_text() {
+        if !require_lexicon() {
+            return;
+        }
+        for text in [
+            "IFONFSFNTINFI",
+            "AMRUL ANCE",
+            "AMRIIIANCE",
+            "LC9028 IFONFSFNTINFI",
+            "LCOOG TAYI",
+        ] {
+            assert_eq!(
+                assemble(
+                    vec![TextLine::new(text, 0.9, 10.0, 10.0)],
+                    &TextOptions::default()
+                )
+                .unwrap(),
+                OcrOutcome::NoText,
+                "expected rejection of {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_dialogue_survives_the_lexical_check() {
+        if !require_lexicon() {
+            return;
+        }
+        for text in ["Take out the Sindacco saboteurs!", "Watchyourself!"] {
+            let outcome = assemble(
+                vec![TextLine::new(text, 0.9, 10.0, 10.0)],
+                &TextOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                outcome.text(),
+                Some(text),
+                "expected preservation of {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_line_subtitle_with_single_uncommon_word_is_kept() {
+        if !require_lexicon() {
+            return;
+        }
+        let outcome = assemble(
+            vec![
+                TextLine::new("Grab the reinforcements", 0.9, 10.0, 10.0),
+                TextLine::new("saboteurs!", 0.9, 10.0, 40.0),
+            ],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.text(), Some("Grab the reinforcements saboteurs!"));
+    }
+
+    #[test]
+    fn short_numbers_and_interjections_are_kept() {
+        for text in ["42", "No!", "Hm... ok"] {
+            assert_eq!(
+                assemble(
+                    vec![TextLine::new(text, 0.9, 10.0, 10.0)],
+                    &TextOptions::default()
+                )
+                .unwrap()
+                .text(),
+                Some(text),
+                "expected preservation of {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn japanese_blocks_bypass_the_lexical_check() {
+        // Pure Japanese.
+        let outcome = assemble(
+            vec![TextLine::new("サボターたちを倒せ", 0.9, 10.0, 10.0)],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.language(), Some(Language::Ja));
+        assert_eq!(outcome.text(), Some("サボターたちを倒せ"));
+        // Mixed Japanese with a garbage-shaped Latin run still bypasses the
+        // English verdict because the block infers as Japanese.
+        let outcome = assemble(
+            vec![TextLine::new("IFONFSFNTINFIって何", 0.9, 10.0, 10.0)],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.language(), Some(Language::Ja));
+        assert!(outcome.text().is_some());
     }
 }

@@ -5,8 +5,14 @@
 #![forbid(unsafe_code)]
 
 pub mod engine;
+pub mod lexicon;
 pub mod models;
 pub mod text;
+
+// The build-script lexicon logic is unit-tested from this crate.
+#[cfg(test)]
+#[path = "../build/lexicon.rs"]
+mod build_lexicon;
 
 /// Crate name used by startup diagnostics and tests.
 pub const NAME: &str = "overglot-ocr";

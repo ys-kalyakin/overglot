@@ -8,7 +8,7 @@ The existing filter checks character classes, symbols, and degenerate repetition
 
 ## What Changes
 
-- Add a pinned SCOWL/ESDB size-35 English word list (MIT-like license) at build time: a fetch script downloads the normalized list, verifies its SHA-256, and `build.rs` embeds it into `overglot-ocr`. The generated list is not committed; there is no runtime download for English.
+- Add a pinned SCOWL/ESDB size-35 English word list (MIT-like license) at build time: a fetch script generates the normalized list from the pinned upstream ESDB tag and verifies its SHA-256, and `build.rs` embeds it into `overglot-ocr`. The generated list is not committed; there is no runtime download for English.
 - Add a release/CI pre-build step that fetches the pinned list and requires it for release builds; local builds without the list remain buildable but run with the lexical filter disabled and a warning.
 - Add a conservative word-level plausibility gate for English after reading-order assembly and normalization, before returning `OcrOutcome::Text`.
 - Reject only blocks with multiple independent garbage signals: low dictionary coverage, no lexical anchors, and/or implausible word shape. Preserve proper names, short interjections, numbers, OCR-glued words, and blocks with recognizable function words.

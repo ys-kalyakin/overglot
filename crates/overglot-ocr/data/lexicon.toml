@@ -1,0 +1,23 @@
+# English lexicon manifest for the OCR gibberish filter.
+#
+# The normalized word list (`en-35.txt` next to this manifest) is generated
+# from the upstream ESDB (formerly SCOWLv2) checkout pinned below and is NOT
+# committed to this repository. `scripts/fetch-lexicon.sh` regenerates it,
+# verifies it against this manifest, and installs it atomically.
+#
+# License: MIT-like ESDB terms; see `NOTICE.md` at the repository root and
+# the upstream `Copyright` file:
+# https://github.com/en-wl/wordlist/blob/rel-2026.02.25/Copyright
+
+[lexicon]
+language = "en"
+source_repository = "https://github.com/en-wl/wordlist"
+source_tag = "rel-2026.02.25"
+scowl_size = 35
+spellings = "A"
+variant_level = 1
+# Generation: ./scowl --db scowl.db word-list 35 A 1, split into alphabetic
+# tokens, lowercased, de-duplicated, and sorted (one word per line).
+size = 345191
+sha256 = "19de9d39474325ad82ad6a4997d2de1493a3f22256f930c0c0ece7eb00ae6194"
+words = 38900

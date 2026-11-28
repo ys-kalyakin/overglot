@@ -62,6 +62,62 @@ mixed-script names; it does not reject plausible-looking HUD or UI text. There
 are no new configuration fields: `ocr.confidence` and `ocr.min_chars` still
 control the user-facing thresholds.
 
+### English lexical plausibility
+
+The per-line checks above cannot tell a real English word from a word-shaped
+texture hallucination (`IFONFSFNTINFI`, `AMRUL ANCE`, `LCOOG TAYI`). After the
+lines are joined into a block and normalized, English blocks therefore get one
+more conservative check; Japanese blocks are never lexically filtered.
+
+The check splits the block into alphabetic tokens and scores it with three
+signals:
+
+- **Coverage** — the fraction of characters in four-letter-or-longer tokens
+  that are accounted for by the embedded English lexicon (about 39,000 words
+  generated from ESDB/SCOWL size 35, see `crates/overglot-ocr/data/README.md`).
+  Tokens of one to three letters are short content and never require a hit.
+  Title-case tokens count as names; OCR-glued tokens count when dictionary
+  segments cover at least 80% of their characters (`Watchyourself!`,
+  `GetthetruckawavfromtheCasino!`).
+- **Anchors** — a lexicon word (two or more characters), a title-case name,
+  or a common function word (`the`, `you`, `for`, `a`, `i`, …) as a standalone
+  token, or lexicon segments covering at least half of a glued token (`take`
+  plus `home` inside `TakeSalvatorehome.`). A lone OCR letter — for example
+  the `C` inside a license plate — never anchors a block.
+- **Shape** — implausible runs: five or more consonants in a row, three or
+  more vowels in a row, three identical letters in a row, or a token without
+  vowels.
+
+A block is rejected only when several independent signals agree and no anchor
+protects it: coverage below 0.35 with no anchor; coverage below 0.55 with no
+anchor and a shape-bad token; or every long token shape-bad with no anchor.
+The thresholds are compile-time constants covered by tests, not user settings.
+Rejections produce `NoText`, so no translation request and no panel entry
+follows, and the pipeline's existing `NoText` accounting covers them.
+
+The filter is deliberately biased toward preservation: valid dialogue with one
+unknown word, proper names (`Toni? It's JD.`), numbers, short interjections,
+and glued words are kept. Correctly recognized world text (`AMBULANCE`,
+license plates without gibberish, menu labels) is not rejected either; that
+needs a semantic or geometry filter, which is out of scope here.
+
+**Fail-open.** The lexicon is embedded at build time from a pinned,
+checksum-verified word list produced by `scripts/fetch-lexicon.sh`. A build
+without the list stays buildable: the filter then fails open (no English
+block is lexically rejected) and a one-time warning is logged. Release
+builds set `OVERGLOT_REQUIRE_LEXICON=1` to turn a missing list into a build
+error.
+
+**Observability.** Rejected blocks are logged at debug level with the block
+text and its coverage/anchor/shape signals. Run with `RUST_LOG=debug` to see
+them; normal blocks are never logged.
+
+**Provenance and license.** The word list comes from the English Speller
+Database (ESDB, formerly SCOWLv2), release `rel-2026.02.25`, under MIT-like
+terms; the verbatim notice lives in `NOTICE.md`, the pinned generation recipe
+and checksum in `crates/overglot-ocr/data/README.md` and
+`crates/overglot-ocr/data/lexicon.toml`.
+
 ### Configuration
 
 From `config.toml`:

@@ -1858,3 +1858,56 @@ fn diagnostics_track_overlay_events() {
     assert_eq!(diagnostics.overlay_last_render_ms, Some(12));
     assert_eq!(diagnostics.overlay_superseded_updates, 5);
 }
+
+/// Feeds a frame's OCR result into the pipeline the way the real engine
+/// produces it: through `overglot-ocr`'s assembly, which applies the English
+/// lexical plausibility filter.
+fn assemble_outcome(lines: &[(&str, f64)]) -> Result<OcrOutcome, OcrError> {
+    let lines = lines
+        .iter()
+        .map(|(text, y)| overglot_ocr::text::TextLine::new(*text, 0.9, 10.0, *y))
+        .collect();
+    overglot_ocr::text::assemble(
+        lines,
+        &overglot_ocr::text::TextOptions {
+            source_language: overglot_core::SourceLanguage::En,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn lexical_garbage_never_reaches_translation_or_the_panel() {
+    if !overglot_ocr::lexicon::lexicon_available() {
+        eprintln!("skipping: lexicon not embedded; run scripts/fetch-lexicon.sh");
+        return;
+    }
+    let mut h = Harness::new();
+
+    // The observed texture hallucinations arrive as no text at all.
+    let garbage = assemble_outcome(&[("LC9028 IFONFSFNTINFI", 10.0)]).unwrap();
+    assert_eq!(garbage, OcrOutcome::NoText);
+
+    h.frame(0);
+    let actions = h.ocr(Ok(garbage));
+    assert_eq!(translate_actions(&actions), 0);
+    assert!(h.panel(&actions).is_none());
+    assert_eq!(h.pipeline.state(), PipelineState::Watching);
+    h.tick(1000);
+    assert_eq!(translate_actions(&h.tick(1000)), 0);
+    assert!(h.pipeline.diagnostics().lines_recognized == 0);
+
+    // Valid dialogue produced by the same path still translates.
+    let dialogue = assemble_outcome(&[("Take out the Sindacco saboteurs!", 10.0)]).unwrap();
+    let text = dialogue.text().expect("valid dialogue survives the filter");
+    h.ocr(Ok(OcrOutcome::from_text(
+        text,
+        dialogue.confidence().unwrap(),
+        dialogue.language().unwrap(),
+    )
+    .unwrap()));
+    assert_eq!(h.pipeline.state(), PipelineState::Settling);
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    assert!(h.panel(&actions).is_some());
+}

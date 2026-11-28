@@ -49,6 +49,10 @@ Every command below is run from the repository root and was verified in a
 clean shell on the reference machine.
 
 ```sh
+# Generate the embedded English lexicon for the OCR gibberish filter
+# (idempotent; see "Embedded English lexicon" below).
+./scripts/fetch-lexicon.sh
+
 # Check the whole workspace.
 cargo check --workspace
 
@@ -89,6 +93,36 @@ pair, choosing a translation provider and entering a key when required, and
 downloading the OCR models. Until all items are complete the pipeline stays
 idle. A credential-free local endpoint completes the provider step without a
 key.
+
+### Embedded English lexicon
+
+The OCR crate embeds a normalized English word list (~345 KB) that powers the
+English gibberish filter; the list is **not** committed to the repository.
+`scripts/fetch-lexicon.sh` generates it from the upstream ESDB/SCOWL checkout
+pinned in `crates/overglot-ocr/data/lexicon.toml` (requires `git`, `python3`
+with its `sqlite3` module, `make`, and `sha256sum`), verifies the pinned
+SHA-256, and installs `crates/overglot-ocr/data/en-35.txt` atomically.
+Re-running the script is a no-op when the installed file matches the manifest.
+
+- Offline or vendored builds can place a pre-generated `en-35.txt` at that
+  path instead of fetching; `build.rs` verifies it against the manifest.
+- Building without a valid list works and only emits a `cargo:warning`; the
+  filter then fails open (no English block is lexically rejected) with a
+  one-time runtime warning.
+- Release builds must set `OVERGLOT_REQUIRE_LEXICON=1` so a missing or
+  invalid list fails the build; the release CI workflow runs the fetch step
+  and caches the generated file by its manifest hash.
+
+Provenance, the generation recipe, and the checksum are documented in
+`crates/overglot-ocr/data/README.md`; the filtering behavior in `docs/ocr.md`.
+
+## License
+
+Overglot is licensed under `MIT OR Apache-2.0`. The embedded English word
+list is derived from the English Speller Database (ESDB, formerly SCOWLv2)
+and is distributed under its MIT-like terms; the verbatim copyright and
+source notice is in [NOTICE.md](NOTICE.md) and accompanies any distributed
+copy of the list.
 
 ## Configuration
 

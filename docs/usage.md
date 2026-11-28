@@ -243,6 +243,16 @@ The pipeline also ignores recognized source text shorter than
 translation. Lower the value to 0 from the settings window when a game has
 legitimate short interjections; raising it filters more OCR garbage.
 
+English blocks also pass a conservative lexical check against an embedded
+English word list before anything is translated: word-shaped texture
+hallucinations (for example `IFONFSFNTINFI` or `AMRUL ANCE`) are dropped
+before they can reach translation, while valid dialogue, proper names,
+numbers, and glued words are preserved. The check fails open and never runs
+for Japanese. Rejections are logged at debug level: run `RUST_LOG=debug
+overglot` and look for `OCR gibberish filter rejected an English block` lines
+with the block text and its coverage/anchor/shape signals. See `docs/ocr.md`
+for the exact thresholds and provenance.
+
 If garbage still appears, tighten the subtitle region so it contains only the
 dialogue box, and check the diagnostics counters `transient_lines_dropped`,
 `duplicate_lines_suppressed`, `short_text_ignored`, and

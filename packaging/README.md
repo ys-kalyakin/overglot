@@ -15,12 +15,38 @@ The install layout follows the XDG base directory specification:
 Build and install into the user prefix:
 
 ```sh
-cargo build --release
+# Generate the embedded English lexicon (no-op when it already matches the
+# pinned checksum). Without it the build succeeds but the English gibberish
+# filter fails open; release packaging should require it.
+./scripts/fetch-lexicon.sh
+OVERGLOT_REQUIRE_LEXICON=1 cargo build --release
 packaging/install.sh
 ```
 
 `PREFIX`, `BINDIR`, and `DATADIR` can be overridden. `BINARY` selects a
 different built binary.
+
+### Embedded English lexicon
+
+The OCR crate embeds a normalized English word list (about 345 KB) used by the
+gibberish filter. The list is **not** stored in the repository:
+`scripts/fetch-lexicon.sh` generates it from the upstream ESDB/SCOWL checkout
+pinned in `crates/overglot-ocr/data/lexicon.toml` (requires `git`, `python3`
+with its `sqlite3` module, `make`, and `sha256sum`), verifies the pinned
+SHA-256, and installs `crates/overglot-ocr/data/en-35.txt`.
+
+- Offline or vendored builds can place a pre-generated `en-35.txt` at that
+  path instead of running the fetch script; `build.rs` verifies it against the
+  manifest either way.
+- A build without a valid list emits a `cargo:warning` and runs with the
+  lexical filter disabled (fail-open).
+- Release builds must set `OVERGLOT_REQUIRE_LEXICON=1`; a missing or invalid
+  list then fails the build instead of shipping a disabled filter. The CI
+  release workflow (`.github/workflows/release.yml`) runs the fetch step and
+  sets the flag, caching the generated file by its manifest hash.
+
+The SCOWL/ESDB copyright and license notice is in [`../NOTICE.md`](../NOTICE.md)
+and must ship with any binary or list asset that embeds the word list.
 
 The settings window identifies itself with the Wayland application id
 `overglot`. Re-run `packaging/install.sh` after changing the desktop entry or
