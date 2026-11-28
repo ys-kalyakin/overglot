@@ -6,6 +6,7 @@ use overglot_core::{
     TranslationRequest, TranslationStyle,
 };
 use overglot_translation::cache::{CacheKey, TranslationCache, cache_key, plain_cache_key};
+use overglot_translation::hygiene::visible_partial_translation;
 use overglot_translation::prompt::PromptBuilder;
 
 use crate::pipeline::gate::FrameGate;
@@ -1567,8 +1568,13 @@ impl Pipeline {
                 }
                 LineState::Failed => {
                     renderable = true;
-                    if let Some(partial) = &line.partial {
-                        PanelEntry::provisional(partial.clone())
+                    if let Some(partial) = line
+                        .partial
+                        .as_deref()
+                        .map(visible_partial_translation)
+                        .filter(|text| !text.is_empty())
+                    {
+                        PanelEntry::provisional(partial)
                     } else {
                         let text = "⚠".to_owned();
                         if is_current {
@@ -1579,9 +1585,14 @@ impl Pipeline {
                     }
                 }
                 LineState::Pending => {
-                    if let Some(partial) = &line.partial {
+                    if let Some(partial) = line
+                        .partial
+                        .as_deref()
+                        .map(visible_partial_translation)
+                        .filter(|text| !text.is_empty())
+                    {
                         renderable = true;
-                        PanelEntry::provisional(partial.clone())
+                        PanelEntry::provisional(partial)
                     } else {
                         if self.config.placeholder != PlaceholderMode::None {
                             renderable = true;

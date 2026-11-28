@@ -439,6 +439,49 @@ fn a_streamed_delta_updates_the_pending_slot_provisionally() {
 }
 
 #[test]
+fn a_streamed_opening_subtitle_tag_is_not_shown() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+
+    let actions = h.translation_delta(tag, "<subtitle>");
+    if let Some(panel) = h.panel(&actions) {
+        assert!(
+            !panel_texts(panel)
+                .iter()
+                .any(|text| text.contains("subtitle")),
+            "the opening tag alone must never reach the panel"
+        );
+    }
+
+    h.tick(60);
+    let actions = h.translation_delta(tag, "При");
+    let panel = h.panel(&actions).expect("partial panel");
+    let current = panel.current().expect("current entry");
+    assert_eq!(current.text(), "При");
+    assert!(!current.is_placeholder());
+}
+
+#[test]
+fn a_split_subtitle_tag_never_reaches_the_panel() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+
+    h.translation_delta(tag, "<sub");
+    h.tick(60);
+    let actions = h.translation_delta(tag, "title>При");
+    let panel = h.panel(&actions).expect("partial panel");
+    let current = panel.current().expect("current entry");
+    assert_eq!(current.text(), "При");
+    assert!(!current.is_placeholder());
+}
+
+#[test]
 fn the_final_translation_replaces_the_partial_and_becomes_ready() {
     let mut h = Harness::new();
     h.frame(0);

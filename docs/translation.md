@@ -476,8 +476,8 @@ completion tokens per request. The one no-context cold/network outlier was
   Predecessors that are still pending are omitted so requests can run in
   parallel.
 - Output hygiene strips code fences, labels (`Translation:`, `RU:`, `Перевод:`),
-  wrapping quotes/guillemets, and trailing explanations. Empty output is a
-  failure, not a blank overlay.
+  an echoed `<subtitle>` wrapper, wrapping quotes/guillemets, and trailing
+  explanations. Empty output is a failure, not a blank overlay.
 - Timeout defaults to 5 seconds. On timeout, network error, 429, 5xx, malformed
   JSON, or empty output the engine attempt fails; the chain falls through when
   a fallback is enabled, and the pipeline reports the failing stage when the
