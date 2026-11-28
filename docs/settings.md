@@ -71,12 +71,13 @@ portal restore token. Game profiles live next to it in
 `0700` and each profile file is `0600`.
 
 The global file has `version = 2` and `active_profile = "<slug>"`. It keeps
-`[general]`, `[region]`, and `[dialogue].advance_mode` as defaults for newly
-created profiles; `[setup]` is retained for the default-profile migration. A
-profile file owns the game-specific values for one game, including
-`general.translation_style`. Creating a profile starts from the global defaults
-with unconfirmed region and languages; duplicating a profile copies its values
-and confirmations. Switching profiles does not clear the translation cache.
+`[general]`, `[region]`, `[dialogue].advance_mode`, and
+`[dialogue].text_reveal` as defaults for newly created profiles; `[setup]` is
+retained for the default-profile migration. A profile file owns the
+game-specific values for one game, including `general.translation_style`.
+Creating a profile starts from the global defaults with unconfirmed region and
+languages; duplicating a profile copies its values and confirmations. Switching
+profiles does not clear the translation cache.
 
 `general.translation_style` accepts `neutral` (default), `gangster`, `fantasy`,
 `sci-fi`, `horror`, `military`, `historical`, `anime`, `comedy`, `noir`,
@@ -144,6 +145,30 @@ language confirmation. It tracks:
 The pipeline starts automatically when all five are complete; if one becomes
 unavailable later (for example models are removed), the pipeline returns to
 idle, the overlay is hidden, and the Setup entry reappears.
+
+## Capture permission and monitor changes
+
+The **Разрешение на захват** card on the Capture page shows the runtime-owned
+grant state for the selected monitor:
+
+- **Разрешение получено** — a token is stored or capture is active.
+- **Разрешение не получено** — no grant exists; press **Запросить захват**.
+- **Нужно новое разрешение** — the game monitor was changed, so the previous
+  grant was cleared and the system dialog must be opened again.
+  **Запуск захвата** in the toolbar shows that a portal request is in progress.
+
+Selecting a different explicit **Игровой монитор** stops the current stream,
+stops OCR and translation, hides the overlay, and clears the restore token. The
+setup checklist marks capture permission incomplete until the new grant
+succeeds. Selecting the same monitor or **Авто** keeps the session and grant.
+When capture is already running on the selected monitor, the request is reported
+as already active instead of opening another dialog.
+
+The button sends the request to the running instance over the control socket.
+If that instance is unreachable, the page shows a connection error and does not
+claim that a system dialog is pending. A rejected, timed-out, or wrong-monitor
+grant is cleared by the runtime and the page asks for a new grant on the next
+refresh.
 
 ## Region picker
 
@@ -235,7 +260,7 @@ capture permission, a region, or a running pipeline exists.
 - Font presets preserve the selected family. Resetting the Text group or the
   whole Overlay page restores the system default.
 - All values map to the existing `overlay.*` keys plus
-  `overlay.font_family`, `dialogue.advance_mode`, and
+  `overlay.font_family`, `dialogue.advance_mode`, `dialogue.text_reveal`, and
   `dialogue.min_visible_ms`. Changes reach the live overlay after the normal
   auto-save.
 
@@ -251,6 +276,11 @@ controls; the queue bound and concurrency are on the Advanced page.
 - **Advance mode** (`dialogue.advance_mode`, default `auto`, per profile) tells the pipeline
   whether the game waits for the player (`manual`) or advances on its own
   (`auto`). The mode is explicit and is never inferred from subtitle timing.
+- **Text reveal** (`dialogue.text_reveal`, default `typewriter`, per profile)
+  selects whether the game types the line out (`typewriter`) or shows the whole
+  line at once (`instant`). `instant` disables the settle and growth waits for
+  that profile; `typewriter` uses the global `pipeline.settle_ms` and
+  `pipeline.growth_settle_ms`.
 - **Minimum visible time** (`dialogue.min_visible_ms`, default 1000, auto only)
   keeps a newly filled translation on screen before the history scrolls. Manual
   mode does not force a timeout.
@@ -284,8 +314,8 @@ The **Advanced** page keeps technical fields out of the daily flow:
 
 - Capture and overlay backend selection.
 - Pipeline `settle_ms`, `growth_settle_ms`, `similarity`, `linger_ms`, and
-  `min_text_chars`. The "Текст появляется сразу" button sets both settle values
-  to zero.
+  `min_text_chars`. The two settle values are global tuning for profiles with
+  `text_reveal = "typewriter"`; profiles with `instant` ignore them.
 - Dialogue `max_pending_lines`, translation `max_in_flight`, and the provider
   timeout.
 - OCR engine (read-only PP-OCRv6), `ocr.confidence`, `ocr.min_chars`, and

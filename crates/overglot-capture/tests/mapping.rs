@@ -1,5 +1,5 @@
-use overglot_capture::mapping::{CalibrationError, calibrate};
-use overglot_core::{CaptureInfo, OutputInfo, PixelRect, Region};
+use overglot_capture::mapping::{CalibrationError, calibrate, validate_configured_output};
+use overglot_core::{CaptureError, CaptureInfo, OutputInfo, PixelRect, Region};
 
 fn output(name: &str, width: u32, height: u32, scale: f64) -> OutputInfo {
     OutputInfo::new(name, width, height, scale).expect("valid output")
@@ -183,4 +183,41 @@ fn invalid_stream_dimensions_are_rejected() {
     let outputs = [output("HDMI-A-1", 2560, 1440, 1.0)];
     let error = calibrate(&info(0, 1440, None), &outputs, None, None).unwrap_err();
     assert_eq!(error, CalibrationError::InvalidStream);
+}
+
+#[test]
+fn configured_monitor_must_match_the_portal_mapping() {
+    let outputs = [
+        output("HDMI-A-1", 2560, 1440, 1.0),
+        output("DP-1", 2560, 1440, 1.0),
+    ];
+
+    assert_eq!(
+        validate_configured_output(
+            &info(2560, 1440, Some("HDMI-A-1")),
+            &outputs,
+            Some("HDMI-A-1")
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_configured_output(&info(2560, 1440, None), &outputs, Some("HDMI-A-1")),
+        Ok(())
+    );
+    assert_eq!(
+        validate_configured_output(&info(2560, 1440, Some("HDMI-A-1")), &outputs, None),
+        Ok(())
+    );
+    assert_eq!(
+        validate_configured_output(&info(2560, 1440, Some("HDMI-A-1")), &outputs, Some("DP-1")),
+        Err(CaptureError::WrongOutput {
+            captured: "HDMI-A-1".into(),
+            expected: "DP-1".into(),
+        })
+    );
+    assert_eq!(
+        validate_configured_output(&info(2560, 1440, Some("UNKNOWN-1")), &outputs, Some("DP-1")),
+        Ok(()),
+        "an unknown portal mapping falls back to size calibration"
+    );
 }

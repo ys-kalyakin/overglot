@@ -115,13 +115,16 @@ if the source then disappears.
 
 - A provisional line is confirmed when its settle deadline expires. This is when
   it is counted, enqueued for display, and sent for translation.
-- A new line waits `settle_ms` (default 500 ms). A value of 0 puts the deadline
-  at `now`; the next tick confirms the line without a settle wait.
-- Growth waits `growth_settle_ms` (default 1000 ms) unless it ends with sentence
-  punctuation, in which case the normal settle time is used. A value of 0
-  disables the growth wait.
-- The settings preset "Текст появляется сразу" sets both values to 0 for games
-  that reveal a complete line at once.
+- The active profile's `text_reveal` mode selects the effective waits.
+  `typewriter` uses the configured `pipeline.settle_ms` (default 500 ms) and
+  `pipeline.growth_settle_ms` (default 1000 ms). `instant` uses 0 for both.
+- A value of 0 puts the deadline at `now`; the next tick confirms the line
+  without a settle wait.
+- Growth in a typewriter profile waits `growth_settle_ms` unless it ends with
+  sentence punctuation, in which case the normal settle time is used. A value
+  of 0 disables the growth wait.
+- The behavior card selects the mode per profile. The advanced timing controls
+  remain the global tuning for typewriter profiles.
 - Multiple lines can be settling at once if the tick loop was delayed; each
   line carries its own deadline.
 - Prefix updates never issue translations.
@@ -142,6 +145,12 @@ enqueued for display immediately, even before its translation exists.
   line is never silently skipped.
 - In auto mode the oldest line can be evicted only after its translation has
   been visible for `min_visible_ms`. Manual mode has no timed minimum.
+- In auto mode a ready current translation also keeps the current slot until
+  `min_visible_ms` has elapsed, even while the visible history has free
+  capacity. A pending current line holds the current slot until its translation
+  arrives; queued lines wait instead of demoting it. The clock starts at
+  `max(visible_since, ready_since)`, so a translation that was ready while
+  still queued gets its full visible time after it enters the history.
 - Lines that cannot enter the visible history yet wait in a FIFO display queue
   in recognition order. Ticks drain the queue as soon as eviction becomes
   possible, with or without a new OCR result.

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use overglot_core::{AdvanceMode, Region};
+use overglot_core::{AdvanceMode, Region, TextRevealMode};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
@@ -27,6 +27,7 @@ pub struct Profile {
     pub region: Region,
     pub setup: SetupConfig,
     pub advance_mode: AdvanceMode,
+    pub text_reveal: TextRevealMode,
 }
 
 impl Default for Profile {
@@ -37,6 +38,7 @@ impl Default for Profile {
             region: Region::default(),
             setup: SetupConfig::default(),
             advance_mode: AdvanceMode::Auto,
+            text_reveal: TextRevealMode::Typewriter,
         }
     }
 }
@@ -56,6 +58,7 @@ impl Profile {
                 SetupConfig::default()
             },
             advance_mode: config.dialogue.advance_mode,
+            text_reveal: config.dialogue.text_reveal,
         }
     }
 
@@ -64,6 +67,7 @@ impl Profile {
         config.region = self.region;
         config.setup = self.setup.clone();
         config.dialogue.advance_mode = self.advance_mode;
+        config.dialogue.text_reveal = self.text_reveal;
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -144,6 +148,14 @@ impl Profile {
                 default.advance_mode
             }
         };
+        let text_reveal = match raw.dialogue.text_reveal.as_str() {
+            "typewriter" => TextRevealMode::Typewriter,
+            "instant" => TextRevealMode::Instant,
+            other => {
+                warn(&mut warnings, "profile.dialogue.text_reveal", other);
+                default.text_reveal
+            }
+        };
 
         Ok((
             Self {
@@ -160,6 +172,7 @@ impl Profile {
                     languages_confirmed: raw.setup.languages_confirmed,
                 },
                 advance_mode,
+                text_reveal,
             },
             warnings,
         ))
@@ -174,6 +187,7 @@ impl Profile {
             region: self.region,
             dialogue: ProfileDialogue {
                 advance_mode: self.advance_mode,
+                text_reveal: self.text_reveal,
             },
             setup: self.setup.clone(),
         };
@@ -516,6 +530,7 @@ struct ProfileDoc<'a> {
 #[derive(Serialize)]
 struct ProfileDialogue {
     advance_mode: AdvanceMode,
+    text_reveal: TextRevealMode,
 }
 
 #[derive(Deserialize)]
@@ -586,12 +601,14 @@ impl Default for RawProfileRegion {
 #[serde(default)]
 struct RawProfileDialogue {
     advance_mode: String,
+    text_reveal: String,
 }
 
 impl Default for RawProfileDialogue {
     fn default() -> Self {
         Self {
             advance_mode: "auto".to_owned(),
+            text_reveal: "typewriter".to_owned(),
         }
     }
 }
@@ -606,7 +623,7 @@ struct RawProfileSetup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use overglot_core::SourceLanguage;
+    use overglot_core::{SourceLanguage, TextRevealMode};
 
     #[test]
     fn slugify_is_stable_and_safe() {
@@ -626,12 +643,39 @@ mod tests {
         profile.general.source_language = SourceLanguage::Ja;
         profile.general.target_language = "en".into();
         profile.advance_mode = AdvanceMode::Manual;
+        profile.text_reveal = TextRevealMode::Instant;
         profile.setup.region_confirmed = true;
         let text = profile.to_toml_string().unwrap();
         assert!(text.contains("translation_style = \"neutral\""), "{text}");
+        assert!(text.contains("text_reveal = \"instant\""), "{text}");
         let (parsed, warnings) = Profile::parse_str(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(parsed, profile);
+    }
+
+    #[test]
+    fn missing_text_reveal_defaults_to_typewriter() {
+        let text = r#"
+version = 1
+name = "Legacy"
+[general]
+source_language = "ja"
+target_language = "ru"
+[region]
+x = 0.1
+y = 0.2
+w = 0.5
+h = 0.1
+[dialogue]
+advance_mode = "manual"
+[setup]
+region_confirmed = true
+languages_confirmed = true
+"#;
+        let (profile, warnings) = Profile::parse_str(text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(profile.advance_mode, AdvanceMode::Manual);
+        assert_eq!(profile.text_reveal, TextRevealMode::Typewriter);
     }
 
     #[test]

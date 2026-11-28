@@ -145,6 +145,10 @@ pub enum PipelineEvent {
         now_ms: u64,
         config: PipelineConfig,
     },
+    OverlayStats {
+        render_ms: Option<u64>,
+        superseded: u64,
+    },
     Shutdown {
         now_ms: u64,
     },
@@ -182,6 +186,9 @@ pub struct Diagnostics {
     pub translation_in_flight: usize,
     pub translation_queued: usize,
     pub requests_cancelled: u64,
+    pub overlay_renders: u64,
+    pub overlay_last_render_ms: Option<u64>,
+    pub overlay_superseded_updates: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,6 +347,19 @@ impl Pipeline {
             } => self.region_changed(&mut actions),
             PipelineEvent::SettingsChanged { now_ms: _, config } => {
                 self.settings_changed(config, &mut actions)
+            }
+            PipelineEvent::OverlayStats {
+                render_ms,
+                superseded,
+            } => {
+                if let Some(render_ms) = render_ms {
+                    self.diagnostics.overlay_renders += 1;
+                    self.diagnostics.overlay_last_render_ms = Some(render_ms);
+                }
+                self.diagnostics.overlay_superseded_updates = self
+                    .diagnostics
+                    .overlay_superseded_updates
+                    .saturating_add(superseded);
             }
             PipelineEvent::Shutdown { now_ms: _ } => self.shutdown(&mut actions),
         }
@@ -733,6 +753,9 @@ impl Pipeline {
                 break;
             }
             if self.visible.len() < capacity {
+                if self.current_holds_display(now_ms) {
+                    break;
+                }
                 let Some(seq) = self.display_queue.pop_front() else {
                     break;
                 };
@@ -752,7 +775,7 @@ impl Pipeline {
             let can_evict = self.line(oldest).is_some_and(|line| {
                 let ready = line.state != LineState::Pending;
                 let timed = self.config.advance_mode == AdvanceMode::Manual
-                    || line.ready_since_ms.is_some_and(|since| {
+                    || line_visible_since(line).is_some_and(|since| {
                         now_ms.saturating_sub(since) >= self.config.min_visible_ms
                     });
                 ready && timed
@@ -768,6 +791,26 @@ impl Pipeline {
         if changed {
             self.refresh_panel(actions);
         }
+    }
+
+    /// In auto mode the current slot is held until its line has a translation
+    /// (or has failed) and the translation has been visible for the configured
+    /// minimum. Queued lines wait instead of demoting it while it is still
+    /// pending or too fresh.
+    fn current_holds_display(&self, now_ms: u64) -> bool {
+        if self.config.advance_mode == AdvanceMode::Manual || self.config.min_visible_ms == 0 {
+            return false;
+        }
+        let Some(&current) = self.visible.back() else {
+            return false;
+        };
+        self.line(current).is_some_and(|line| {
+            if line.state == LineState::Pending {
+                return true;
+            }
+            line_visible_since(line)
+                .is_some_and(|since| now_ms.saturating_sub(since) < self.config.min_visible_ms)
+        })
     }
 
     fn request_translation(&mut self, seq: u64, now_ms: u64, actions: &mut Vec<PipelineAction>) {
@@ -1353,6 +1396,15 @@ impl Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         self.cache.flush();
+    }
+}
+
+fn line_visible_since(line: &Line) -> Option<u64> {
+    match (line.visible_since_ms, line.ready_since_ms) {
+        (Some(visible), Some(ready)) => Some(visible.max(ready)),
+        (Some(visible), None) => Some(visible),
+        (None, Some(ready)) => Some(ready),
+        (None, None) => None,
     }
 }
 

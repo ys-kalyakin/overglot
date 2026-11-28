@@ -36,6 +36,7 @@ min_text_chars = 15
 
 [dialogue]
 advance_mode = "auto"
+text_reveal = "typewriter"
 min_visible_ms = 1000
 max_pending_lines = 12
 

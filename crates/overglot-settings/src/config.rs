@@ -6,7 +6,7 @@ use std::{
 
 use overglot_core::{
     AdvanceMode, GeometryError, OverlayPlacement, OverlayStyle, PlaceholderMode, Region, Rgba,
-    SecretString, SourceLanguage, TranslationStyle,
+    SecretString, SourceLanguage, TextRevealMode, TranslationStyle,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -117,6 +117,9 @@ pub struct PipelineConfig {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DialogueConfig {
     pub advance_mode: AdvanceMode,
+    /// How the active game reveals subtitle text. `Instant` disables the
+    /// settle waits; `Typewriter` uses the global pipeline timings.
+    pub text_reveal: TextRevealMode,
     /// Minimum time a ready translation stays visible in auto mode.
     pub min_visible_ms: u64,
     /// Bound on lines waiting to enter the visible history.
@@ -127,6 +130,7 @@ impl Default for DialogueConfig {
     fn default() -> Self {
         Self {
             advance_mode: AdvanceMode::Auto,
+            text_reveal: TextRevealMode::Typewriter,
             min_visible_ms: 1000,
             max_pending_lines: 12,
         }
@@ -427,6 +431,18 @@ impl Config {
                 default.dialogue.advance_mode
             }
         };
+        let text_reveal = match raw.dialogue.text_reveal.as_str() {
+            "typewriter" => TextRevealMode::Typewriter,
+            "instant" => TextRevealMode::Instant,
+            _ => {
+                warn(
+                    &mut warnings,
+                    "dialogue.text_reveal",
+                    &raw.dialogue.text_reveal,
+                );
+                default.dialogue.text_reveal
+            }
+        };
         let min_visible_ms = if raw.dialogue.min_visible_ms <= 10_000 {
             raw.dialogue.min_visible_ms
         } else {
@@ -707,6 +723,7 @@ impl Config {
             },
             dialogue: DialogueConfig {
                 advance_mode,
+                text_reveal,
                 min_visible_ms,
                 max_pending_lines,
             },
@@ -1186,6 +1203,7 @@ impl Default for RawPipeline {
 #[serde(default)]
 struct RawDialogue {
     advance_mode: String,
+    text_reveal: String,
     min_visible_ms: u64,
     max_pending_lines: usize,
 }
@@ -1195,6 +1213,7 @@ impl Default for RawDialogue {
         let dialogue = DialogueConfig::default();
         Self {
             advance_mode: dialogue.advance_mode.as_str().into(),
+            text_reveal: dialogue.text_reveal.as_str().into(),
             min_visible_ms: dialogue.min_visible_ms,
             max_pending_lines: dialogue.max_pending_lines,
         }

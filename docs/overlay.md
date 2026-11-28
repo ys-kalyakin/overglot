@@ -42,6 +42,65 @@ configure, the transparent buffer is attached from the configure handler.
 The overlay thread keeps one `TextRenderer` (FontSystem + SwashCache) for the
 surface lifetime. The app's main thread is never involved in rendering.
 
+## Update path
+
+`OverlayHandle::show` stores the panel in a latest-wins mailbox and pings the
+overlay thread; it returns after acceptance without waiting for rendering. If
+updates arrive faster than the renderer, the thread renders only the newest
+panel and counts the older accepted panels as superseded before shaping them.
+The thread reports `OverlayEvent::Rendered` (with duration), `Superseded` (with
+the discarded count), and `Failed` events through `OverlayHandle::poll_event`;
+the runtime drains them in its periodic service loop.
+
+`hide` and `destroy` are still synchronous and ordered. They clear a pending
+show, increment a render invalidation epoch, and then use the ordered control
+channel: `hide` waits for its acknowledgement and `destroy` joins the thread.
+A render that started before the epoch changed is not attached to the surface.
+A closed handle or a finished overlay thread makes the next `show` return
+`Unavailable` instead of silently accepting a panel.
+
+Each commit uses a small ring of `wl_shm` buffers keyed by panel size. A buffer
+is reused only when the compositor has released it (`Buffer::canvas` reports it
+writable); otherwise a new buffer is allocated. Reusing a buffer copies and
+damages only the dirty slot rectangles; a new buffer, a geometry change, or a
+style change copies the whole panel and damages the whole surface.
+
+After a commit the surface requests a `wl_surface.frame` callback. While a
+frame is outstanding, a newer prepared panel normally waits and is drawn on
+the callback, so the overlay commits at most once per compositor frame. If no
+callback arrives within 50 ms (compositors may not deliver one while the screen
+is static), the next accepted panel is committed immediately instead of
+freezing. A commit that was deferred this way forces the next copy to cover the
+whole panel, so updates accumulated across deferred frames cannot be lost.
+Hide bypasses frame pacing and removes the surface immediately.
+
+Render-only benchmark (no Wayland connection required):
+
+```sh
+cargo run --release -p overglot-overlay --example overlay-bench
+cargo run --release -p overglot-overlay --example overlay-bench -- --full
+```
+
+The default mode reuses `PanelScratch` and measures the incremental path;
+`--full` uses a fresh scratch for each update as the full-redraw baseline. The
+table reports first-update, steady-state, and full-panel copy milliseconds for
+1, 2, and 5 slots at 1x and 2x.
+
+## Diagnostics
+
+The overlay reports asynchronous events to the runtime, which feeds the
+pipeline diagnostics:
+
+- `overlay_renders`: number of completed renders.
+- `overlay_last_render_ms`: duration of the most recent render, in
+  milliseconds.
+- `overlay_superseded_updates`: number of accepted panels discarded before
+  rendering because a newer panel replaced them.
+
+The runtime logs `overlay rendered` and `overlay updates superseded` at debug
+level. A render failure drops the overlay handle, reports it through the tray
+status as an overlay error, and recreates the surface on the next panel.
+
 ## Panel content
 
 `overglot-core` defines the content API:
@@ -98,6 +157,33 @@ it.
   as premultiplied RGBA. The returned `RenderedOverlay` always has the fixed
   panel dimensions.
 
+### Incremental rendering
+
+`TextRenderer` keeps its shaped layouts in a bounded LRU cache (32 entries)
+keyed by text. The cache is cleared when the font family, font size, available
+text width, or per-slot line limit changes. A repeated line therefore reuses
+its shaped buffer instead of shaping it again.
+
+The backend renders through `render_panel_into` with a reusable `PanelScratch`.
+The scratch keeps:
+
+- the rounded background pixmap, rebuilt only when the style or panel size
+  changes;
+- the last panel pixmap, so unchanged slots keep their pixels;
+- a fingerprint of each slot's rendered text and alpha.
+
+On each update the renderer compares fingerprints. Only changed slots are
+cleared back to the cached background and redrawn. A style change, a size or
+height change, a different visible slot count, or a missing pixmap triggers a
+full redraw. The result carries `RenderDamage::Full` or the dirty slot indices;
+an empty slot list means the panel did not change. `render_panel` remains the
+convenience wrapper used by the settings preview and tests and always renders
+into a fresh scratch, so it always takes the full path.
+
+Tests cover cache hits, cache invalidation, per-slot damage, history
+reordering, height and style changes, no-op updates, and pixel equality between
+an incremental sequence and a full redraw.
+
 Tests cover fixed dimensions for one-line and three-line content, bottom-slot
 placement, upward fill, previous-line dimming, all placeholder modes,
 long-text truncation without resizing, output-width capping, intentional line
@@ -126,11 +212,11 @@ out-of-bounds region.
 
 ## Lifecycle
 
-- `show(panel)` creates the layer surface on the first call and renders the
-  populated slots. When the compact height changes (a new dialogue line or a
-  changed wrapped-line count) it updates size and margin, commits, and waits for
-  configure before drawing the new buffer. At the same height it only replaces
-  the buffer.
+- `show(panel)` accepts the panel into the latest-wins mailbox and, on the first
+  call, creates the layer surface and renders the populated slots. When the
+  compact height changes (a new dialogue line or a changed wrapped-line count)
+  it updates size and margin, commits, and waits for configure before drawing
+  the new buffer. At the same height it only replaces the buffer.
 - `hide()` attaches a fully transparent buffer at the current size. The surface
   remains at the current geometry, invisible and input-transparent. A hide that
   arrives during a pending resize is completed from the configure handler.

@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex};
 use overglot_core::{
     CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, ColorError, ContextLine, Frame,
     FrameError, FrameSource, GeometryError, Language, OcrEngine, OcrError, OcrOutcome, OutputInfo,
-    OverlayBackend, OverlayError, OverlayHandle, OverlayPlacement, OverlayRequest, OverlayStyle,
-    PanelContent, PanelEntry, PanelEntryKind, PixelRect, Region, Rgba, SourceLanguage, Stage,
-    StatusEvent, TranslationContext, TranslationError, TranslationRequest, TranslationStyle,
-    Translator,
+    OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayPlacement, OverlayRequest,
+    OverlayStyle, PanelContent, PanelEntry, PanelEntryKind, PixelRect, Region, Rgba,
+    SourceLanguage, Stage, StatusEvent, TranslationContext, TranslationError, TranslationRequest,
+    TranslationStyle, Translator,
 };
 
 #[test]
@@ -417,6 +417,35 @@ fn overlay_backend_and_handle_are_trait_objects() {
     assert_eq!(shown.lock().unwrap().as_slice(), [panel]);
     handle.hide().unwrap();
     handle.destroy();
+}
+
+#[test]
+fn overlay_event_polling_defaults_to_empty() {
+    struct FakeHandle;
+    impl OverlayHandle for FakeHandle {
+        fn show(&mut self, _panel: &PanelContent) -> Result<(), OverlayError> {
+            Ok(())
+        }
+        fn hide(&mut self) -> Result<(), OverlayError> {
+            Ok(())
+        }
+        fn destroy(&mut self) {}
+    }
+
+    let mut handle = FakeHandle;
+    assert_eq!(handle.poll_event(), None);
+    assert_eq!(
+        OverlayEvent::Rendered { duration_ms: 12 },
+        OverlayEvent::Rendered { duration_ms: 12 }
+    );
+    assert_eq!(
+        OverlayEvent::Superseded { count: 2 },
+        OverlayEvent::Superseded { count: 2 }
+    );
+    assert!(matches!(
+        OverlayEvent::Failed(OverlayError::Render("boom".into())),
+        OverlayEvent::Failed(OverlayError::Render(_))
+    ));
 }
 
 #[test]

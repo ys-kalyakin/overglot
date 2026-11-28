@@ -26,6 +26,29 @@ use crate::{
     latest::LatestFrame,
 };
 
+/// A saved grant is expected to restore without user interaction, so it gets a
+/// short deadline. A fresh request may wait for the user to answer the dialog.
+const TOKEN_RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
+const DIALOG_TIMEOUT: Duration = Duration::from_secs(120);
+const PORTAL_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
+const PORTAL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn start_timeout(used_token: bool) -> Duration {
+    if used_token {
+        TOKEN_RESTORE_TIMEOUT
+    } else {
+        DIALOG_TIMEOUT
+    }
+}
+
+fn timeout_error(used_token: bool) -> CaptureError {
+    if used_token {
+        CaptureError::RestoreTimedOut
+    } else {
+        CaptureError::PermissionDenied("the system capture dialog did not open in time".into())
+    }
+}
+
 /// A portal session that has been started and described to the caller.
 pub(crate) struct OpenedPortal {
     info: CaptureInfo,
@@ -241,6 +264,7 @@ struct AshpdOpener;
 
 impl PortalOpener for AshpdOpener {
     fn open(&mut self, request: &CaptureRequest) -> Result<OpenedPortal, CaptureError> {
+        let used_token = request.restore_token().is_some();
         let request = request.clone();
         let (setup_tx, setup_rx) = mpsc::sync_channel(1);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -251,7 +275,7 @@ impl PortalOpener for AshpdOpener {
                 CaptureError::Unavailable(format!("could not start the portal thread: {error}"))
             })?;
 
-        match setup_rx.recv_timeout(Duration::from_secs(120)) {
+        match setup_rx.recv_timeout(start_timeout(used_token) + PORTAL_TIMEOUT_GRACE) {
             Ok(Ok(started)) => Ok(OpenedPortal {
                 info: started.info,
                 fd: started.fd,
@@ -262,9 +286,7 @@ impl PortalOpener for AshpdOpener {
                 let _ = thread.join();
                 Err(error)
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(CaptureError::Unavailable(
-                "timed out waiting for the system capture dialog".into(),
-            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(timeout_error(used_token)),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = thread.join();
                 Err(CaptureError::Backend(
@@ -322,6 +344,7 @@ fn portal_thread_main(
 async fn open_portal(
     request: &CaptureRequest,
 ) -> Result<(Session<Screencast>, StartedSession), CaptureError> {
+    let used_token = request.restore_token().is_some();
     let proxy = Screencast::new()
         .await
         .map_err(|error| map_portal_error(error, false))?;
@@ -330,6 +353,32 @@ async fn open_portal(
         .await
         .map_err(|error| map_portal_error(error, false))?;
 
+    match tokio::time::timeout(
+        start_timeout(used_token),
+        open_portal_session(&proxy, &session, request, used_token),
+    )
+    .await
+    {
+        Ok(Ok(started)) => Ok((session, started)),
+        Ok(Err(error)) => {
+            let _ = tokio::time::timeout(PORTAL_CLOSE_TIMEOUT, session.close()).await;
+            Err(error)
+        }
+        Err(_) => {
+            // Close the portal session so a timed-out attempt cannot leave a
+            // pending request or dialog behind for the next attempt.
+            let _ = tokio::time::timeout(PORTAL_CLOSE_TIMEOUT, session.close()).await;
+            Err(timeout_error(used_token))
+        }
+    }
+}
+
+async fn open_portal_session(
+    proxy: &Screencast,
+    session: &Session<Screencast>,
+    request: &CaptureRequest,
+    used_token: bool,
+) -> Result<StartedSession, CaptureError> {
     let mut options = SelectSourcesOptions::default()
         .set_sources(SourceType::MONITOR)
         .set_multiple(false)
@@ -338,16 +387,15 @@ async fn open_portal(
     if let Some(token) = request.restore_token() {
         options = options.set_restore_token(token.expose());
     }
-    let used_token = request.restore_token().is_some();
     proxy
-        .select_sources(&session, options)
+        .select_sources(session, options)
         .await
         .map_err(|error| map_portal_error(error, used_token))?
         .response()
         .map_err(|error| map_portal_error(error, used_token))?;
 
     let streams = proxy
-        .start(&session, None, StartCastOptions::default())
+        .start(session, None, StartCastOptions::default())
         .await
         .map_err(|error| map_portal_error(error, used_token))?
         .response()
@@ -373,11 +421,11 @@ async fn open_portal(
     let info = CaptureInfo::new(width as u32, height as u32, mapping, restore_token);
 
     let fd = proxy
-        .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+        .open_pipe_wire_remote(session, OpenPipeWireRemoteOptions::default())
         .await
         .map_err(|error| map_portal_error(error, used_token))?;
 
-    Ok((session, StartedSession { info, fd, serial }))
+    Ok(StartedSession { info, fd, serial })
 }
 
 fn map_portal_error(error: ashpd::Error, used_token: bool) -> CaptureError {
@@ -699,6 +747,32 @@ mod tests {
             map_portal_error(ashpd::Error::Response(ResponseError::Cancelled), true),
             CaptureError::RestoreTokenRejected
         );
+    }
+
+    #[test]
+    fn token_restores_use_a_short_deadline_and_report_a_stale_grant() {
+        assert_eq!(start_timeout(true), Duration::from_secs(30));
+        assert_eq!(start_timeout(false), Duration::from_secs(120));
+        assert_eq!(timeout_error(true), CaptureError::RestoreTimedOut);
+        assert_eq!(
+            timeout_error(false),
+            CaptureError::PermissionDenied("the system capture dialog did not open in time".into())
+        );
+    }
+
+    #[test]
+    fn a_timed_out_opener_returns_the_stale_grant_error_without_an_active_session() {
+        let mut fixture = fixture(vec![], false);
+        fixture.backend.opener = Box::new(FakeOpener {
+            results: vec![Err(CaptureError::RestoreTimedOut)],
+            opens: fixture.opens.clone(),
+        });
+
+        let error = fixture.backend.start(request()).err().expect("error");
+
+        assert_eq!(error, CaptureError::RestoreTimedOut);
+        assert!(fixture.backend.active.upgrade().is_none());
+        assert_eq!(fixture.opens.load(Ordering::SeqCst), 1);
     }
 
     #[test]

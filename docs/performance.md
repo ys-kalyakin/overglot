@@ -47,10 +47,11 @@ sub-threshold noise, and suppressed typewriter prefixes do not run OCR.
 ## Pipeline
 
 - Sampling: 4 fps by default (1–10 configurable), driven by `videorate`.
-- Settle: 500 ms for a new line; 1000 ms for a growing typewriter line unless
-  it ends with sentence punctuation. Both values are configurable, and 0
-  disables the corresponding wait for games that reveal a complete line at
-  once.
+- Settle: the active profile's `text_reveal` mode selects the effective waits.
+  `typewriter` profiles use 500 ms for a new line and 1000 ms for a growing
+  line unless it ends with sentence punctuation. `instant` profiles use 0 for
+  both. The global values remain configurable and can be zeroed for typewriter
+  profiles; the mode itself is per profile.
 - One OCR job at a time; up to `translation.max_in_flight` (default 3)
   translation requests run concurrently. A line change does not cancel an
   older request; growth cancels only that line's obsolete revision.
@@ -64,15 +65,16 @@ sub-threshold noise, and suppressed typewriter prefixes do not run OCR.
 The per-subtitle latency budget is:
 
 ```text
-settle (0 or 500 ms) + OCR p95 (~170 ms for Japanese)
+settle (0 for an instant profile, up to 500 ms for a typewriter profile) + OCR p95 (~170 ms for Japanese)
   + first streamed token / full response (p95 1.3 s) + overlay render
 ```
 
 With streaming enabled, the first provisional text can appear after the
 provider's time-to-first-token; the final cleaned translation follows when the
 stream completes. The final result still replaces the partial, so the perceived
-first text is earlier without changing the final quality. The same budget
-applies with `settle_ms = 0`, except the settle term disappears.
+first text is earlier without changing the final quality. In an instant profile
+the settle term disappears; a typewriter profile configured with a zero settle
+also removes it.
 
 With a translation burst, the first line starts immediately and later lines
 start as request slots free up. The panel shows placeholders in recognition
@@ -114,6 +116,42 @@ during verification (`/sys/class/drm/card1-DP-1/status` alternated between
 1.3% of one core at 4 fps) remains the reference; repeat the live measurement
 after the monitor link is stable.
 
+## Overlay rendering
+
+The overlay has a render-only benchmark that does not need a Wayland session:
+
+```sh
+cargo run --release -p overglot-overlay --example overlay-bench
+cargo run --release -p overglot-overlay --example overlay-bench -- --full
+```
+
+The default mode reuses `PanelScratch` and measures the incremental path (dirty
+slots only). `--full` uses a fresh scratch for every update as the full-redraw
+baseline. Each mode runs 20 streamed-text updates after a warmup and reports
+the first update, the steady-state average, and a full-panel copy.
+
+Reference machine, release build, synthetic Cyrillic streaming text, one run:
+
+| Scale | Slots | Full steady ms | Incremental steady ms | Copy ms |
+|---:|---:|---:|---:|---:|
+| 1x | 1 | 0.584 | 0.216 | 0.037 |
+| 1x | 2 | 0.843 | 0.210 | 0.056 |
+| 1x | 5 | 1.548 | 0.265 | 0.108 |
+| 2x | 1 | 1.400 | 0.453 | 0.133 |
+| 2x | 2 | 3.109 | 0.522 | 0.203 |
+| 2x | 5 | 6.098 | 0.728 | 0.447 |
+
+The first update pays the cold shaping and rasterization cost (0.46-6.64 ms in
+the full runs; 0.49-6.51 ms in the incremental runs). At 2x and five slots the
+incremental path is about eight times cheaper than a full redraw in steady
+state. The benchmark copies the whole panel; the production backend copies only
+the dirty slot rectangles into a reusable buffer.
+
+These are synthetic render numbers. Live overlay latency, compositor commit
+timing, and idle CPU are still recorded by the manual KDE check; the earlier
+end-to-end measurement in this document remains the reference for the full
+capture-to-text path.
+
 ## Memory
 
 - The latest-frame slot retains at most one RGBA frame.
@@ -134,6 +172,10 @@ cargo test -p overglot-ocr --release -- --nocapture
 
 # End-to-end with RUST_LOG=info and the tray running.
 RUST_LOG=info cargo run --release -p overglot-app
+
+# Overlay render benchmark (incremental and full baseline).
+cargo run --release -p overglot-overlay --example overlay-bench
+cargo run --release -p overglot-overlay --example overlay-bench -- --full
 ```
 
 Capture CPU can be inspected with `pidstat -p <gst-launch-pid> 1` or

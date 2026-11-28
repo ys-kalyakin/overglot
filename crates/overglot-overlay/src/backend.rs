@@ -1,20 +1,25 @@
 use std::{
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver as EventReceiver, Sender as EventSender, SyncSender},
+    },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use overglot_core::{
-    OverlayBackend, OverlayError, OverlayHandle, OverlayRequest, OverlayStyle, PanelContent,
-    PixelRect,
+    OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayRequest, OverlayStyle,
+    PanelContent, PixelRect,
 };
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState, Region},
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{
             EventLoop, LoopSignal,
             channel::{Event as ChannelEvent, Sender, channel},
+            ping::{Ping, make_ping},
         },
         calloop_wayland_source::WaylandSource,
     },
@@ -27,7 +32,10 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
     },
-    shm::{Shm, ShmHandler, slot::SlotPool},
+    shm::{
+        Shm, ShmHandler,
+        slot::{Buffer, SlotPool},
+    },
 };
 use wayland_client::{
     Connection, QueueHandle,
@@ -35,7 +43,12 @@ use wayland_client::{
     protocol::{wl_output, wl_shm, wl_surface},
 };
 
-use crate::layout::{PanelLayout, RenderedOverlay, TextRenderer};
+#[cfg(test)]
+use smithay_client_toolkit::reexports::calloop::ping::PingSource;
+
+use crate::layout::{
+    DamageRect, PanelLayout, PanelRender, PanelScratch, RenderDamage, TextRenderer,
+};
 use crate::placement::{PanelAnchor, anchor, anchored_rect};
 
 /// The production overlay backend: one `zwlr_layer_shell_v1` surface on a
@@ -57,15 +70,22 @@ impl OverlayBackend for LayerShellOverlayBackend {
     fn create(&mut self, request: OverlayRequest) -> Result<Box<dyn OverlayHandle>, OverlayError> {
         request.style().validate()?;
         let (setup_tx, setup_rx) = mpsc::sync_channel(1);
+        let (events, events_rx) = mpsc::channel();
+        let thread_events = events.clone();
         let join = thread::Builder::new()
             .name("overglot-overlay".into())
-            .spawn(move || run_thread(request, setup_tx))
+            .spawn(move || run_thread(request, setup_tx, thread_events))
             .map_err(|error| OverlayError::Unavailable(error.to_string()))?;
 
         match setup_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(commands)) => Ok(Box::new(LayerShellHandle {
+            Ok(Ok((commands, latest, wake, epoch))) => Ok(Box::new(LayerShellHandle {
                 commands: Some(commands),
                 join: Some(join),
+                latest,
+                wake,
+                events,
+                events_rx,
+                epoch,
             })),
             Ok(Err(error)) => {
                 let _ = join.join();
@@ -81,20 +101,75 @@ impl OverlayBackend for LayerShellOverlayBackend {
     }
 }
 
+type SetupSender = SyncSender<
+    Result<
+        (
+            Sender<Command>,
+            Arc<Mutex<LatestShow>>,
+            Ping,
+            Arc<AtomicU64>,
+        ),
+        OverlayError,
+    >,
+>;
+
 enum Command {
-    Show {
-        panel: PanelContent,
-        reply: SyncSender<Result<(), OverlayError>>,
-    },
     Hide {
         reply: SyncSender<Result<(), OverlayError>>,
     },
     Shutdown,
 }
 
+/// The only content waiting to be rendered. Submitting a newer panel replaces
+/// it, so a burst of streamed updates collapses to the newest one.
+#[derive(Default)]
+struct LatestShow {
+    pending: Option<PanelContent>,
+}
+
+impl LatestShow {
+    /// Stores the panel and returns 1 when it replaced an older pending panel.
+    fn submit(&mut self, panel: PanelContent) -> u64 {
+        if self.pending.replace(panel).is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn take(&mut self) -> Option<PanelContent> {
+        self.pending.take()
+    }
+
+    /// Drops a pending panel and returns 1 when one was present.
+    fn discard(&mut self) -> u64 {
+        if self.pending.take().is_some() { 1 } else { 0 }
+    }
+}
+
+/// A snapshot of the surface generation. Hide and destroy bump the generation
+/// so a render that started earlier is not attached afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderEpoch(u64);
+
+impl RenderEpoch {
+    fn current(epoch: &AtomicU64) -> Self {
+        Self(epoch.load(Ordering::SeqCst))
+    }
+
+    fn is_current(self, epoch: &AtomicU64) -> bool {
+        self.0 == epoch.load(Ordering::SeqCst)
+    }
+}
+
 struct LayerShellHandle {
     commands: Option<Sender<Command>>,
     join: Option<JoinHandle<()>>,
+    latest: Arc<Mutex<LatestShow>>,
+    wake: Ping,
+    events: EventSender<OverlayEvent>,
+    events_rx: EventReceiver<OverlayEvent>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl LayerShellHandle {
@@ -112,21 +187,49 @@ impl LayerShellHandle {
         self.send(command)?;
         Ok(())
     }
+
+    fn ensure_open(&self) -> Result<(), OverlayError> {
+        if self.commands.is_none() {
+            return Err(OverlayError::Unavailable("overlay is closed".into()));
+        }
+        if self.join.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Err(OverlayError::Unavailable("overlay thread ended".into()));
+        }
+        Ok(())
+    }
+
+    fn notify_superseded(&self, count: u64) {
+        if count > 0 {
+            let _ = self.events.send(OverlayEvent::Superseded { count });
+        }
+    }
 }
 
 impl OverlayHandle for LayerShellHandle {
     fn show(&mut self, panel: &PanelContent) -> Result<(), OverlayError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.request(Command::Show {
-            panel: panel.clone(),
-            reply: reply_tx,
-        })?;
-        reply_rx
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| OverlayError::Unavailable("overlay did not respond".into()))?
+        self.ensure_open()?;
+        let superseded = {
+            let mut latest = self
+                .latest
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            latest.submit(panel.clone())
+        };
+        self.notify_superseded(superseded);
+        self.wake.ping();
+        Ok(())
     }
 
     fn hide(&mut self) -> Result<(), OverlayError> {
+        let discarded = {
+            let mut latest = self
+                .latest
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            latest.discard()
+        };
+        self.notify_superseded(discarded);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.request(Command::Hide { reply: reply_tx })?;
         reply_rx
@@ -135,12 +238,25 @@ impl OverlayHandle for LayerShellHandle {
     }
 
     fn destroy(&mut self) {
+        let discarded = {
+            let mut latest = self
+                .latest
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            latest.discard()
+        };
+        self.notify_superseded(discarded);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         if let Some(commands) = self.commands.take() {
             let _ = commands.send(Command::Shutdown);
         }
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+
+    fn poll_event(&mut self) -> Option<OverlayEvent> {
+        self.events_rx.try_recv().ok()
     }
 }
 
@@ -151,7 +267,162 @@ impl Drop for LayerShellHandle {
 }
 
 struct Prepared {
-    rendered: RenderedOverlay,
+    render: PanelRender,
+    entry_texts: Vec<String>,
+}
+
+const BUFFER_RING_CAPACITY: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferChoice {
+    Reuse(usize),
+    Allocate,
+}
+
+fn choose_buffer(size_matches: bool, writable: &[bool]) -> BufferChoice {
+    if size_matches && let Some(index) = writable.iter().position(|writable| *writable) {
+        return BufferChoice::Reuse(index);
+    }
+    BufferChoice::Allocate
+}
+
+struct BufferRing<B> {
+    size: Option<(u32, u32)>,
+    buffers: Vec<B>,
+    valid: Vec<bool>,
+}
+
+/// Limits commits to one per compositor frame, but never blocks longer than
+/// this when the compositor does not deliver a frame callback (for example
+/// while the screen is static).
+const FRAME_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Limits commits to one per compositor frame. The newest prepared panel is
+/// kept and drawn when the frame callback arrives, or after `FRAME_TIMEOUT`.
+#[derive(Default)]
+struct CommitPacer {
+    frame_started: Option<Instant>,
+    pending: bool,
+}
+
+impl CommitPacer {
+    fn ready(&self) -> bool {
+        self.frame_started
+            .is_none_or(|started| started.elapsed() >= FRAME_TIMEOUT)
+    }
+
+    fn begin_commit(&mut self) {
+        self.frame_started = Some(Instant::now());
+        self.pending = false;
+    }
+
+    fn defer(&mut self) {
+        self.pending = true;
+    }
+
+    /// Finishes the outstanding frame and reports whether a panel is waiting.
+    fn frame_done(&mut self) -> bool {
+        self.frame_started = None;
+        let pending = self.pending;
+        self.pending = false;
+        pending
+    }
+
+    /// Hide is not frame-paced; it must remove the surface immediately.
+    fn hide(&mut self) {
+        self.frame_started = None;
+        self.pending = false;
+    }
+}
+
+impl<B> Default for BufferRing<B> {
+    fn default() -> Self {
+        Self {
+            size: None,
+            buffers: Vec::new(),
+            valid: Vec::new(),
+        }
+    }
+}
+
+impl<B> BufferRing<B> {
+    /// Clears buffers when the panel size changes and reports whether it did.
+    fn prepare(&mut self, width: u32, height: u32) -> bool {
+        if self.size != Some((width, height)) {
+            self.size = Some((width, height));
+            self.buffers.clear();
+            self.valid.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks every buffer as lacking a complete panel, so the next draw copies
+    /// the whole scratch instead of reusing partial content.
+    fn invalidate(&mut self) {
+        self.valid.fill(false);
+    }
+}
+
+impl BufferRing<Buffer> {
+    /// Selects a reusable buffer or allocates one. The returned flag is true
+    /// when the buffer already contains the previous frame.
+    fn acquire(
+        &mut self,
+        pool: &mut SlotPool,
+        width: u32,
+        height: u32,
+    ) -> Result<(usize, bool), OverlayError> {
+        let resized = self.prepare(width, height);
+        let writable: Vec<bool> = self
+            .buffers
+            .iter()
+            .map(|buffer| buffer.canvas(pool).is_some())
+            .collect();
+        match choose_buffer(!resized, &writable) {
+            BufferChoice::Reuse(index) => {
+                let reused = self.valid.get(index).copied().unwrap_or(false);
+                Ok((index, reused))
+            }
+            BufferChoice::Allocate => {
+                if self.buffers.len() >= BUFFER_RING_CAPACITY {
+                    self.buffers.remove(0);
+                    self.valid.remove(0);
+                }
+                let stride = width as i32 * 4;
+                let (buffer, _) = pool
+                    .create_buffer(
+                        width as i32,
+                        height as i32,
+                        stride,
+                        wl_shm::Format::Argb8888,
+                    )
+                    .map_err(|error| OverlayError::Render(error.to_string()))?;
+                self.buffers.push(buffer);
+                self.valid.push(false);
+                Ok((self.buffers.len() - 1, false))
+            }
+        }
+    }
+
+    fn mark_valid(&mut self, index: usize) {
+        if let Some(valid) = self.valid.get_mut(index) {
+            *valid = true;
+        }
+    }
+
+    fn canvas<'a>(&'a self, index: usize, pool: &'a mut SlotPool) -> Option<&'a mut [u8]> {
+        self.buffers.get(index)?.canvas(pool)
+    }
+
+    fn attach(&self, index: usize, surface: &wl_surface::WlSurface) -> Result<(), OverlayError> {
+        self.buffers
+            .get(index)
+            .ok_or_else(|| OverlayError::Render("panel buffer is missing".into()))?
+            .attach_to(surface)
+            .map_err(|error| OverlayError::Render(error.to_string()))
+    }
 }
 
 /// Geometry derived from the style, output, and capture region. The anchor is
@@ -225,13 +496,13 @@ struct CurrentPanel {
     placed: PixelRect,
 }
 
-fn run_thread(
-    request: OverlayRequest,
-    setup_tx: SyncSender<Result<Sender<Command>, OverlayError>>,
-) {
-    match setup(request) {
-        Ok((command_tx, mut event_loop, mut state)) => {
-            if setup_tx.send(Ok(command_tx)).is_err() {
+fn run_thread(request: OverlayRequest, setup_tx: SetupSender, events: EventSender<OverlayEvent>) {
+    match setup(request, events) {
+        Ok((command_tx, latest, wake, epoch, mut event_loop, mut state)) => {
+            if setup_tx
+                .send(Ok((command_tx, latest, wake, epoch)))
+                .is_err()
+            {
                 return;
             }
             let _ = event_loop.run(None, &mut state, |_| {});
@@ -242,9 +513,19 @@ fn run_thread(
     }
 }
 
-fn setup(
-    request: OverlayRequest,
-) -> Result<(Sender<Command>, EventLoop<'static, State>, State), OverlayError> {
+type SetupResult = Result<
+    (
+        Sender<Command>,
+        Arc<Mutex<LatestShow>>,
+        Ping,
+        Arc<AtomicU64>,
+        EventLoop<'static, State>,
+        State,
+    ),
+    OverlayError,
+>;
+
+fn setup(request: OverlayRequest, events: EventSender<OverlayEvent>) -> SetupResult {
     let connection = Connection::connect_to_env()
         .map_err(|error| OverlayError::Unavailable(format!("Wayland connection: {error}")))?;
     let (globals, mut event_queue) = registry_queue_init(&connection)
@@ -260,6 +541,10 @@ fn setup(
     let pool = SlotPool::new(8 * 1024 * 1024, &shm)
         .map_err(|error| OverlayError::Unavailable(format!("shared memory pool: {error}")))?;
     let geometry = PanelGeometry::new(&request)?;
+    let (wake, wake_source) = make_ping()
+        .map_err(|error| OverlayError::Unavailable(format!("overlay wake source: {error}")))?;
+    let latest = Arc::new(Mutex::new(LatestShow::default()));
+    let epoch = Arc::new(AtomicU64::new(0));
 
     let event_loop = EventLoop::<State>::try_new()
         .map_err(|error| OverlayError::Unavailable(format!("event loop: {error}")))?;
@@ -271,17 +556,25 @@ fn setup(
         layer_shell,
         shm,
         pool,
+        buffers: BufferRing::default(),
         qh,
         output: None,
         output_name: request.output().name().to_owned(),
         layer: None,
         geometry,
         renderer: TextRenderer::new(),
+        scratch: PanelScratch::default(),
+        pacer: CommitPacer::default(),
+        force_full: false,
         prepared: None,
+        committed_panel: None,
         current: None,
         configured: false,
         hidden: false,
         closed: false,
+        latest: Arc::clone(&latest),
+        events,
+        epoch: Arc::clone(&epoch),
         signal,
     };
 
@@ -316,8 +609,18 @@ fn setup(
             }
         })
         .map_err(|error| OverlayError::Unavailable(format!("command source: {error}")))?;
+    handle
+        .insert_source(wake_source, |(), _, state| state.on_wake())
+        .map_err(|error| OverlayError::Unavailable(format!("overlay wake source: {error}")))?;
 
-    Ok((command_tx, event_loop, state))
+    Ok((command_tx, latest, wake, epoch, event_loop, state))
+}
+
+fn completion_event(result: Result<(), OverlayError>, duration_ms: u64) -> OverlayEvent {
+    match result {
+        Ok(()) => OverlayEvent::Rendered { duration_ms },
+        Err(error) => OverlayEvent::Failed(error),
+    }
 }
 
 struct State {
@@ -327,27 +630,31 @@ struct State {
     layer_shell: LayerShell,
     shm: Shm,
     pool: SlotPool,
+    buffers: BufferRing<Buffer>,
     qh: QueueHandle<State>,
     output: Option<wl_output::WlOutput>,
     output_name: String,
     layer: Option<LayerSurface>,
     geometry: PanelGeometry,
     renderer: TextRenderer,
+    scratch: PanelScratch,
+    pacer: CommitPacer,
+    force_full: bool,
     prepared: Option<Prepared>,
+    committed_panel: Option<Vec<String>>,
     current: Option<CurrentPanel>,
     configured: bool,
     hidden: bool,
     closed: bool,
+    latest: Arc<Mutex<LatestShow>>,
+    events: EventSender<OverlayEvent>,
+    epoch: Arc<AtomicU64>,
     signal: LoopSignal,
 }
 
 impl State {
     fn handle_command(&mut self, command: Command) {
         match command {
-            Command::Show { panel, reply } => {
-                let result = self.show(&panel);
-                let _ = reply.send(result);
-            }
             Command::Hide { reply } => {
                 let result = self.hide();
                 let _ = reply.send(result);
@@ -358,27 +665,57 @@ impl State {
         }
     }
 
+    fn on_wake(&mut self) {
+        let panel = {
+            let mut latest = self
+                .latest
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            latest.take()
+        };
+        let Some(panel) = panel else {
+            return;
+        };
+        let started = Instant::now();
+        let result = self.show(&panel);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let event = completion_event(result, duration_ms);
+        let _ = self.events.send(event);
+    }
+
     fn show(&mut self, panel: &PanelContent) -> Result<(), OverlayError> {
         if self.closed {
             return Err(OverlayError::Unavailable(
                 "overlay surface was closed".into(),
             ));
         }
-        let rendered = self.renderer.render_panel(
+        let epoch = RenderEpoch::current(&self.epoch);
+        let render = self.renderer.render_panel_into(
             panel,
             &self.geometry.scaled_style,
             self.geometry.physical_width,
+            &mut self.scratch,
         )?;
-        let logical_height = self.geometry.logical_height(rendered.height);
+        if !epoch.is_current(&self.epoch) {
+            return Ok(());
+        }
+        let logical_height = self.geometry.logical_height(render.height);
         let placed = self.geometry.placed(logical_height)?;
         let current = CurrentPanel {
-            physical_width: rendered.width,
-            physical_height: rendered.height,
+            physical_width: render.width,
+            physical_height: render.height,
             placed,
         };
         let geometry_changed = self.current != Some(current);
         self.current = Some(current);
-        self.prepared = Some(Prepared { rendered });
+        self.prepared = Some(Prepared {
+            render,
+            entry_texts: panel
+                .entries()
+                .iter()
+                .map(|entry| entry.text().to_owned())
+                .collect(),
+        });
         self.hidden = false;
 
         if self.layer.is_none() {
@@ -417,13 +754,16 @@ impl State {
         }
 
         if self.configured {
-            self.draw()?;
+            self.draw(epoch)?;
         }
         Ok(())
     }
 
     fn hide(&mut self) -> Result<(), OverlayError> {
         self.prepared = None;
+        self.pacer.hide();
+        self.force_full = false;
+        self.committed_panel = None;
         if self.layer.is_none() {
             return Ok(());
         }
@@ -434,37 +774,73 @@ impl State {
         Ok(())
     }
 
-    fn draw(&mut self) -> Result<(), OverlayError> {
+    fn draw(&mut self, epoch: RenderEpoch) -> Result<(), OverlayError> {
         let Some(prepared) = &self.prepared else {
             return Ok(());
         };
         let Some(layer) = &self.layer else {
             return Ok(());
         };
-        let width = prepared.rendered.width;
-        let height = prepared.rendered.height;
-        let stride = width as i32 * 4;
-        let (buffer, canvas) = self
-            .pool
-            .create_buffer(
-                width as i32,
-                height as i32,
-                stride,
-                wl_shm::Format::Argb8888,
-            )
-            .map_err(|error| OverlayError::Render(error.to_string()))?;
-        copy_argb(&prepared.rendered.pixels, canvas);
+        let render = &prepared.render;
+        if matches!(&render.damage, RenderDamage::Slots(slots) if slots.is_empty())
+            && !self.force_full
+        {
+            return Ok(());
+        }
+        if self.hidden {
+            return Ok(());
+        }
+        if !self.pacer.ready() {
+            self.pacer.defer();
+            self.force_full = true;
+            return Ok(());
+        }
+        let width = render.width;
+        let height = render.height;
+        let (buffer, reused) = self.buffers.acquire(&mut self.pool, width, height)?;
+        let canvas = self
+            .buffers
+            .canvas(buffer, &mut self.pool)
+            .ok_or_else(|| OverlayError::Render("panel buffer is not writable".into()))?;
+        let pixels = self
+            .scratch
+            .pixels()
+            .ok_or_else(|| OverlayError::Render("panel pixels are missing".into()))?;
         let surface = layer.wl_surface();
         surface.set_buffer_scale(self.geometry.scale as i32);
-        surface.damage_buffer(0, 0, width as i32, height as i32);
-        buffer
-            .attach_to(surface)
-            .map_err(|error| OverlayError::Render(error.to_string()))?;
+        if needs_full_copy(self.force_full, reused, &render.damage) {
+            copy_argb(pixels, canvas);
+            surface.damage_buffer(0, 0, width as i32, height as i32);
+        } else if let RenderDamage::Slots(slots) = &render.damage {
+            for rect in self.scratch.damage_rects(slots) {
+                copy_argb_rect(pixels, width, canvas, rect);
+                surface.damage_buffer(
+                    rect.x as i32,
+                    rect.y as i32,
+                    rect.width as i32,
+                    rect.height as i32,
+                );
+            }
+        }
+        if !epoch.is_current(&self.epoch) {
+            return Ok(());
+        }
+        self.buffers.attach(buffer, surface)?;
         layer.commit();
+        self.buffers.mark_valid(buffer);
+        let entry_texts = prepared.entry_texts.clone();
+        if self.committed_panel.as_ref() != Some(&entry_texts) {
+            tracing::debug!(panel = ?entry_texts, "overlay committed panel");
+            self.committed_panel = Some(entry_texts);
+        }
+        self.force_full = false;
+        self.pacer.begin_commit();
+        let _ = surface.frame(&self.qh, FrameCallbackData(surface.clone()));
         Ok(())
     }
 
     fn draw_hidden(&mut self) -> Result<(), OverlayError> {
+        self.pacer.hide();
         let Some(current) = self.current else {
             return Ok(());
         };
@@ -473,24 +849,18 @@ impl State {
         };
         let width = current.physical_width;
         let height = current.physical_height;
-        let stride = width as i32 * 4;
-        let (buffer, canvas) = self
-            .pool
-            .create_buffer(
-                width as i32,
-                height as i32,
-                stride,
-                wl_shm::Format::Argb8888,
-            )
-            .map_err(|error| OverlayError::Render(error.to_string()))?;
+        let (buffer, _reused) = self.buffers.acquire(&mut self.pool, width, height)?;
+        let canvas = self
+            .buffers
+            .canvas(buffer, &mut self.pool)
+            .ok_or_else(|| OverlayError::Render("hidden buffer is not writable".into()))?;
         canvas.fill(0);
         let surface = layer.wl_surface();
         surface.set_buffer_scale(self.geometry.scale as i32);
         surface.damage_buffer(0, 0, width as i32, height as i32);
-        buffer
-            .attach_to(surface)
-            .map_err(|error| OverlayError::Render(error.to_string()))?;
+        self.buffers.attach(buffer, surface)?;
         layer.commit();
+        self.buffers.invalidate();
         Ok(())
     }
 }
@@ -521,6 +891,11 @@ impl CompositorHandler for State {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        if self.pacer.frame_done()
+            && let Err(error) = self.draw(RenderEpoch::current(&self.epoch))
+        {
+            let _ = self.events.send(OverlayEvent::Failed(error));
+        }
     }
 
     fn surface_enter(
@@ -590,7 +965,7 @@ impl LayerShellHandler for State {
         let result = if self.hidden {
             self.draw_hidden()
         } else {
-            self.draw()
+            self.draw(RenderEpoch::current(&self.epoch))
         };
         if let Err(error) = result {
             tracing::warn!(%error, "overlay draw failed");
@@ -624,6 +999,24 @@ pub fn copy_argb(rgba: &[u8], canvas: &mut [u8]) {
         destination[1] = source[1];
         destination[2] = source[0];
         destination[3] = source[3];
+    }
+}
+
+/// Copies one rectangle from the premultiplied RGBA panel to the ARGB canvas.
+fn needs_full_copy(force_full: bool, reused: bool, damage: &RenderDamage) -> bool {
+    force_full || !reused || matches!(damage, RenderDamage::Full)
+}
+
+fn copy_argb_rect(rgba: &[u8], width: u32, canvas: &mut [u8], rect: DamageRect) {
+    let stride = width as usize * 4;
+    for y in rect.y..rect.y.saturating_add(rect.height) {
+        let start = y as usize * stride + rect.x as usize * 4;
+        let end = start + rect.width as usize * 4;
+        if let (Some(source), Some(destination)) =
+            (rgba.get(start..end), canvas.get_mut(start..end))
+        {
+            copy_argb(source, destination);
+        }
     }
 }
 
@@ -727,5 +1120,355 @@ mod tests {
                 .unwrap()
                 .width
         );
+    }
+
+    fn test_panel(text: &str) -> PanelContent {
+        PanelContent::new(vec![overglot_core::PanelEntry::current(text)])
+    }
+
+    #[test]
+    fn latest_show_keeps_only_the_newest_panel() {
+        let mut latest = LatestShow::default();
+        assert_eq!(latest.submit(test_panel("one")), 0);
+        assert_eq!(latest.submit(test_panel("two")), 1);
+
+        let taken = latest.take().expect("the newest panel");
+        assert_eq!(taken.current().unwrap().text(), "two");
+        assert!(latest.take().is_none());
+    }
+
+    #[test]
+    fn latest_show_counts_superseded_and_discarded_panels() {
+        let mut latest = LatestShow::default();
+        assert_eq!(latest.discard(), 0);
+        assert_eq!(latest.submit(test_panel("one")), 0);
+        assert_eq!(latest.discard(), 1);
+        assert!(latest.take().is_none());
+    }
+
+    #[test]
+    fn show_accepts_updates_without_waiting_for_a_render() {
+        let (wake, _wake_source) = make_ping().unwrap();
+        let (events, events_rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(LatestShow::default()));
+        let (commands, _commands_rx) = channel();
+        let mut handle = LayerShellHandle {
+            commands: Some(commands),
+            join: None,
+            latest: Arc::clone(&latest),
+            wake,
+            events,
+            events_rx,
+            epoch: Arc::new(AtomicU64::new(0)),
+        };
+
+        handle.show(&test_panel("one")).unwrap();
+        handle.show(&test_panel("two")).unwrap();
+
+        assert_eq!(
+            handle.poll_event(),
+            Some(OverlayEvent::Superseded { count: 1 })
+        );
+        let accepted = latest.lock().unwrap().take().expect("the newest panel");
+        assert_eq!(accepted.current().unwrap().text(), "two");
+        assert_eq!(handle.poll_event(), None);
+    }
+
+    #[test]
+    fn show_reports_unavailable_when_the_handle_is_closed() {
+        let (wake, _wake_source) = make_ping().unwrap();
+        let (events, events_rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(LatestShow::default()));
+        let mut handle = LayerShellHandle {
+            commands: None,
+            join: None,
+            latest,
+            wake,
+            events,
+            events_rx,
+            epoch: Arc::new(AtomicU64::new(0)),
+        };
+
+        let error = handle.show(&test_panel("one")).unwrap_err();
+        assert!(matches!(error, OverlayError::Unavailable(_)));
+    }
+
+    #[test]
+    fn show_reports_unavailable_when_the_thread_has_finished() {
+        let join = thread::spawn(|| {});
+        while !join.is_finished() {
+            thread::yield_now();
+        }
+        let (wake, _wake_source) = make_ping().unwrap();
+        let (events, events_rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(LatestShow::default()));
+        let (commands, _commands_rx) = channel();
+        let mut handle = LayerShellHandle {
+            commands: Some(commands),
+            join: Some(join),
+            latest,
+            wake,
+            events,
+            events_rx,
+            epoch: Arc::new(AtomicU64::new(0)),
+        };
+
+        let error = handle.show(&test_panel("one")).unwrap_err();
+        assert!(matches!(error, OverlayError::Unavailable(_)));
+    }
+
+    struct TestHandle {
+        handle: LayerShellHandle,
+        latest: Arc<Mutex<LatestShow>>,
+        epoch: Arc<AtomicU64>,
+        _commands: JoinHandle<()>,
+        _wake_source: PingSource,
+    }
+
+    impl TestHandle {
+        fn new() -> Self {
+            let (commands, commands_rx) = channel();
+            let worker = thread::spawn(move || {
+                while let Ok(command) = commands_rx.recv() {
+                    match command {
+                        Command::Hide { reply } => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        Command::Shutdown => break,
+                    }
+                }
+            });
+            let (wake, wake_source) = make_ping().unwrap();
+            let (events, events_rx) = mpsc::channel();
+            let latest = Arc::new(Mutex::new(LatestShow::default()));
+            let epoch = Arc::new(AtomicU64::new(0));
+            let handle = LayerShellHandle {
+                commands: Some(commands),
+                join: None,
+                latest: Arc::clone(&latest),
+                wake,
+                events,
+                events_rx,
+                epoch: Arc::clone(&epoch),
+            };
+            Self {
+                handle,
+                latest,
+                epoch,
+                _commands: worker,
+                _wake_source: wake_source,
+            }
+        }
+    }
+
+    #[test]
+    fn hide_discards_a_pending_show_and_bumps_the_epoch() {
+        let mut test = TestHandle::new();
+        test.latest.lock().unwrap().submit(test_panel("one"));
+
+        test.handle.hide().unwrap();
+
+        assert!(test.latest.lock().unwrap().take().is_none());
+        assert_eq!(test.epoch.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            test.handle.poll_event(),
+            Some(OverlayEvent::Superseded { count: 1 })
+        );
+    }
+
+    #[test]
+    fn destroy_discards_a_pending_show_and_bumps_the_epoch() {
+        let mut test = TestHandle::new();
+        test.latest.lock().unwrap().submit(test_panel("one"));
+
+        test.handle.destroy();
+
+        assert!(test.latest.lock().unwrap().take().is_none());
+        assert_eq!(test.epoch.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn render_epoch_detects_an_invalidated_render() {
+        let epoch = AtomicU64::new(0);
+        let render = RenderEpoch::current(&epoch);
+        assert!(render.is_current(&epoch));
+
+        epoch.fetch_add(1, Ordering::SeqCst);
+        assert!(!render.is_current(&epoch));
+    }
+
+    #[test]
+    fn completion_event_maps_success_and_failure() {
+        assert_eq!(
+            completion_event(Ok(()), 7),
+            OverlayEvent::Rendered { duration_ms: 7 }
+        );
+        assert!(matches!(
+            completion_event(Err(OverlayError::Render("commit failed".into())), 3),
+            OverlayEvent::Failed(OverlayError::Render(_))
+        ));
+    }
+
+    #[test]
+    fn poll_event_drains_rendered_and_failed_events() {
+        let (wake, _wake_source) = make_ping().unwrap();
+        let (events, events_rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(LatestShow::default()));
+        let (commands, _commands_rx) = channel();
+        events
+            .send(OverlayEvent::Rendered { duration_ms: 5 })
+            .unwrap();
+        events
+            .send(OverlayEvent::Failed(OverlayError::Render(
+                "commit failed".into(),
+            )))
+            .unwrap();
+        let mut handle = LayerShellHandle {
+            commands: Some(commands),
+            join: None,
+            latest,
+            wake,
+            events,
+            events_rx,
+            epoch: Arc::new(AtomicU64::new(0)),
+        };
+
+        assert_eq!(
+            handle.poll_event(),
+            Some(OverlayEvent::Rendered { duration_ms: 5 })
+        );
+        assert!(matches!(
+            handle.poll_event(),
+            Some(OverlayEvent::Failed(OverlayError::Render(_)))
+        ));
+        assert_eq!(handle.poll_event(), None);
+    }
+
+    #[test]
+    fn buffer_choice_reuses_a_writable_buffer() {
+        assert_eq!(
+            choose_buffer(true, &[false, true, false]),
+            BufferChoice::Reuse(1)
+        );
+    }
+
+    #[test]
+    fn buffer_choice_allocates_when_all_buffers_are_busy() {
+        assert_eq!(
+            choose_buffer(true, &[false, false, false]),
+            BufferChoice::Allocate
+        );
+    }
+
+    #[test]
+    fn buffer_choice_allocates_after_a_size_change() {
+        assert_eq!(choose_buffer(false, &[true, true]), BufferChoice::Allocate);
+    }
+
+    #[test]
+    fn buffer_ring_drops_buffers_on_a_size_change() {
+        let mut ring = BufferRing::<()> {
+            size: Some((10, 10)),
+            buffers: vec![(), ()],
+            valid: vec![true, true],
+        };
+
+        assert!(ring.prepare(20, 20));
+        assert!(ring.buffers.is_empty());
+        assert!(ring.valid.is_empty());
+        assert!(!ring.prepare(20, 20));
+        assert_eq!(ring.size, Some((20, 20)));
+    }
+
+    #[test]
+    fn buffer_ring_invalidates_reused_buffers() {
+        let mut ring = BufferRing::<()> {
+            size: Some((10, 10)),
+            buffers: vec![(), ()],
+            valid: vec![true, true],
+        };
+
+        ring.invalidate();
+        assert_eq!(ring.valid, vec![false, false]);
+    }
+
+    #[test]
+    fn copy_argb_rect_swizzles_only_the_requested_rectangle() {
+        let source = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, // row 0
+            13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, // row 1
+        ];
+        let mut canvas = [0u8; 24];
+        copy_argb_rect(
+            &source,
+            3,
+            &mut canvas,
+            DamageRect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 1,
+            },
+        );
+
+        assert_eq!(&canvas[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&canvas[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&canvas[12..16], &[0, 0, 0, 0]);
+        assert_eq!(&canvas[16..20], &[19, 18, 17, 20]);
+        assert_eq!(&canvas[20..24], &[23, 22, 21, 24]);
+    }
+
+    #[test]
+    fn commit_pacer_starts_immediately_when_idle() {
+        let mut pacer = CommitPacer::default();
+        assert!(pacer.ready());
+        pacer.begin_commit();
+        assert!(!pacer.ready());
+    }
+
+    #[test]
+    fn commit_pacer_waits_for_an_outstanding_frame() {
+        let mut pacer = CommitPacer::default();
+        pacer.begin_commit();
+        pacer.defer();
+        assert!(!pacer.ready());
+    }
+
+    #[test]
+    fn commit_pacer_reports_a_pending_panel_on_the_frame_callback() {
+        let mut pacer = CommitPacer::default();
+        pacer.begin_commit();
+        pacer.defer();
+        assert!(pacer.frame_done());
+        pacer.begin_commit();
+        assert!(!pacer.frame_done());
+    }
+
+    #[test]
+    fn commit_pacer_hide_bypasses_a_pending_frame() {
+        let mut pacer = CommitPacer::default();
+        pacer.begin_commit();
+        pacer.defer();
+        pacer.hide();
+
+        assert!(pacer.ready());
+        assert!(!pacer.frame_done());
+    }
+
+    #[test]
+    fn commit_pacer_releases_after_the_frame_timeout() {
+        let mut pacer = CommitPacer::default();
+        pacer.begin_commit();
+        pacer.frame_started = Some(Instant::now() - FRAME_TIMEOUT);
+
+        assert!(pacer.ready());
+    }
+
+    #[test]
+    fn full_copy_is_required_after_a_defer_or_for_a_new_buffer() {
+        assert!(needs_full_copy(true, true, &RenderDamage::Slots(vec![1])));
+        assert!(needs_full_copy(false, false, &RenderDamage::Slots(vec![1])));
+        assert!(needs_full_copy(false, true, &RenderDamage::Full));
+        assert!(!needs_full_copy(false, true, &RenderDamage::Slots(vec![1])));
     }
 }

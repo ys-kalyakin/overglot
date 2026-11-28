@@ -24,7 +24,7 @@ fn config() -> PipelineConfig {
         provider: "deepseek".into(),
         model: "deepseek-flash".into(),
         advance_mode: AdvanceMode::Auto,
-        min_visible_ms: 1000,
+        min_visible_ms: 0,
         max_pending_lines: 12,
         history_slots: 2,
         slot_lines: 2,
@@ -1518,6 +1518,7 @@ fn out_of_order_results_fill_reserved_slots() {
 fn pending_lines_block_eviction_and_preserve_order() {
     let mut h = Harness::with_config(PipelineConfig {
         history_slots: 0,
+        min_visible_ms: 1000,
         ..config()
     });
     h.frame(0);
@@ -1578,6 +1579,79 @@ fn auto_mode_enforces_minimum_visible_time_before_eviction() {
     assert_eq!(panel_texts(panel), ["にばんめ"]);
 
     h.translation_ok(second, "Второй");
+}
+
+#[test]
+fn auto_mode_keeps_the_current_translation_during_the_minimum_visible_time() {
+    let mut h = Harness::with_config(PipelineConfig {
+        settle_ms: 0,
+        history_slots: 2,
+        min_visible_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    h.text("いちばんめ");
+    h.tick(0);
+    let first = h.last_tag();
+    let actions = h.translation_ok(first, "Первый");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Первый".to_owned()])
+    );
+
+    h.text("にばんめ");
+    let actions = h.tick(0);
+    if let Some(panel) = h.panel(&actions) {
+        assert_eq!(
+            panel_texts(panel),
+            ["Первый"],
+            "a new line must not demote the current translation before the minimum time"
+        );
+    }
+    assert_eq!(h.pipeline.diagnostics().display_queue_depth, 1);
+
+    let actions = h.tick(1000);
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Первый".to_owned(), "にばんめ".to_owned()])
+    );
+}
+
+#[test]
+fn auto_mode_waits_for_a_pending_translation_before_advancing() {
+    let mut h = Harness::with_config(PipelineConfig {
+        settle_ms: 0,
+        history_slots: 2,
+        min_visible_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    h.text("いちばんめ");
+    h.tick(0);
+    let first = h.last_tag();
+
+    h.text("にばんめ");
+    let actions = h.tick(0);
+    if let Some(panel) = h.panel(&actions) {
+        assert_eq!(
+            panel_texts(panel),
+            ["いちばんめ"],
+            "a new line must not demote a pending current line before its translation arrives"
+        );
+    }
+    assert_eq!(h.pipeline.diagnostics().display_queue_depth, 1);
+
+    let actions = h.translation_ok(first, "Первый");
+    if let Some(panel) = h.panel(&actions) {
+        assert_eq!(panel_texts(panel), ["Первый"]);
+    }
+    assert_eq!(h.pipeline.diagnostics().display_queue_depth, 1);
+
+    let actions = h.tick(1000);
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Первый".to_owned(), "にばんめ".to_owned()])
+    );
 }
 
 #[test]
@@ -1765,4 +1839,22 @@ fn diagnostics_track_lines_and_requests() {
     assert_eq!(diagnostics.translation_in_flight, 0);
     assert_eq!(diagnostics.translation_queued, 0);
     assert_eq!(diagnostics.display_queue_depth, 0);
+}
+
+#[test]
+fn diagnostics_track_overlay_events() {
+    let mut h = Harness::new();
+    h.handle(PipelineEvent::OverlayStats {
+        render_ms: Some(12),
+        superseded: 2,
+    });
+    h.handle(PipelineEvent::OverlayStats {
+        render_ms: None,
+        superseded: 3,
+    });
+
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.overlay_renders, 1);
+    assert_eq!(diagnostics.overlay_last_render_ms, Some(12));
+    assert_eq!(diagnostics.overlay_superseded_updates, 5);
 }

@@ -23,7 +23,8 @@ incomplete, the settings window opens on the **Setup** page:
    capture dialog once. Select the monitor that shows the game and confirm.
    Overglot stores the portal restore token; later launches normally do not
    show the dialog. The action stays available, so capture can be restarted if
-   the stream ends.
+   the stream ends. Selecting a different explicit game monitor later clears
+   the old grant; press the action again to choose the new monitor.
 2. **Subtitle region** — on the Capture page choose the game monitor, then
    press **Выбрать на экране…**. The fullscreen picker dims the game; drag the
    subtitle rectangle over the live game and press Enter or double-click. Esc
@@ -190,7 +191,20 @@ Key paths:
   you are ready to accept the system dialog.
 - If the dialog is dismissed, capture stays stopped; press the action again
   when convenient.
-- If the capture action seems to do nothing, check the monitor first:
+- After moving the game to another monitor, select that monitor in settings.
+  The old stream stops and the saved grant is cleared; the permission chip shows
+  **Нужно новое разрешение**. Press **Запросить захват** to open the dialog for
+  the new monitor. Selecting the same monitor or **Авто** keeps the current
+  grant.
+- If the last successful capture was on a different monitor, the next explicit
+  request ignores the saved grant immediately and opens the dialog. If a saved
+  grant otherwise restores nothing within about 30 seconds, Overglot closes the
+  attempt, clears the token, and asks for a new grant instead of waiting for the
+  old two-minute timeout. If the portal returns the wrong monitor, the stream is
+  stopped and the status names both monitors.
+- If the capture action seems to do nothing, check the settings status first:
+  a connection error means the running instance is unreachable, while a
+  needs-renewal message means the grant was cleared. Then check the monitor:
 
   ```sh
   cat /sys/class/drm/card1-DP-1/status

@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, Align, Button, Layout, RichText, Sense, TextEdit, Vec2};
-use overglot_core::{SourceLanguage, TranslationStyle};
+use overglot_core::{SourceLanguage, TextRevealMode, TranslationStyle};
 use overglot_settings::{
     CaptureBackendKind, DEEPSEEK_API_KEY_ENV, DEFAULT_PROFILE_SLUG, OcrEngineKind,
     OverlayBackendKind, ProviderPreset, SettingsDraft, SetupItem, TRANSLATION_API_KEY_ENV,
@@ -76,7 +76,7 @@ impl SettingsApp {
                     )
                     .clicked()
                     {
-                        self.send(if paused {
+                        let _ = self.send(if paused {
                             super::UiCommand::Resume
                         } else {
                             super::UiCommand::Pause
@@ -84,7 +84,7 @@ impl SettingsApp {
                     }
                     if theme::secondary_button(ui, "Переподключить захват").clicked()
                     {
-                        self.send(super::UiCommand::RequestCapture);
+                        self.request_capture_with_feedback();
                     }
                 });
                 if theme::secondary_button(ui, "Выбрать область").clicked() {
@@ -469,7 +469,7 @@ impl SettingsApp {
                         .edit(|config| config.translation.openai.api_key = Some(key.into()));
                     if self.draft.save(&mut self.controller) {
                         self.api_key_input.clear();
-                        self.send(super::UiCommand::SettingsChanged);
+                        let _ = self.send(super::UiCommand::SettingsChanged);
                         self.status = Some("Ключ сохранён".into());
                     }
                 }
@@ -478,7 +478,7 @@ impl SettingsApp {
                         .edit(|config| config.translation.openai.api_key = None);
                     if self.draft.save(&mut self.controller) {
                         self.api_key_input.clear();
-                        self.send(super::UiCommand::SettingsChanged);
+                        let _ = self.send(super::UiCommand::SettingsChanged);
                         self.status = Some("Сохранённый ключ удалён".into());
                     }
                 }
@@ -491,8 +491,9 @@ impl SettingsApp {
     }
 
     pub(super) fn capture_page(&mut self, ui: &mut egui::Ui) {
-        let granted = self.capture_granted.load(Ordering::SeqCst)
-            || self.draft.config().capture.restore_token.is_some();
+        let granted = self.capture_granted.load(Ordering::SeqCst);
+        let renewal = self.grant_renewal_pending;
+        let (permission_label, permission_help) = super::capture_permission_state(granted, renewal);
         let runtime = self.runtime_status_text();
         theme::card(ui, |ui| {
             theme::section_title(
@@ -501,10 +502,11 @@ impl SettingsApp {
                 Some("KDE показывает системный диалог один раз; токен восстановления сохраняется."),
             );
             if granted {
-                theme::status_chip(ui, "Разрешение получено", theme::SUCCESS);
+                theme::status_chip(ui, permission_label, theme::SUCCESS);
             } else {
-                theme::status_chip(ui, "Разрешение не получено", theme::WARNING);
+                theme::status_chip(ui, permission_label, theme::WARNING);
             }
+            theme::help_text(ui, permission_help);
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(self.controls_enabled, |ui| {
@@ -518,8 +520,7 @@ impl SettingsApp {
                     )
                     .clicked()
                     {
-                        self.send(super::UiCommand::RequestCapture);
-                        self.status = Some("Ожидаю системный диалог захвата…".into());
+                        self.request_capture_with_feedback();
                     }
                 });
                 if runtime.starts_with("Error") {
@@ -581,7 +582,7 @@ impl SettingsApp {
                     self.draft
                         .edit(|config| config.capture.output = selected_output.clone());
                     if self.draft.save(&mut self.controller) {
-                        self.send(super::UiCommand::SettingsChanged);
+                        let _ = self.send(super::UiCommand::SettingsChanged);
                         self.status = Some("Игровой монитор сохранён".into());
                     }
                 }
@@ -727,7 +728,7 @@ impl SettingsApp {
             theme::section_title(ui, "Пайплайн", None);
             changed |= theme::slider_row(
                 ui,
-                "Задержка стабилизации текста, мс",
+                "Задержка стабилизации для печатающегося текста, мс",
                 &mut config.pipeline.settle_ms,
                 0..=10_000,
                 "",
@@ -739,15 +740,16 @@ impl SettingsApp {
                 0..=10_000,
                 "",
             );
-            if theme::secondary_button(ui, "Текст появляется сразу").clicked() {
-                config.pipeline.settle_ms = 0;
-                config.pipeline.growth_settle_ms = 0;
-                changed = true;
-            }
             theme::help_text(
                 ui,
-                "0 — не ждать стабилизации и переводить на ближайшем тике. Подходит для игр, где реплика появляется целиком.",
+                "Действуют для профилей с режимом «Печатается». 0 — подтверждать на ближайшем тике.",
             );
+            if config.dialogue.text_reveal == TextRevealMode::Instant {
+                theme::help_text(
+                    ui,
+                    "В активном профиле выбран режим «Сразу» — эти задержки к нему не применяются.",
+                );
+            }
             changed |= theme::slider_row(
                 ui,
                 "Схожесть строк",
@@ -1013,7 +1015,7 @@ impl SettingsApp {
             return true;
         }
         if self.draft.save(&mut self.controller) {
-            self.send(UiCommand::SettingsChanged);
+            let _ = self.send(UiCommand::SettingsChanged);
             true
         } else {
             self.profile_error = Some(
@@ -1032,7 +1034,7 @@ impl SettingsApp {
         self.profile_error = None;
         self.profile_notice = Some(message.to_owned());
         self.status = Some(message.to_owned());
-        self.send(UiCommand::SettingsChanged);
+        let _ = self.send(UiCommand::SettingsChanged);
     }
 
     fn select_profile_from_ui(&mut self, slug: &str) {
@@ -1116,7 +1118,7 @@ impl SettingsApp {
         self.profile_delete = None;
         self.profile_error = None;
         self.profile_notice = Some("Настройки перезагружены".into());
-        self.send(UiCommand::SettingsChanged);
+        let _ = self.send(UiCommand::SettingsChanged);
     }
 
     pub(super) fn setup_page(&mut self, ui: &mut egui::Ui) {
@@ -1190,6 +1192,8 @@ impl SettingsApp {
                     "Переподключить"
                 } else if complete {
                     "Запросить снова"
+                } else if self.grant_renewal_pending {
+                    "Выдать доступ заново"
                 } else {
                     "Запросить захват"
                 };
@@ -1197,8 +1201,7 @@ impl SettingsApp {
                     .add_enabled(self.controls_enabled, Button::new(label))
                     .clicked()
                 {
-                    self.send(super::UiCommand::RequestCapture);
-                    self.status = Some("Ожидаю системный диалог захвата…".into());
+                    self.request_capture_with_feedback();
                 }
             }
             SetupItem::Region => {
@@ -1333,6 +1336,24 @@ fn style_description(style: TranslationStyle) -> &'static str {
     }
 }
 
+fn credential_summary(config: &overglot_settings::Config) -> String {
+    if [TRANSLATION_API_KEY_ENV, DEEPSEEK_API_KEY_ENV]
+        .iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+    {
+        return "ключ из окружения".into();
+    }
+    match resolve_credential(config.translation.openai.api_key.as_ref()) {
+        Some(credential) => format!("{} ({})", credential.masked(), credential.source().label()),
+        None if !config.translation.openai.api_key_required => "не требуется".into(),
+        None => "не задан".into(),
+    }
+}
+
 #[cfg(test)]
 mod style_tests {
     use std::collections::HashSet;
@@ -1351,23 +1372,5 @@ mod style_tests {
     fn style_labels_are_unique() {
         let labels: HashSet<&str> = TranslationStyle::ALL.into_iter().map(style_label).collect();
         assert_eq!(labels.len(), TranslationStyle::ALL.len());
-    }
-}
-
-fn credential_summary(config: &overglot_settings::Config) -> String {
-    if [TRANSLATION_API_KEY_ENV, DEEPSEEK_API_KEY_ENV]
-        .iter()
-        .any(|name| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|value| !value.trim().is_empty())
-        })
-    {
-        return "ключ из окружения".into();
-    }
-    match resolve_credential(config.translation.openai.api_key.as_ref()) {
-        Some(credential) => format!("{} ({})", credential.masked(), credential.source().label()),
-        None if !config.translation.openai.api_key_required => "не требуется".into(),
-        None => "не задан".into(),
     }
 }

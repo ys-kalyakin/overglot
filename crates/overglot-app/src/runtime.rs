@@ -12,12 +12,12 @@ use std::{
 
 use overglot_capture::{
     crop::crop_region,
-    mapping::{GeometryMapping, calibrate},
+    mapping::{GeometryMapping, calibrate, validate_configured_output},
     portal::PortalBackend,
 };
 use overglot_core::{
     CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, FrameSource, OcrError,
-    OverlayBackend, OverlayHandle, OverlayRequest, PanelContent, RedactionRegistry,
+    OverlayBackend, OverlayEvent, OverlayHandle, OverlayRequest, PanelContent, RedactionRegistry,
 };
 use overglot_ocr::{
     engine::{PpOcrV6Config, PpOcrV6Engine},
@@ -56,7 +56,10 @@ enum RuntimeCommand {
     Control(ControlCommand),
     /// A control command whose caller waits for the result of applying it.
     ControlSync(ControlCommand, SyncSender<ControlReply>),
-    CaptureStarted(Result<StartedCapture, CaptureError>),
+    CaptureStarted {
+        generation: u64,
+        result: Result<StartedCapture, CaptureError>,
+    },
     OcrLoaded(Result<OcrService, OcrError>),
     TranslationLoaded(Box<Result<TranslationService, String>>),
 }
@@ -65,11 +68,78 @@ struct StartedCapture {
     // The backend owns the weak handle used by `stop`. Dropping it would stop
     // the session right after start, so it travels with the frame source for
     // as long as capture runs.
-    backend: PortalBackend,
+    backend: Box<dyn CaptureBackend>,
     info: CaptureInfo,
     source: Box<dyn FrameSource>,
     mapping: Option<GeometryMapping>,
     calibration: Option<String>,
+    requested_output: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapturePlan {
+    Starting,
+    AlreadyActive,
+    StartWithToken,
+    StartFresh,
+}
+
+fn capture_plan(
+    configured_output: Option<&str>,
+    active_output: Option<&str>,
+    capture_starting: bool,
+    capture_present: bool,
+    has_token: bool,
+) -> CapturePlan {
+    if capture_starting {
+        return CapturePlan::Starting;
+    }
+    if capture_present {
+        return if configured_output.is_none() || configured_output == active_output {
+            CapturePlan::AlreadyActive
+        } else {
+            CapturePlan::StartFresh
+        };
+    }
+    if has_token {
+        CapturePlan::StartWithToken
+    } else {
+        CapturePlan::StartFresh
+    }
+}
+
+fn build_capture_request(
+    fps: u8,
+    region: overglot_core::Region,
+    output: Option<&str>,
+    token: Option<&str>,
+) -> Result<CaptureRequest, CaptureError> {
+    let mut request = CaptureRequest::new(fps, region)?;
+    if let Some(output) = output {
+        request = request.with_output(output);
+    }
+    if let Some(token) = token {
+        request = request.with_restore_token(token);
+    }
+    Ok(request)
+}
+
+fn capture_target_changed(
+    previous_output: Option<&str>,
+    next_output: Option<&str>,
+    active_output: Option<&str>,
+) -> bool {
+    let Some(next) = next_output else {
+        return false;
+    };
+    !(previous_output == Some(next) || active_output == Some(next))
+}
+
+fn token_target_mismatch(configured_output: Option<&str>, last_captured: Option<&str>) -> bool {
+    matches!(
+        (configured_output, last_captured),
+        (Some(configured), Some(captured)) if configured != captured
+    )
 }
 
 pub struct Runtime {
@@ -83,16 +153,19 @@ pub struct Runtime {
     settings_child: Option<Child>,
     status_text: Arc<Mutex<String>>,
     tray: Option<TrayHandle>,
-    overlay_backend: LayerShellOverlayBackend,
+    overlay_backend: Box<dyn OverlayBackend>,
     overlay: Option<Box<dyn OverlayHandle>>,
     picker: Option<Box<dyn ActivePicker>>,
     picker_state: SharedPickerUiState,
     latest_panel: Option<PanelContent>,
-    capture_backend: Option<PortalBackend>,
+    capture_backend: Option<Box<dyn CaptureBackend>>,
     capture: Option<Box<dyn FrameSource>>,
     capture_info: Option<CaptureInfo>,
+    capture_output: Option<String>,
+    last_capture_output: Option<String>,
     mapping: Option<GeometryMapping>,
     capture_starting: bool,
+    capture_generation: u64,
     capture_failed: bool,
     capture_used_token: bool,
     capture_frames_seen: u64,
@@ -111,6 +184,7 @@ pub struct Runtime {
     last_tray_status: Option<TrayStatus>,
     started_at: Instant,
     last_setup_check: Instant,
+    last_diagnostics_log: Instant,
     quit: bool,
     control_shutdown: Arc<AtomicBool>,
     control_thread: Option<JoinHandle<()>>,
@@ -151,7 +225,7 @@ impl Runtime {
             settings_child: None,
             status_text: Arc::new(Mutex::new("idle".into())),
             tray: None,
-            overlay_backend: LayerShellOverlayBackend::new(),
+            overlay_backend: Box::new(LayerShellOverlayBackend::new()),
             overlay: None,
             picker: None,
             picker_state: new_picker_state(),
@@ -159,8 +233,11 @@ impl Runtime {
             capture_backend: None,
             capture: None,
             capture_info: None,
+            capture_output: None,
+            last_capture_output: None,
             mapping: None,
             capture_starting: false,
+            capture_generation: 0,
             capture_failed: false,
             capture_used_token: false,
             capture_frames_seen: 0,
@@ -179,6 +256,7 @@ impl Runtime {
             last_tray_status: None,
             started_at: Instant::now(),
             last_setup_check: Instant::now(),
+            last_diagnostics_log: Instant::now(),
             quit: false,
             control_shutdown: Arc::new(AtomicBool::new(false)),
             control_thread: None,
@@ -241,7 +319,9 @@ impl Runtime {
                 let result = self.handle_control_sync(command);
                 let _ = reply.send(result);
             }
-            RuntimeCommand::CaptureStarted(result) => self.on_capture_started(result),
+            RuntimeCommand::CaptureStarted { generation, result } => {
+                self.on_capture_started(generation, result)
+            }
             RuntimeCommand::OcrLoaded(result) => self.on_ocr_loaded(result),
             RuntimeCommand::TranslationLoaded(result) => self.on_translation_loaded(*result),
         }
@@ -266,10 +346,7 @@ impl Runtime {
         match command {
             ControlCommand::OpenSettings => self.open_settings(),
             ControlCommand::SettingsChanged => self.on_settings_changed(),
-            ControlCommand::Capture => {
-                self.capture_failed = false;
-                self.start_capture();
-            }
+            ControlCommand::Capture => self.request_capture(),
             ControlCommand::Pause => self.pause(),
             ControlCommand::Resume => self.resume(),
             ControlCommand::PickRegion => self.start_picker(),
@@ -537,37 +614,116 @@ impl Runtime {
     }
 
     fn start_capture(&mut self) {
-        if self.capture.is_some() || self.capture_starting {
+        let config = self.controller.config().clone();
+        let plan = capture_plan(
+            config.capture.output.as_deref(),
+            self.active_capture_output().as_deref(),
+            self.capture_starting,
+            self.capture.is_some(),
+            config.capture.restore_token.is_some(),
+        );
+        match plan {
+            CapturePlan::StartWithToken => self.begin_capture(true),
+            CapturePlan::StartFresh => self.begin_capture(false),
+            CapturePlan::Starting | CapturePlan::AlreadyActive => {}
+        }
+    }
+
+    fn request_capture(&mut self) {
+        self.capture_failed = false;
+        let config = self.controller.config().clone();
+        let active = self.active_capture_output();
+        let has_token = config.capture.restore_token.is_some();
+        let use_token = has_token
+            && !token_target_mismatch(
+                config.capture.output.as_deref(),
+                self.last_capture_output.as_deref(),
+            );
+        match capture_plan(
+            config.capture.output.as_deref(),
+            active.as_deref(),
+            self.capture_starting,
+            self.capture.is_some(),
+            use_token,
+        ) {
+            CapturePlan::Starting => {
+                self.status = TrayStatus::StartingCapture;
+            }
+            CapturePlan::AlreadyActive => {
+                let name = active.as_deref().unwrap_or("the current monitor");
+                self.status = TrayStatus::Capturing;
+                info!("capture is already active on {name}");
+            }
+            CapturePlan::StartFresh => {
+                if self.capture.is_some() || self.capture_starting || has_token {
+                    // A token or an active session belongs to the previous
+                    // monitor and must not be reused for the new target.
+                    self.stop_capture_session();
+                    self.clear_capture_grant("Game monitor changed: grant capture again");
+                }
+                self.begin_capture(false);
+            }
+            CapturePlan::StartWithToken => self.begin_capture(true),
+        }
+    }
+
+    fn active_capture_output(&self) -> Option<String> {
+        self.capture_output.clone().or_else(|| {
+            self.capture_info
+                .as_ref()
+                .and_then(CaptureInfo::mapping)
+                .map(str::to_owned)
+        })
+    }
+
+    fn begin_capture(&mut self, use_token: bool) {
+        if self.capture_starting {
             return;
         }
-        let config = self.controller.config();
-        let Ok(mut request) = CaptureRequest::new(config.capture.fps, config.region) else {
+        let config = self.controller.config().clone();
+        let used_token = use_token && config.capture.restore_token.is_some();
+        let token = used_token
+            .then(|| {
+                config
+                    .capture
+                    .restore_token
+                    .as_ref()
+                    .map(overglot_core::SecretString::expose)
+            })
+            .flatten();
+        let Ok(request) = build_capture_request(
+            config.capture.fps,
+            config.region,
+            config.capture.output.as_deref(),
+            token,
+        ) else {
             self.set_error("capture settings are invalid");
             return;
         };
-        if let Some(output) = &config.capture.output {
-            request = request.with_output(output.clone());
-        }
-        if let Some(token) = &config.capture.restore_token {
-            request = request.with_restore_token(token.expose());
-        }
-        let preferred_output = config.capture.output.clone();
-        self.capture_used_token = config.capture.restore_token.is_some();
+        let requested_output = config.capture.output.clone();
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        let generation = self.capture_generation;
+        self.capture_used_token = used_token;
         self.capture_frames_seen = 0;
         let commands = self.commands.clone();
         self.capture_starting = true;
-        self.status = TrayStatus::Capturing;
+        self.status = TrayStatus::StartingCapture;
         info!("starting portal capture");
         thread::Builder::new()
             .name("overglot-capture-start".into())
             .spawn(move || {
                 let result = (|| -> Result<StartedCapture, CaptureError> {
-                    let mut backend = PortalBackend::new();
+                    let mut backend: Box<dyn CaptureBackend> = Box::new(PortalBackend::new());
                     let source = backend.start(request)?;
                     let info = source.info().clone();
                     let (mapping, calibration) = match query_outputs() {
                         Ok(outputs) => {
-                            match calibrate(&info, &outputs, preferred_output.as_deref(), None) {
+                            validate_configured_output(
+                                &info,
+                                &outputs,
+                                requested_output.as_deref(),
+                            )?;
+                            match calibrate(&info, &outputs, requested_output.as_deref(), None) {
                                 Ok(mapping) => (Some(mapping), None),
                                 Err(error) => (None, Some(error.to_string())),
                             }
@@ -580,14 +736,23 @@ impl Runtime {
                         source,
                         mapping,
                         calibration,
+                        requested_output,
                     })
                 })();
-                let _ = commands.send(RuntimeCommand::CaptureStarted(result));
+                let _ = commands.send(RuntimeCommand::CaptureStarted { generation, result });
             })
             .expect("spawn capture starter");
     }
 
-    fn on_capture_started(&mut self, result: Result<StartedCapture, CaptureError>) {
+    fn on_capture_started(
+        &mut self,
+        generation: u64,
+        result: Result<StartedCapture, CaptureError>,
+    ) {
+        if generation != self.capture_generation {
+            info!("ignoring a stale capture start result");
+            return;
+        }
         self.capture_starting = false;
         match result {
             Ok(started) => {
@@ -602,7 +767,13 @@ impl Runtime {
                     started.info.stream_height(),
                     started.info.mapping()
                 );
+                self.last_capture_output = started
+                    .info
+                    .mapping()
+                    .map(str::to_owned)
+                    .or_else(|| started.requested_output.clone());
                 self.capture_info = Some(started.info);
+                self.capture_output = started.requested_output;
                 self.capture_backend = Some(started.backend);
                 self.capture = Some(started.source);
                 self.mapping = started.mapping;
@@ -620,15 +791,17 @@ impl Runtime {
                 self.capture_used_token = false;
                 self.capture_frames_seen = 0;
                 match error {
-                    CaptureError::RestoreTokenRejected => {
-                        self.capture_granted.store(false, Ordering::SeqCst);
-                        if let Err(error) = self.controller.clear_restore_token() {
-                            warn!("could not clear the rejected token: {error}");
-                        }
-                        self.set_error(
-                            "The stored capture permission was rejected; grant capture again",
-                        );
-                    }
+                    CaptureError::RestoreTokenRejected => self.clear_capture_grant(
+                        "The stored capture permission was rejected; grant capture again",
+                    ),
+                    CaptureError::RestoreTimedOut => self.clear_capture_grant(
+                        "The stored capture grant did not restore in time; grant capture again",
+                    ),
+                    CaptureError::WrongOutput { captured, expected } => self.clear_capture_grant(
+                        format!(
+                            "Portal captured {captured} but the game monitor is {expected}; grant capture again"
+                        ),
+                    ),
                     CaptureError::PermissionDenied(message) => {
                         self.set_error(format!("Capture permission was denied: {message}"));
                     }
@@ -636,6 +809,40 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    fn stop_capture_session(&mut self) {
+        // Invalidate a start that may still be in flight.
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        self.capture_starting = false;
+        self.capture_backend = None;
+        self.capture = None;
+        self.capture_info = None;
+        self.capture_output = None;
+        self.mapping = None;
+        self.calibration_error = None;
+        self.capture_used_token = false;
+        self.capture_frames_seen = 0;
+        if self.pipeline_active {
+            self.handle_pipeline(PipelineEvent::SourceEnded {
+                now_ms: self.now_ms(),
+            });
+        }
+        self.pipeline_active = false;
+        self.destroy_overlay();
+    }
+
+    fn clear_capture_grant(&mut self, message: impl Into<String>) {
+        self.capture_granted.store(false, Ordering::SeqCst);
+        if let Err(error) = self.controller.clear_restore_token() {
+            warn!("could not clear the capture grant: {error}");
+        }
+        self.set_error(message);
+    }
+
+    fn reset_capture_for_target_change(&mut self) {
+        self.stop_capture_session();
+        self.clear_capture_grant("Game monitor changed: grant capture again");
     }
 
     fn persist_restore_token(&mut self, token: overglot_core::SecretString) {
@@ -730,9 +937,11 @@ impl Runtime {
 
     fn pipeline_config(&self) -> PipelineConfig {
         let config = self.controller.config();
+        let text_reveal = config.dialogue.text_reveal;
         PipelineConfig {
-            settle_ms: config.pipeline.settle_ms,
-            growth_settle_ms: config.pipeline.growth_settle_ms,
+            settle_ms: text_reveal.effective_settle_ms(config.pipeline.settle_ms),
+            growth_settle_ms: text_reveal
+                .effective_growth_settle_ms(config.pipeline.growth_settle_ms),
             similarity: config.pipeline.similarity,
             linger_ms: config.pipeline.linger_ms,
             min_text_chars: config.pipeline.min_text_chars,
@@ -889,6 +1098,7 @@ impl Runtime {
             self.capture_backend = None;
             self.capture = None;
             self.capture_info = None;
+            self.capture_output = None;
             self.mapping = None;
             self.capture_failed = true;
             if self.pipeline_active {
@@ -984,6 +1194,39 @@ impl Runtime {
                 }),
             }
             self.refresh_status_from_pipeline();
+        }
+
+        let mut overlay_events = Vec::new();
+        if let Some(overlay) = &mut self.overlay {
+            while let Some(event) = overlay.poll_event() {
+                overlay_events.push(event);
+            }
+        }
+        for event in overlay_events {
+            match event {
+                OverlayEvent::Rendered { duration_ms } => {
+                    if self.pipeline_active {
+                        self.handle_pipeline(PipelineEvent::OverlayStats {
+                            render_ms: Some(duration_ms),
+                            superseded: 0,
+                        });
+                    }
+                    debug!(duration_ms, "overlay rendered");
+                }
+                OverlayEvent::Superseded { count } => {
+                    if self.pipeline_active {
+                        self.handle_pipeline(PipelineEvent::OverlayStats {
+                            render_ms: None,
+                            superseded: count,
+                        });
+                    }
+                    debug!(count, "overlay updates superseded");
+                }
+                OverlayEvent::Failed(error) => {
+                    self.overlay = None;
+                    self.set_error(format!("overlay failed: {error}"));
+                }
+            }
         }
     }
 
@@ -1113,6 +1356,15 @@ impl Runtime {
         }
         self.refresh_models_ready();
 
+        let active_output = self.active_capture_output();
+        if capture_target_changed(
+            old.capture.output.as_deref(),
+            new.capture.output.as_deref(),
+            active_output.as_deref(),
+        ) {
+            self.reset_capture_for_target_change();
+        }
+
         let ocr_changed = old.general.source_language != new.general.source_language
             || old.ocr.confidence != new.ocr.confidence
             || old.ocr.min_chars != new.ocr.min_chars
@@ -1161,11 +1413,8 @@ impl Runtime {
         {
             self.translation_failed = false;
         }
-        if capture_changed && self.capture.is_some() {
-            self.capture_backend = None;
-            self.capture = None;
-            self.capture_info = None;
-            self.mapping = None;
+        if capture_changed && (self.capture.is_some() || self.capture_starting) {
+            self.stop_capture_session();
             self.capture_failed = false;
         }
         if self.pipeline_active {
@@ -1224,6 +1473,25 @@ impl Runtime {
     }
 
     fn publish_status(&mut self) {
+        if self.last_diagnostics_log.elapsed() >= Duration::from_secs(2)
+            && let Some(pipeline) = &self.pipeline
+        {
+            self.last_diagnostics_log = Instant::now();
+            let diagnostics = pipeline.diagnostics();
+            debug!(
+                recognized = diagnostics.lines_recognized,
+                translated = diagnostics.lines_translated,
+                displayed = diagnostics.lines_displayed,
+                queue = diagnostics.display_queue_depth,
+                drops = diagnostics.display_drops,
+                short = diagnostics.short_text_ignored,
+                duplicates = diagnostics.duplicate_lines_suppressed,
+                transient = diagnostics.transient_lines_dropped,
+                truncated = diagnostics.truncated_variants_suppressed,
+                last_skip = ?diagnostics.last_skip_reason,
+                "pipeline diagnostics"
+            );
+        }
         let text = self.status.label();
         *self
             .status_text
@@ -1380,6 +1648,8 @@ impl Runtime {
         self.destroy_overlay();
         self.capture_backend = None;
         self.capture = None;
+        self.capture_info = None;
+        self.capture_output = None;
         self.ocr = None;
         self.translation = None;
         self.control_shutdown.store(true, Ordering::SeqCst);
@@ -1407,14 +1677,16 @@ pub fn control_socket_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::VecDeque,
         sync::{Arc, Mutex},
         time::Duration,
     };
 
     use async_trait::async_trait;
     use overglot_core::{
-        Frame, Language, OcrOutcome, OverlayError, OverlayHandle, PanelContent, PanelEntry, Region,
-        TranslationError, TranslationRequest, TranslationStyle, Translator,
+        Frame, Language, OcrOutcome, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle,
+        OverlayRequest, PanelContent, PanelEntry, Region, TextRevealMode, TranslationError,
+        TranslationRequest, TranslationStyle, Translator,
     };
     use overglot_overlay::picker::PickerError;
     use overglot_settings::DEFAULT_PROFILE_SLUG;
@@ -1424,10 +1696,15 @@ mod tests {
 
     type ShownPanels = Arc<Mutex<Vec<PanelContent>>>;
     type HideCount = Arc<Mutex<usize>>;
+    type OverlayEvents = Arc<Mutex<VecDeque<OverlayEvent>>>;
+    type OverlayCreates = Arc<Mutex<usize>>;
+    type OverlayPollGate = Arc<Mutex<usize>>;
 
     struct FakeOverlay {
         shown: ShownPanels,
         hides: HideCount,
+        events: OverlayEvents,
+        poll_gate: OverlayPollGate,
     }
 
     impl OverlayHandle for FakeOverlay {
@@ -1441,7 +1718,84 @@ mod tests {
             Ok(())
         }
 
-        fn destroy(&mut self) {}
+        fn destroy(&mut self) {
+            *self.hides.lock().unwrap() += 1;
+        }
+
+        fn poll_event(&mut self) -> Option<OverlayEvent> {
+            let mut gate = self.poll_gate.lock().unwrap();
+            if *gate > 0 {
+                *gate -= 1;
+                return None;
+            }
+            drop(gate);
+            self.events.lock().unwrap().pop_front()
+        }
+    }
+
+    struct FakeOverlayBackend {
+        shown: ShownPanels,
+        hides: HideCount,
+        events: OverlayEvents,
+        poll_gate: OverlayPollGate,
+        creates: OverlayCreates,
+    }
+
+    impl OverlayBackend for FakeOverlayBackend {
+        fn name(&self) -> &'static str {
+            "fake-overlay"
+        }
+
+        fn create(
+            &mut self,
+            _request: OverlayRequest,
+        ) -> Result<Box<dyn OverlayHandle>, OverlayError> {
+            *self.creates.lock().unwrap() += 1;
+            Ok(Box::new(FakeOverlay {
+                shown: Arc::clone(&self.shown),
+                hides: Arc::clone(&self.hides),
+                events: Arc::clone(&self.events),
+                poll_gate: Arc::clone(&self.poll_gate),
+            }))
+        }
+    }
+
+    struct FakeCapture {
+        info: CaptureInfo,
+    }
+
+    impl FrameSource for FakeCapture {
+        fn info(&self) -> &CaptureInfo {
+            &self.info
+        }
+
+        fn latest(&mut self) -> Option<Frame> {
+            None
+        }
+
+        fn is_ended(&self) -> bool {
+            false
+        }
+    }
+
+    fn fake_capture(output: &str) -> Box<dyn FrameSource> {
+        Box::new(FakeCapture {
+            info: CaptureInfo::new(2560, 1440, Some(output.into()), None),
+        })
+    }
+
+    fn set_capture(runtime: &mut Runtime, output: &str) {
+        runtime.capture = Some(fake_capture(output));
+        runtime.capture_info = Some(CaptureInfo::new(2560, 1440, Some(output.into()), None));
+        runtime.capture_output = Some(output.into());
+    }
+
+    fn set_grant(runtime: &mut Runtime, token: &str) {
+        runtime
+            .controller
+            .set_restore_token(Some(overglot_core::SecretString::new(token)))
+            .unwrap();
+        runtime.capture_granted.store(true, Ordering::SeqCst);
     }
 
     struct FakeTranslator;
@@ -1492,7 +1846,14 @@ mod tests {
         Frame::new(1, 1, 20, 20, bytes).unwrap()
     }
 
-    fn test_runtime() -> (Runtime, ShownPanels, HideCount) {
+    fn test_runtime_with_overlay() -> (
+        Runtime,
+        ShownPanels,
+        HideCount,
+        OverlayEvents,
+        OverlayCreates,
+        OverlayPollGate,
+    ) {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1504,14 +1865,158 @@ mod tests {
         let mut runtime = Runtime::new(controller, RedactionRegistry::default());
         let shown = Arc::new(Mutex::new(Vec::new()));
         let hides = Arc::new(Mutex::new(0));
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let creates = Arc::new(Mutex::new(0));
+        let poll_gate = Arc::new(Mutex::new(0));
         runtime.overlay = Some(Box::new(FakeOverlay {
             shown: shown.clone(),
             hides: hides.clone(),
+            events: events.clone(),
+            poll_gate: poll_gate.clone(),
         }));
+        runtime.overlay_backend = Box::new(FakeOverlayBackend {
+            shown: shown.clone(),
+            hides: hides.clone(),
+            events: events.clone(),
+            poll_gate: poll_gate.clone(),
+            creates: creates.clone(),
+        });
         runtime.translation = Some(
             TranslationService::new(Arc::new(FakeTranslator), 2).expect("translation service"),
         );
+        (runtime, shown, hides, events, creates, poll_gate)
+    }
+
+    fn test_runtime() -> (Runtime, ShownPanels, HideCount) {
+        let (runtime, shown, hides, _, _, _) = test_runtime_with_overlay();
         (runtime, shown, hides)
+    }
+
+    fn test_mapping() -> overglot_capture::mapping::GeometryMapping {
+        let info = CaptureInfo::new(2560, 1440, Some("HDMI-A-1".into()), None);
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 2560, 1440, 1.0).unwrap();
+        overglot_capture::mapping::calibrate(&info, &[output], None, None).unwrap()
+    }
+
+    #[test]
+    fn runtime_drains_overlay_events_into_diagnostics() {
+        let (mut runtime, _, _, events, _, _) = test_runtime_with_overlay();
+        let mut pipeline = Pipeline::new(PipelineConfig::default());
+        let _ = pipeline.start();
+        runtime.pipeline = Some(pipeline);
+        runtime.pipeline_active = true;
+        events
+            .lock()
+            .unwrap()
+            .push_back(OverlayEvent::Rendered { duration_ms: 12 });
+        events
+            .lock()
+            .unwrap()
+            .push_back(OverlayEvent::Superseded { count: 3 });
+
+        runtime.poll_services();
+
+        let diagnostics = runtime.pipeline.as_ref().unwrap().diagnostics();
+        assert_eq!(diagnostics.overlay_renders, 1);
+        assert_eq!(diagnostics.overlay_last_render_ms, Some(12));
+        assert_eq!(diagnostics.overlay_superseded_updates, 3);
+    }
+
+    #[test]
+    fn overlay_failure_drops_the_handle_and_the_next_panel_recreates_it() {
+        let (mut runtime, shown, _, events, creates, _) = test_runtime_with_overlay();
+        runtime.mapping = Some(test_mapping());
+        let panel = PanelContent::new(vec![PanelEntry::current("Привет")]);
+
+        runtime.show_overlay(&panel);
+        assert!(runtime.overlay.is_some());
+
+        events
+            .lock()
+            .unwrap()
+            .push_back(OverlayEvent::Failed(OverlayError::Render("boom".into())));
+        runtime.poll_services();
+
+        assert!(runtime.overlay.is_none());
+        assert!(matches!(runtime.status, TrayStatus::Error(_)));
+
+        runtime.show_overlay(&panel);
+        assert_eq!(*creates.lock().unwrap(), 1);
+        assert_eq!(shown.lock().unwrap().len(), 2);
+        assert!(runtime.overlay.is_some());
+    }
+
+    #[test]
+    fn delayed_overlay_events_do_not_stall_pipeline_processing() {
+        let (mut runtime, shown, _, events, _, gate) = test_runtime_with_overlay();
+        let mut pipeline = Pipeline::new(PipelineConfig {
+            settle_ms: 0,
+            min_text_chars: 0,
+            ..PipelineConfig::default()
+        });
+        let _ = pipeline.start();
+        runtime.pipeline = Some(pipeline);
+        runtime.pipeline_active = true;
+        *gate.lock().unwrap() = 2;
+        events
+            .lock()
+            .unwrap()
+            .push_back(OverlayEvent::Rendered { duration_ms: 9 });
+
+        let first = PanelContent::new(vec![PanelEntry::current("Первый")]);
+        let second = PanelContent::new(vec![PanelEntry::current("Второй")]);
+        runtime.show_overlay(&first);
+        runtime.show_overlay(&second);
+        assert_eq!(
+            shown
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .current()
+                .unwrap()
+                .text(),
+            "Второй"
+        );
+
+        runtime.handle_pipeline(PipelineEvent::OcrResult {
+            now_ms: 0,
+            generation: 0,
+            outcome: Ok(OcrOutcome::from_text("こんにちは世界です", 0.9, Language::Ja).unwrap()),
+            duration_ms: 10,
+        });
+        runtime.tick();
+        assert!(
+            runtime
+                .pipeline
+                .as_ref()
+                .unwrap()
+                .diagnostics()
+                .lines_recognized
+                >= 1
+        );
+
+        runtime.poll_services();
+        runtime.poll_services();
+        assert_eq!(
+            runtime
+                .pipeline
+                .as_ref()
+                .unwrap()
+                .diagnostics()
+                .overlay_renders,
+            0
+        );
+        runtime.poll_services();
+        assert_eq!(
+            runtime
+                .pipeline
+                .as_ref()
+                .unwrap()
+                .diagnostics()
+                .overlay_renders,
+            1
+        );
     }
 
     #[test]
@@ -1615,6 +2120,46 @@ mod tests {
             .update(|config| config.pipeline.min_text_chars = 7)
             .unwrap();
         assert_eq!(runtime.pipeline_config().min_text_chars, 7);
+    }
+
+    #[test]
+    fn pipeline_config_applies_text_reveal_to_settle_waits() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert_eq!(runtime.pipeline_config().settle_ms, 500);
+        assert_eq!(runtime.pipeline_config().growth_settle_ms, 1000);
+
+        runtime
+            .controller
+            .update(|config| config.dialogue.text_reveal = TextRevealMode::Instant)
+            .unwrap();
+        assert_eq!(runtime.pipeline_config().settle_ms, 0);
+        assert_eq!(runtime.pipeline_config().growth_settle_ms, 0);
+
+        runtime
+            .controller
+            .update(|config| config.dialogue.text_reveal = TextRevealMode::Typewriter)
+            .unwrap();
+        assert_eq!(runtime.pipeline_config().settle_ms, 500);
+        assert_eq!(runtime.pipeline_config().growth_settle_ms, 1000);
+    }
+
+    #[test]
+    fn switching_profiles_applies_the_new_text_reveal_timing() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert_eq!(runtime.pipeline_config().settle_ms, 500);
+
+        let slug = runtime.controller.create_profile("Instant game").unwrap();
+        runtime
+            .controller
+            .update(|config| config.dialogue.text_reveal = TextRevealMode::Instant)
+            .unwrap();
+        assert_eq!(runtime.pipeline_config().settle_ms, 0);
+
+        runtime.apply_profile("default").unwrap();
+        assert_eq!(runtime.pipeline_config().settle_ms, 500);
+
+        runtime.apply_profile(&slug).unwrap();
+        assert_eq!(runtime.pipeline_config().settle_ms, 0);
     }
 
     #[test]
@@ -1758,5 +2303,197 @@ mod tests {
             Some(&panel),
             "the active panel must return after the picker closes"
         );
+    }
+
+    #[test]
+    fn only_a_different_explicit_monitor_is_a_target_change() {
+        assert!(capture_target_changed(
+            Some("DP-1"),
+            Some("HDMI-A-1"),
+            Some("DP-1")
+        ));
+        assert!(!capture_target_changed(
+            Some("DP-1"),
+            Some("DP-1"),
+            Some("DP-1")
+        ));
+        assert!(!capture_target_changed(Some("DP-1"), None, Some("DP-1")));
+        assert!(!capture_target_changed(
+            None,
+            Some("HDMI-A-1"),
+            Some("HDMI-A-1")
+        ));
+        assert!(capture_target_changed(None, Some("HDMI-A-1"), None));
+        assert!(capture_target_changed(None, Some("HDMI-A-1"), Some("DP-1")));
+    }
+
+    #[test]
+    fn capture_plan_keeps_same_targets_and_forces_a_fresh_grant_for_changes() {
+        assert_eq!(
+            capture_plan(Some("HDMI-A-1"), Some("HDMI-A-1"), false, true, true),
+            CapturePlan::AlreadyActive
+        );
+        assert_eq!(
+            capture_plan(Some("HDMI-A-1"), Some("DP-1"), false, true, true),
+            CapturePlan::StartFresh
+        );
+        assert_eq!(
+            capture_plan(None, Some("DP-1"), false, true, true),
+            CapturePlan::AlreadyActive
+        );
+        assert_eq!(
+            capture_plan(Some("HDMI-A-1"), None, false, false, true),
+            CapturePlan::StartWithToken
+        );
+        assert_eq!(
+            capture_plan(Some("HDMI-A-1"), None, false, false, false),
+            CapturePlan::StartFresh
+        );
+        assert_eq!(
+            capture_plan(Some("HDMI-A-1"), None, true, false, false),
+            CapturePlan::Starting
+        );
+    }
+
+    #[test]
+    fn a_previous_monitor_makes_the_stored_token_unusable() {
+        assert!(token_target_mismatch(Some("HDMI-A-1"), Some("DP-1")));
+        assert!(!token_target_mismatch(Some("HDMI-A-1"), Some("HDMI-A-1")));
+        assert!(!token_target_mismatch(None, Some("DP-1")));
+        assert!(!token_target_mismatch(Some("HDMI-A-1"), None));
+    }
+
+    #[test]
+    fn a_fresh_capture_request_omits_the_previous_token() {
+        let token = overglot_core::SecretString::new("old-token");
+        let with_token =
+            build_capture_request(4, Region::default(), Some("HDMI-A-1"), Some(token.expose()))
+                .unwrap();
+        assert_eq!(
+            with_token
+                .restore_token()
+                .map(overglot_core::SecretString::expose),
+            Some("old-token")
+        );
+
+        let fresh = build_capture_request(4, Region::default(), Some("HDMI-A-1"), None).unwrap();
+        assert!(fresh.restore_token().is_none());
+        assert_eq!(fresh.output(), Some("HDMI-A-1"));
+    }
+
+    #[test]
+    fn changing_the_monitor_stops_capture_hides_the_overlay_and_clears_the_grant() {
+        let (mut runtime, _shown, hides) = test_runtime();
+        runtime
+            .controller
+            .update(|config| config.capture.output = Some("DP-1".into()))
+            .unwrap();
+        set_grant(&mut runtime, "old-token");
+        set_capture(&mut runtime, "DP-1");
+
+        let path = runtime.controller.path().to_path_buf();
+        let mut external = SettingsController::load(&path);
+        external
+            .update(|config| config.capture.output = Some("HDMI-A-1".into()))
+            .unwrap();
+
+        runtime.on_settings_changed();
+
+        assert!(runtime.capture.is_none());
+        assert!(runtime.capture_info.is_none());
+        assert!(runtime.capture_output.is_none());
+        assert!(runtime.controller.config().capture.restore_token.is_none());
+        assert!(!runtime.capture_granted.load(Ordering::SeqCst));
+        assert!(*hides.lock().unwrap() >= 1);
+        assert!(runtime.status.label().contains("monitor"));
+        assert!(runtime.status.label().contains("grant capture again"));
+
+        // The incomplete setup must suppress the automatic capture path; the
+        // user has to request the new grant explicitly.
+        runtime.ensure_ready();
+        assert!(runtime.capture.is_none());
+        assert!(!runtime.capture_starting);
+    }
+
+    #[test]
+    fn reselecting_the_same_monitor_keeps_capture_and_the_grant() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime
+            .controller
+            .update(|config| config.capture.output = Some("DP-1".into()))
+            .unwrap();
+        set_grant(&mut runtime, "old-token");
+        set_capture(&mut runtime, "DP-1");
+
+        let path = runtime.controller.path().to_path_buf();
+        let mut external = SettingsController::load(&path);
+        external
+            .update(|config| config.pipeline.settle_ms = 250)
+            .unwrap();
+
+        runtime.on_settings_changed();
+
+        assert!(runtime.capture.is_some());
+        assert_eq!(runtime.capture_output.as_deref(), Some("DP-1"));
+        assert_eq!(
+            runtime
+                .controller
+                .config()
+                .capture
+                .restore_token
+                .as_ref()
+                .map(overglot_core::SecretString::expose),
+            Some("old-token")
+        );
+        assert!(runtime.capture_granted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn selecting_auto_keeps_the_active_capture_and_grant() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime
+            .controller
+            .update(|config| config.capture.output = Some("DP-1".into()))
+            .unwrap();
+        set_grant(&mut runtime, "old-token");
+        set_capture(&mut runtime, "DP-1");
+
+        let path = runtime.controller.path().to_path_buf();
+        let mut external = SettingsController::load(&path);
+        external
+            .update(|config| config.capture.output = None)
+            .unwrap();
+
+        runtime.on_settings_changed();
+
+        assert!(runtime.capture.is_some());
+        assert_eq!(runtime.capture_output.as_deref(), Some("DP-1"));
+        assert!(runtime.controller.config().capture.restore_token.is_some());
+        assert!(runtime.capture_granted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stale_grant_and_wrong_output_errors_clear_the_grant() {
+        for error in [
+            CaptureError::RestoreTokenRejected,
+            CaptureError::RestoreTimedOut,
+            CaptureError::WrongOutput {
+                captured: "DP-1".into(),
+                expected: "HDMI-A-1".into(),
+            },
+        ] {
+            let (mut runtime, _shown, _hides) = test_runtime();
+            set_grant(&mut runtime, "old-token");
+            runtime.capture_starting = true;
+
+            let generation = runtime.capture_generation;
+            runtime.on_capture_started(generation, Err(error));
+
+            assert!(!runtime.capture_starting);
+            assert!(runtime.capture.is_none());
+            assert!(runtime.controller.config().capture.restore_token.is_none());
+            assert!(!runtime.capture_granted.load(Ordering::SeqCst));
+            assert!(runtime.status.label().contains("grant capture again"));
+        }
     }
 }

@@ -24,8 +24,9 @@ pub use geometry::{GeometryError, MIN_REGION_HEIGHT_PX, MIN_REGION_WIDTH_PX, Pix
 pub use language::{Language, SourceLanguage, SourceLanguageError};
 pub use ocr::{OcrEngine, OcrError, OcrOutcome};
 pub use overlay::{
-    AdvanceMode, OutputInfo, OverlayBackend, OverlayError, OverlayHandle, OverlayPlacement,
-    OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind, PlaceholderMode,
+    AdvanceMode, OutputInfo, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle,
+    OverlayPlacement, OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind,
+    PlaceholderMode, TextRevealMode,
 };
 pub use secret::{RedactingWriter, RedactionRegistry, SecretString};
 pub use status::{Stage, StatusEvent};

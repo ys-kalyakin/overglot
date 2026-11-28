@@ -1,7 +1,8 @@
 use std::fs;
 
 use overglot_core::{
-    AdvanceMode, OverlayPlacement, PlaceholderMode, Region, SourceLanguage, TranslationStyle,
+    AdvanceMode, OverlayPlacement, PlaceholderMode, Region, SourceLanguage, TextRevealMode,
+    TranslationStyle,
 };
 use overglot_settings::{
     CaptureBackendKind, Config, OcrEngineKind, OverlayBackendKind, ProviderPreset,
@@ -29,6 +30,7 @@ fn defaults_match_the_design() {
     assert_eq!(config.pipeline.linger_ms, 2500);
     assert_eq!(config.pipeline.min_text_chars, 15);
     assert_eq!(config.dialogue.advance_mode, AdvanceMode::Auto);
+    assert_eq!(config.dialogue.text_reveal, TextRevealMode::Typewriter);
     assert_eq!(config.dialogue.min_visible_ms, 1000);
     assert_eq!(config.dialogue.max_pending_lines, 12);
     assert_eq!(config.overlay.backend, OverlayBackendKind::Auto);
@@ -253,6 +255,27 @@ translation_style = "pirate"
     assert_eq!(invalid.general.translation_style, TranslationStyle::Neutral);
     assert!(
         warnings.iter().any(|w| w.contains("translation_style")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn text_reveal_mode_parses_and_falls_back() {
+    let (config, warnings) = Config::parse_str("[dialogue]\ntext_reveal = \"instant\"\n").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.dialogue.text_reveal, TextRevealMode::Instant);
+
+    let (missing, warnings) = Config::parse_str("[capture]\nfps = 5\n").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(missing.dialogue.text_reveal, TextRevealMode::Typewriter);
+
+    let (invalid, warnings) =
+        Config::parse_str("[dialogue]\ntext_reveal = \"sometimes\"\n").unwrap();
+    assert_eq!(invalid.dialogue.text_reveal, TextRevealMode::Typewriter);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("dialogue.text_reveal")),
         "{warnings:?}"
     );
 }

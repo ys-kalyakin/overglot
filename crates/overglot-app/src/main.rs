@@ -406,13 +406,14 @@ fn open_settings_command(client: bool, config_path: Option<PathBuf>) -> Result<(
     };
     let _redactions = init_logging(&controller);
     let paused = Arc::new(AtomicBool::new(false));
-    let capture_granted = Arc::new(AtomicBool::new(false));
+    let capture_granted = Arc::new(AtomicBool::new(
+        controller.config().capture.restore_token.is_some(),
+    ));
     let runtime_status = Arc::new(Mutex::new("idle".into()));
     if client {
         spawn_status_poller(
             socket.clone(),
             Arc::clone(&paused),
-            Arc::clone(&capture_granted),
             Arc::clone(&runtime_status),
         );
     }
@@ -434,28 +435,18 @@ fn open_settings_command(client: bool, config_path: Option<PathBuf>) -> Result<(
 fn spawn_status_poller(
     socket: PathBuf,
     paused: Arc<AtomicBool>,
-    capture_granted: Arc<AtomicBool>,
     runtime_status: Arc<Mutex<String>>,
 ) {
     let _ = thread::Builder::new()
         .name("overglot-settings-status".into())
         .spawn(move || {
             loop {
-                let (is_paused, granted, status) =
-                    match ControlClient::send(&socket, ControlCommand::Status) {
-                        Ok(ControlReply::Status(status)) => {
-                            let granted = matches!(
-                                status.as_str(),
-                                "Capturing" | "Translating" | "Showing translation"
-                            );
-                            (status == "Paused", granted, status)
-                        }
-                        Ok(_) | Err(_) => (false, false, "overglot не запущен".into()),
-                    };
+                let (is_paused, status) = match ControlClient::send(&socket, ControlCommand::Status)
+                {
+                    Ok(ControlReply::Status(status)) => (status == "Paused", status),
+                    Ok(_) | Err(_) => (false, "overglot не запущен".into()),
+                };
                 paused.store(is_paused, Ordering::SeqCst);
-                if granted {
-                    capture_granted.store(true, Ordering::SeqCst);
-                }
                 *runtime_status
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = status;

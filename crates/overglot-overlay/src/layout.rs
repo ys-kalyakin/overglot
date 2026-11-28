@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::OnceLock};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::OnceLock,
+};
 
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, fontdb};
 use overglot_core::{
@@ -8,6 +11,72 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 /// Extra space between slots, relative to the font size.
 pub const SLOT_GAP_RATIO: f32 = 0.3;
+
+/// Maximum number of shaped entries kept by one renderer.
+const SHAPE_CACHE_CAPACITY: usize = 32;
+
+/// Layout inputs that make a shaped entry reusable. A change to any of them
+/// invalidates the whole cache because the shaped buffers are no longer valid.
+#[derive(Clone, PartialEq, Eq)]
+struct ShapeSignature {
+    font_size_bits: u32,
+    font_family: Option<String>,
+    available_width_bits: u32,
+    slot_lines: u32,
+}
+
+#[derive(Clone)]
+struct CachedShape {
+    buffer: Buffer,
+    lines: usize,
+    width: f32,
+}
+
+#[derive(Default)]
+struct ShapedCache {
+    entries: HashMap<String, CachedShape>,
+    order: VecDeque<String>,
+    hits: u64,
+    misses: u64,
+}
+
+impl ShapedCache {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn get(&mut self, text: &str) -> Option<CachedShape> {
+        let shape = self.entries.get(text)?.clone();
+        self.hits += 1;
+        self.touch(text);
+        Some(shape)
+    }
+
+    fn insert(&mut self, text: String, shape: CachedShape) {
+        self.misses += 1;
+        if !self.entries.contains_key(&text)
+            && self.entries.len() >= SHAPE_CACHE_CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(text.clone(), shape);
+        self.touch(&text);
+    }
+
+    fn touch(&mut self, text: &str) {
+        if let Some(position) = self.order.iter().position(|entry| entry == text) {
+            self.order.remove(position);
+        }
+        self.order.push_back(text.to_owned());
+    }
+}
 
 /// Installed font families available to the overlay, sorted case-insensitively
 /// and deduplicated. The list is cached because installing fonts during a
@@ -59,6 +128,91 @@ impl std::fmt::Debug for RenderedOverlay {
             .field("lines", &self.lines)
             .field("text_width", &self.text_width)
             .finish_non_exhaustive()
+    }
+}
+
+/// Which part of the panel changed compared with the previous render.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderDamage {
+    /// The whole surface must be copied and damaged.
+    Full,
+    /// Only these slots changed; an empty list means nothing changed.
+    Slots(Vec<u32>),
+}
+
+/// Result of rendering a panel into a reusable [`PanelScratch`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelRender {
+    pub width: u32,
+    pub height: u32,
+    pub lines: u32,
+    pub text_width: f32,
+    pub damage: RenderDamage,
+}
+
+/// A pixel rectangle that must be copied and damaged after an incremental
+/// render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SlotFingerprint {
+    text: Option<String>,
+    alpha: u8,
+}
+
+/// Reusable render state for the overlay backend. Keeping the background and
+/// the last panel avoids re-rasterizing unchanged slots on every streamed
+/// translation update.
+#[derive(Default)]
+pub struct PanelScratch {
+    background: Option<Pixmap>,
+    panel: Option<Pixmap>,
+    signature: Option<(OverlayStyle, u32)>,
+    layout: Option<PanelLayout>,
+    fingerprints: Vec<SlotFingerprint>,
+    background_renders: u64,
+}
+
+impl PanelScratch {
+    /// Premultiplied RGBA pixels of the last rendered panel.
+    pub fn pixels(&self) -> Option<&[u8]> {
+        self.panel.as_ref().map(Pixmap::data)
+    }
+
+    /// Full-width pixel rectangles for the requested slot indices. Unknown
+    /// slots are ignored. Using the full width keeps rounded panel edges
+    /// inside the damaged area.
+    pub fn damage_rects(&self, slots: &[u32]) -> Vec<DamageRect> {
+        let Some(layout) = &self.layout else {
+            return Vec::new();
+        };
+        slots
+            .iter()
+            .filter_map(|&slot| {
+                if slot >= layout.slots {
+                    return None;
+                }
+                let top = layout
+                    .slot_top(slot)
+                    .floor()
+                    .clamp(0.0, layout.height as f32) as u32;
+                let bottom = (layout.slot_top(slot) + layout.slot_height(slot))
+                    .ceil()
+                    .clamp(0.0, layout.height as f32) as u32;
+                (bottom > top).then_some(DamageRect {
+                    x: 0,
+                    y: top,
+                    width: layout.width,
+                    height: bottom - top,
+                })
+            })
+            .collect()
     }
 }
 
@@ -178,6 +332,8 @@ impl PanelLayout {
 pub struct TextRenderer {
     font_system: FontSystem,
     swash: SwashCache,
+    shape_signature: Option<ShapeSignature>,
+    shapes: ShapedCache,
 }
 
 impl Default for TextRenderer {
@@ -196,6 +352,8 @@ impl TextRenderer {
         Self {
             font_system: FontSystem::new(),
             swash: SwashCache::new(),
+            shape_signature: None,
+            shapes: ShapedCache::default(),
         }
     }
 
@@ -225,6 +383,30 @@ impl TextRenderer {
         style: &OverlayStyle,
         output_width: u32,
     ) -> Result<RenderedOverlay, OverlayError> {
+        let mut scratch = PanelScratch::default();
+        let rendered = self.render_panel_into(panel, style, output_width, &mut scratch)?;
+        let pixmap = scratch
+            .panel
+            .as_ref()
+            .ok_or_else(|| OverlayError::Render("panel was not rendered".into()))?;
+        Ok(RenderedOverlay {
+            width: rendered.width,
+            height: rendered.height,
+            pixels: pixmap.data().to_vec(),
+            lines: rendered.lines,
+            text_width: rendered.text_width,
+        })
+    }
+
+    /// Rasterizes a panel into reusable scratch state and reports which slots
+    /// changed since the previous render.
+    pub fn render_panel_into(
+        &mut self,
+        panel: &PanelContent,
+        style: &OverlayStyle,
+        output_width: u32,
+        scratch: &mut PanelScratch,
+    ) -> Result<PanelRender, OverlayError> {
         let maximum = PanelLayout::new(style, output_width)?;
         if panel.is_empty() {
             return Err(OverlayError::Render("empty panel".into()));
@@ -235,6 +417,7 @@ impl TextRenderer {
         let text_color = style.text_color.0;
 
         let mut shaped_slots = Vec::with_capacity(visible);
+        let mut fingerprints = Vec::with_capacity(visible);
         let mut lines_per_slot = Vec::with_capacity(visible);
         let mut max_lines = 0;
         let mut max_width = 0.0f32;
@@ -246,6 +429,7 @@ impl TextRenderer {
             };
             let Some((text, alpha)) = entry_text(entry, style) else {
                 shaped_slots.push(None);
+                fingerprints.push(SlotFingerprint::default());
                 lines_per_slot.push(0);
                 continue;
             };
@@ -253,6 +437,7 @@ impl TextRenderer {
             let alpha = alpha.clamp(0.0, 255.0) as u8;
             if alpha == 0 {
                 shaped_slots.push(None);
+                fingerprints.push(SlotFingerprint::default());
                 lines_per_slot.push(0);
                 continue;
             }
@@ -265,91 +450,110 @@ impl TextRenderer {
             max_lines = max_lines.max(lines as u32);
             max_width = max_width.max(width);
             lines_per_slot.push(lines);
+            fingerprints.push(SlotFingerprint {
+                text: Some(text.to_owned()),
+                alpha,
+            });
             shaped_slots.push(Some(ShapedText { buffer, alpha }));
         }
 
         let layout = PanelLayout::with_slot_lines(style, output_width, &lines_per_slot)?;
-        let mut pixmap = Pixmap::new(layout.width, layout.height)
-            .ok_or_else(|| OverlayError::Render("could not allocate panel pixmap".into()))?;
-        let background = style.background.0;
-        if background[3] > 0 {
-            let paint = {
-                let mut paint = Paint::default();
-                paint.set_color_rgba8(background[0], background[1], background[2], background[3]);
-                paint.anti_alias = true;
-                paint
-            };
-            let path = rounded_rect(
-                layout.width as f32,
-                layout.height as f32,
-                style.corner_radius,
-            )
-            .ok_or_else(|| OverlayError::Render("could not build background path".into()))?;
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+        let signature = (style.clone(), output_width);
+        let style_changed = scratch.signature.as_ref() != Some(&signature);
+        let geometry_changed = scratch.layout.as_ref() != Some(&layout);
+        let panel_missing = scratch.panel.as_ref().is_none_or(|pixmap| {
+            pixmap.width() != layout.width || pixmap.height() != layout.height
+        });
+        let full = style_changed || geometry_changed || panel_missing;
+        let dirty_slots: Vec<u32> = if full {
+            (0..visible as u32).collect()
+        } else {
+            fingerprints
+                .iter()
+                .enumerate()
+                .filter(|(index, fingerprint)| {
+                    scratch.fingerprints.get(*index) != Some(*fingerprint)
+                })
+                .map(|(index, _)| index as u32)
+                .collect()
+        };
+
+        if full {
+            let background_missing = style_changed
+                || scratch.background.as_ref().is_none_or(|pixmap| {
+                    pixmap.width() != layout.width || pixmap.height() != layout.height
+                });
+            if background_missing {
+                scratch.background = Some(render_background(style, layout.width, layout.height)?);
+                scratch.background_renders += 1;
+            }
+            if panel_missing {
+                scratch.panel =
+                    Some(Pixmap::new(layout.width, layout.height).ok_or_else(|| {
+                        OverlayError::Render("could not allocate panel pixmap".into())
+                    })?);
+            }
+            let background = scratch
+                .background
+                .as_ref()
+                .ok_or_else(|| OverlayError::Render("panel background is missing".into()))?;
+            let pixmap = scratch
+                .panel
+                .as_mut()
+                .ok_or_else(|| OverlayError::Render("panel pixmap is missing".into()))?;
+            pixmap.data_mut().copy_from_slice(background.data());
+            for (slot, shaped) in shaped_slots.iter_mut().enumerate() {
+                if let Some(shaped) = shaped.take() {
+                    draw_slot(
+                        &mut self.font_system,
+                        &mut self.swash,
+                        pixmap,
+                        &layout,
+                        slot,
+                        shaped,
+                        text_color,
+                    );
+                }
+            }
+        } else if !dirty_slots.is_empty() {
+            let background = scratch
+                .background
+                .as_ref()
+                .ok_or_else(|| OverlayError::Render("panel background is missing".into()))?;
+            let pixmap = scratch
+                .panel
+                .as_mut()
+                .ok_or_else(|| OverlayError::Render("panel pixmap is missing".into()))?;
+            for &slot in &dirty_slots {
+                copy_slot_from_background(pixmap, background, &layout, slot);
+                if let Some(shaped) = shaped_slots[slot as usize].take() {
+                    draw_slot(
+                        &mut self.font_system,
+                        &mut self.swash,
+                        pixmap,
+                        &layout,
+                        slot as usize,
+                        shaped,
+                        text_color,
+                    );
+                }
+            }
         }
 
-        let mut pixels = pixmap.data().to_vec();
-        for (slot, shaped) in shaped_slots.into_iter().enumerate() {
-            let Some(ShapedText { mut buffer, alpha }) = shaped else {
-                continue;
-            };
-            let top = layout.slot_top(slot as u32);
-            let color = Color::rgba(text_color[0], text_color[1], text_color[2], alpha);
-            let padding_i = layout.padding.round() as i32;
-            let top_i = top.round() as i32;
-            buffer.draw(
-                &mut self.font_system,
-                &mut self.swash,
-                color,
-                |x, y, w, h, color| {
-                    for dy in 0..h as i32 {
-                        for dx in 0..w as i32 {
-                            let px = x + dx + padding_i;
-                            let py = y + dy + top_i;
-                            if px < 0
-                                || py < 0
-                                || px >= layout.width as i32
-                                || py >= layout.height as i32
-                            {
-                                continue;
-                            }
-                            let mask = u32::from(color.a());
-                            if mask == 0 {
-                                continue;
-                            }
-                            let source_alpha = mask * u32::from(alpha) / 255;
-                            let source_r = u32::from(color.r()) * source_alpha / 255;
-                            let source_g = u32::from(color.g()) * source_alpha / 255;
-                            let source_b = u32::from(color.b()) * source_alpha / 255;
-                            let index = ((py as u32 * layout.width + px as u32) * 4) as usize;
-                            let inverse = 255 - source_alpha;
-                            let destination_alpha = u32::from(pixels[index + 3]);
-                            pixels[index] =
-                                (source_r + u32::from(pixels[index]) * inverse / 255) as u8;
-                            pixels[index + 1] =
-                                (source_g + u32::from(pixels[index + 1]) * inverse / 255) as u8;
-                            pixels[index + 2] =
-                                (source_b + u32::from(pixels[index + 2]) * inverse / 255) as u8;
-                            pixels[index + 3] =
-                                (source_alpha + destination_alpha * inverse / 255) as u8;
-                        }
-                    }
-                },
-            );
-        }
+        scratch.signature = Some(signature);
+        scratch.layout = Some(layout.clone());
+        scratch.fingerprints = fingerprints;
 
-        Ok(RenderedOverlay {
+        Ok(PanelRender {
             width: layout.width,
             height: layout.height,
-            pixels,
             lines: max_lines,
             text_width: max_width,
+            damage: if full {
+                RenderDamage::Full
+            } else {
+                RenderDamage::Slots(dirty_slots)
+            },
         })
     }
 
@@ -362,35 +566,67 @@ impl TextRenderer {
         available_width: f32,
         max_lines: usize,
     ) -> Result<(Buffer, usize, f32), OverlayError> {
-        let family = resolved_family(&self.font_system, style);
-        let metrics = Metrics::new(style.font_size, style.font_size * 1.25);
-        let mut buffer = self.shape(text, metrics, available_width, family);
-        let (lines, width) = measure(&buffer);
-        if lines <= max_lines {
-            return Ok((buffer, lines, width));
+        self.ensure_shape_signature(style, available_width, max_lines);
+        if let Some(cached) = self.shapes.get(text) {
+            return Ok((cached.buffer, cached.lines, cached.width));
         }
 
-        let chars: Vec<char> = text.chars().collect();
-        let mut low = 1usize;
-        let mut high = chars.len();
-        let mut best = 0usize;
-        while low <= high {
-            let mid = (low + high) / 2;
-            let candidate = truncate_with_ellipsis(&chars, mid);
-            let shaped = self.shape(&candidate, metrics, available_width, family);
-            if measure(&shaped).0 <= max_lines {
-                best = mid;
-                low = mid + 1;
-            } else {
-                high = mid - 1;
+        let family = resolved_family(&self.font_system, style);
+        let metrics = Metrics::new(style.font_size, style.font_size * 1.25);
+        let buffer = self.shape(text, metrics, available_width, family);
+        let (lines, width) = measure(&buffer);
+        let (buffer, lines, width) = if lines <= max_lines {
+            (buffer, lines, width)
+        } else {
+            let chars: Vec<char> = text.chars().collect();
+            let mut low = 1usize;
+            let mut high = chars.len();
+            let mut best = 0usize;
+            while low <= high {
+                let mid = (low + high) / 2;
+                let candidate = truncate_with_ellipsis(&chars, mid);
+                let shaped = self.shape(&candidate, metrics, available_width, family);
+                if measure(&shaped).0 <= max_lines {
+                    best = mid;
+                    low = mid + 1;
+                } else {
+                    high = mid - 1;
+                }
             }
-        }
-        let best = best.max(1);
-        let candidate = truncate_with_ellipsis(&chars, best);
-        let shaped = self.shape(&candidate, metrics, available_width, family);
-        let (lines, width) = measure(&shaped);
-        buffer = shaped;
+            let best = best.max(1);
+            let candidate = truncate_with_ellipsis(&chars, best);
+            let shaped = self.shape(&candidate, metrics, available_width, family);
+            let (lines, width) = measure(&shaped);
+            (shaped, lines, width)
+        };
+
+        self.shapes.insert(
+            text.to_owned(),
+            CachedShape {
+                buffer: buffer.clone(),
+                lines,
+                width,
+            },
+        );
         Ok((buffer, lines, width))
+    }
+
+    fn ensure_shape_signature(
+        &mut self,
+        style: &OverlayStyle,
+        available_width: f32,
+        max_lines: usize,
+    ) {
+        let signature = ShapeSignature {
+            font_size_bits: style.font_size.to_bits(),
+            font_family: style.font_family.clone(),
+            available_width_bits: available_width.to_bits(),
+            slot_lines: max_lines as u32,
+        };
+        if self.shape_signature.as_ref() != Some(&signature) {
+            self.shapes.clear();
+            self.shape_signature = Some(signature);
+        }
     }
 
     fn shape(
@@ -406,6 +642,98 @@ impl TextRenderer {
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
     }
+}
+
+fn render_background(
+    style: &OverlayStyle,
+    width: u32,
+    height: u32,
+) -> Result<Pixmap, OverlayError> {
+    let mut pixmap = Pixmap::new(width, height)
+        .ok_or_else(|| OverlayError::Render("could not allocate background pixmap".into()))?;
+    let background = style.background.0;
+    if background[3] > 0 {
+        let paint = {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(background[0], background[1], background[2], background[3]);
+            paint.anti_alias = true;
+            paint
+        };
+        let path = rounded_rect(width as f32, height as f32, style.corner_radius)
+            .ok_or_else(|| OverlayError::Render("could not build background path".into()))?;
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    Ok(pixmap)
+}
+
+fn copy_slot_from_background(
+    panel: &mut Pixmap,
+    background: &Pixmap,
+    layout: &PanelLayout,
+    slot: u32,
+) {
+    let top = layout
+        .slot_top(slot)
+        .floor()
+        .clamp(0.0, layout.height as f32) as usize;
+    let bottom = (layout.slot_top(slot) + layout.slot_height(slot))
+        .ceil()
+        .clamp(0.0, layout.height as f32) as usize;
+    let stride = layout.width as usize * 4;
+    let start = top * stride;
+    let end = (bottom * stride).min(panel.data().len());
+    panel.data_mut()[start..end].copy_from_slice(&background.data()[start..end]);
+}
+
+fn draw_slot(
+    font_system: &mut FontSystem,
+    swash: &mut SwashCache,
+    panel: &mut Pixmap,
+    layout: &PanelLayout,
+    slot: usize,
+    shaped: ShapedText,
+    text_color: [u8; 4],
+) {
+    let ShapedText { mut buffer, alpha } = shaped;
+    let top = layout.slot_top(slot as u32);
+    let color = Color::rgba(text_color[0], text_color[1], text_color[2], alpha);
+    let padding_i = layout.padding.round() as i32;
+    let top_i = top.round() as i32;
+    let width = layout.width;
+    let height = layout.height;
+    let pixels = panel.data_mut();
+    buffer.draw(font_system, swash, color, |x, y, w, h, color| {
+        for dy in 0..h as i32 {
+            for dx in 0..w as i32 {
+                let px = x + dx + padding_i;
+                let py = y + dy + top_i;
+                if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 {
+                    continue;
+                }
+                let mask = u32::from(color.a());
+                if mask == 0 {
+                    continue;
+                }
+                let source_alpha = mask * u32::from(alpha) / 255;
+                let source_r = u32::from(color.r()) * source_alpha / 255;
+                let source_g = u32::from(color.g()) * source_alpha / 255;
+                let source_b = u32::from(color.b()) * source_alpha / 255;
+                let index = ((py as u32 * width + px as u32) * 4) as usize;
+                let inverse = 255 - source_alpha;
+                let destination_alpha = u32::from(pixels[index + 3]);
+                pixels[index] = (source_r + u32::from(pixels[index]) * inverse / 255) as u8;
+                pixels[index + 1] = (source_g + u32::from(pixels[index + 1]) * inverse / 255) as u8;
+                pixels[index + 2] = (source_b + u32::from(pixels[index + 2]) * inverse / 255) as u8;
+                pixels[index + 3] = (source_alpha + destination_alpha * inverse / 255) as u8;
+            }
+        }
+    });
 }
 
 fn resolved_family<'a>(font_system: &FontSystem, style: &'a OverlayStyle) -> Family<'a> {
@@ -527,5 +855,378 @@ mod tests {
                 .windows(2)
                 .all(|pair| { pair[0].to_lowercase() < pair[1].to_lowercase() })
         );
+    }
+
+    fn test_style() -> OverlayStyle {
+        OverlayStyle {
+            font_size: 20.0,
+            max_width_px: 400,
+            history_slots: 2,
+            slot_lines: 2,
+            padding: 8.0,
+            ..OverlayStyle::default()
+        }
+    }
+
+    #[test]
+    fn shaped_cache_reuses_a_repeated_text() {
+        let mut renderer = TextRenderer::new();
+        renderer.render("Привет", &test_style(), 1920).unwrap();
+        renderer.render("Привет", &test_style(), 1920).unwrap();
+
+        assert_eq!(renderer.shapes.hits, 1);
+        assert_eq!(renderer.shapes.len(), 1);
+    }
+
+    #[test]
+    fn shaped_cache_shapes_each_new_text_once() {
+        let mut renderer = TextRenderer::new();
+        renderer.render("Привет", &test_style(), 1920).unwrap();
+        renderer.render("Мир", &test_style(), 1920).unwrap();
+
+        assert_eq!(renderer.shapes.hits, 0);
+        assert_eq!(renderer.shapes.len(), 2);
+    }
+
+    #[test]
+    fn shaped_cache_invalidates_on_font_size_change() {
+        let mut renderer = TextRenderer::new();
+        let mut style = test_style();
+        renderer.render("Привет", &style, 1920).unwrap();
+        let hits = renderer.shapes.hits;
+
+        style.font_size += 2.0;
+        renderer.render("Привет", &style, 1920).unwrap();
+
+        assert_eq!(renderer.shapes.hits, hits);
+        assert_eq!(renderer.shapes.len(), 1);
+    }
+
+    #[test]
+    fn shaped_cache_invalidates_on_font_family_change() {
+        let mut renderer = TextRenderer::new();
+        let mut style = test_style();
+        renderer.render("Привет", &style, 1920).unwrap();
+        let hits = renderer.shapes.hits;
+
+        style.font_family = Some("Overglot Missing Family".into());
+        renderer.render("Привет", &style, 1920).unwrap();
+
+        assert_eq!(renderer.shapes.hits, hits);
+        assert_eq!(renderer.shapes.len(), 1);
+    }
+
+    #[test]
+    fn shaped_cache_invalidates_on_available_width_change() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        renderer.render("Привет", &style, 1920).unwrap();
+        let hits = renderer.shapes.hits;
+
+        renderer.render("Привет", &style, 300).unwrap();
+
+        assert_eq!(renderer.shapes.hits, hits);
+        assert_eq!(renderer.shapes.len(), 1);
+    }
+
+    #[test]
+    fn shaped_cache_invalidates_on_slot_line_change() {
+        let mut renderer = TextRenderer::new();
+        let mut style = test_style();
+        renderer.render("Привет", &style, 1920).unwrap();
+        let hits = renderer.shapes.hits;
+
+        style.slot_lines = 1;
+        renderer.render("Привет", &style, 1920).unwrap();
+
+        assert_eq!(renderer.shapes.hits, hits);
+        assert_eq!(renderer.shapes.len(), 1);
+    }
+
+    #[test]
+    fn shaped_cache_evicts_the_oldest_entry_when_full() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        for index in 0..=SHAPE_CACHE_CAPACITY {
+            renderer
+                .render(&format!("Строка {index}"), &style, 1920)
+                .unwrap();
+        }
+
+        assert_eq!(renderer.shapes.len(), SHAPE_CACHE_CAPACITY);
+        assert!(!renderer.shapes.entries.contains_key("Строка 0"));
+
+        let hits = renderer.shapes.hits;
+        renderer.render("Строка 0", &style, 1920).unwrap();
+        assert_eq!(renderer.shapes.hits, hits);
+        assert_eq!(renderer.shapes.len(), SHAPE_CACHE_CAPACITY);
+    }
+
+    fn panel(entries: Vec<PanelEntry>) -> PanelContent {
+        PanelContent::new(entries)
+    }
+
+    #[test]
+    fn incremental_render_damages_only_the_changed_slot() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let style = test_style();
+        let first = panel(vec![
+            PanelEntry::previous("Старая строка"),
+            PanelEntry::current("Первая строка"),
+        ]);
+        let initial = renderer
+            .render_panel_into(&first, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(initial.damage, RenderDamage::Full);
+
+        let second = panel(vec![
+            PanelEntry::previous("Старая строка"),
+            PanelEntry::current("Вторая строка"),
+        ]);
+        let updated = renderer
+            .render_panel_into(&second, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(updated.damage, RenderDamage::Slots(vec![1]));
+        assert_eq!(updated.height, initial.height);
+    }
+
+    #[test]
+    fn history_reordering_damages_every_changed_slot() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let style = test_style();
+        let first = panel(vec![
+            PanelEntry::previous("Первая"),
+            PanelEntry::current("Вторая"),
+        ]);
+        renderer
+            .render_panel_into(&first, &style, 1920, &mut scratch)
+            .unwrap();
+
+        let reordered = panel(vec![
+            PanelEntry::previous("Вторая"),
+            PanelEntry::current("Первая"),
+        ]);
+        let updated = renderer
+            .render_panel_into(&reordered, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(updated.damage, RenderDamage::Slots(vec![0, 1]));
+    }
+
+    #[test]
+    fn height_change_forces_a_full_redraw() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let style = test_style();
+        let first = panel(vec![PanelEntry::current("Одна")]);
+        renderer
+            .render_panel_into(&first, &style, 1920, &mut scratch)
+            .unwrap();
+
+        let taller = panel(vec![
+            PanelEntry::previous("Одна"),
+            PanelEntry::current("Две"),
+        ]);
+        let updated = renderer
+            .render_panel_into(&taller, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(updated.damage, RenderDamage::Full);
+    }
+
+    #[test]
+    fn style_change_rebuilds_the_background_and_redraws() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let mut style = test_style();
+        let content = panel(vec![PanelEntry::current("Привет")]);
+        renderer
+            .render_panel_into(&content, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.background_renders, 1);
+
+        style.background = overglot_core::Rgba([10, 20, 30, 200]);
+        let updated = renderer
+            .render_panel_into(&content, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(updated.damage, RenderDamage::Full);
+        assert_eq!(scratch.background_renders, 2);
+    }
+
+    #[test]
+    fn unchanged_content_produces_no_damage_and_reuses_the_background() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let style = test_style();
+        let content = panel(vec![PanelEntry::current("Привет")]);
+        let first = renderer
+            .render_panel_into(&content, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(first.damage, RenderDamage::Full);
+
+        let again = renderer
+            .render_panel_into(&content, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(again.damage, RenderDamage::Slots(Vec::new()));
+        assert_eq!(scratch.background_renders, 1);
+    }
+
+    fn assert_incremental_matches_full(
+        renderer: &mut TextRenderer,
+        scratch: &mut PanelScratch,
+        panel: &PanelContent,
+        style: &OverlayStyle,
+    ) {
+        let incremental = renderer
+            .render_panel_into(panel, style, 1920, scratch)
+            .unwrap();
+        let full = renderer.render_panel(panel, style, 1920).unwrap();
+        assert_eq!(incremental.width, full.width);
+        assert_eq!(incremental.height, full.height);
+        assert_eq!(incremental.lines, full.lines);
+        assert_eq!(incremental.text_width, full.text_width);
+        assert_eq!(
+            scratch.pixels().unwrap(),
+            full.pixels.as_slice(),
+            "incremental pixels differ from a full redraw"
+        );
+    }
+
+    #[test]
+    fn incremental_sequence_matches_a_full_redraw() {
+        let style = test_style();
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let long = "Длинная строка, которая должна переноситься и обрезаться внутри слота";
+        let sequence = [
+            panel(vec![PanelEntry::current("Первая")]),
+            panel(vec![
+                PanelEntry::previous("Первая"),
+                PanelEntry::current("Вторая"),
+            ]),
+            panel(vec![
+                PanelEntry::previous("Первая"),
+                PanelEntry::previous("Вторая"),
+                PanelEntry::current("Третья"),
+            ]),
+            panel(vec![
+                PanelEntry::previous("Первая"),
+                PanelEntry::previous("Вторая"),
+                PanelEntry::current(long),
+            ]),
+            panel(vec![
+                PanelEntry::previous("Первая"),
+                PanelEntry::current("Короткая"),
+            ]),
+            panel(vec![PanelEntry::current("Короткая")]),
+        ];
+        for panel in &sequence {
+            assert_incremental_matches_full(&mut renderer, &mut scratch, panel, &style);
+        }
+    }
+
+    #[test]
+    fn role_change_matches_a_full_redraw() {
+        let style = test_style();
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        for panel in [
+            panel(vec![PanelEntry::current("Одинаковая")]),
+            panel(vec![PanelEntry::previous("Одинаковая")]),
+            panel(vec![
+                PanelEntry::previous("Одинаковая"),
+                PanelEntry::current("Одинаковая"),
+            ]),
+        ] {
+            assert_incremental_matches_full(&mut renderer, &mut scratch, &panel, &style);
+        }
+    }
+
+    #[test]
+    fn placeholder_and_style_changes_match_a_full_redraw() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let content = panel(vec![PanelEntry::pending("Ожидание")]);
+        let mut style = test_style();
+        for placeholder in [
+            PlaceholderMode::Source,
+            PlaceholderMode::Dots,
+            PlaceholderMode::None,
+        ] {
+            style.placeholder = placeholder;
+            assert_incremental_matches_full(&mut renderer, &mut scratch, &content, &style);
+        }
+
+        let content = panel(vec![PanelEntry::current("Стиль")]);
+        style.font_size = 26.0;
+        assert_incremental_matches_full(&mut renderer, &mut scratch, &content, &style);
+        style.background = overglot_core::Rgba([20, 10, 40, 200]);
+        assert_incremental_matches_full(&mut renderer, &mut scratch, &content, &style);
+        style.text_color = overglot_core::Rgba([255, 220, 180, 255]);
+        assert_incremental_matches_full(&mut renderer, &mut scratch, &content, &style);
+    }
+
+    fn rendered_scratch(style: &OverlayStyle) -> PanelScratch {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let content = panel(vec![
+            PanelEntry::previous("Первая строка"),
+            PanelEntry::current("Вторая строка"),
+        ]);
+        renderer
+            .render_panel_into(&content, style, 1920, &mut scratch)
+            .unwrap();
+        scratch
+    }
+
+    #[test]
+    fn damage_rects_cover_only_requested_slots() {
+        let style = test_style();
+        let scratch = rendered_scratch(&style);
+        let layout = PanelLayout::with_slot_lines(&style, 1920, &[1, 1]).unwrap();
+
+        let second = scratch.damage_rects(&[1]);
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second[0],
+            DamageRect {
+                x: 0,
+                y: layout.slot_top(1).floor() as u32,
+                width: layout.width,
+                height: layout.slot_height(1).ceil() as u32,
+            }
+        );
+    }
+
+    #[test]
+    fn damage_rects_for_adjacent_slots_do_not_overlap() {
+        let style = test_style();
+        let scratch = rendered_scratch(&style);
+        let rects = scratch.damage_rects(&[0, 1]);
+
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].x, 0);
+        assert_eq!(rects[1].x, 0);
+        assert_eq!(rects[0].width, rects[1].width);
+        assert!(rects[0].y + rects[0].height <= rects[1].y);
+    }
+
+    #[test]
+    fn damage_rects_for_the_last_slot_stay_inside_the_panel() {
+        let style = test_style();
+        let scratch = rendered_scratch(&style);
+        let rects = scratch.damage_rects(&[1]);
+
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].x, 0);
+        assert!(rects[0].y + rects[0].height <= scratch.panel.as_ref().unwrap().height());
+    }
+
+    #[test]
+    fn empty_and_out_of_range_damage_rects_are_ignored() {
+        let style = test_style();
+        let scratch = rendered_scratch(&style);
+        assert!(scratch.damage_rects(&[]).is_empty());
+        assert!(scratch.damage_rects(&[9]).is_empty());
     }
 }

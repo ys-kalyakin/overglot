@@ -124,6 +124,7 @@ impl SettingsController {
             region: candidate.region,
             setup: candidate.setup.clone(),
             advance_mode: candidate.dialogue.advance_mode,
+            text_reveal: candidate.dialogue.text_reveal,
         };
         profile_candidate.validate()?;
 
@@ -134,6 +135,7 @@ impl SettingsController {
         global_candidate.region = self.global.region;
         global_candidate.setup = self.global.setup.clone();
         global_candidate.dialogue.advance_mode = self.global.dialogue.advance_mode;
+        global_candidate.dialogue.text_reveal = self.global.dialogue.text_reveal;
         global_candidate.validate()?;
 
         self.profiles
@@ -504,6 +506,7 @@ impl SettingsDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use overglot_core::TextRevealMode;
 
     fn controller() -> (tempfile::TempDir, SettingsController) {
         let dir = tempfile::tempdir().unwrap();
@@ -580,6 +583,68 @@ mod tests {
         } else {
             assert_eq!(resolved.source(), crate::CredentialSource::Config);
         }
+    }
+
+    #[test]
+    fn text_reveal_is_saved_in_the_active_profile_not_the_global_default() {
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.dialogue.text_reveal = TextRevealMode::Instant)
+            .unwrap();
+
+        let store = ProfileStore::new(controller.profiles_dir());
+        let (profile, warnings) = store.load(DEFAULT_PROFILE_SLUG).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(profile.text_reveal, TextRevealMode::Instant);
+
+        let global = Config::load(controller.path()).config;
+        assert_eq!(global.dialogue.text_reveal, TextRevealMode::Typewriter);
+
+        let reloaded = SettingsController::load(controller.path());
+        assert_eq!(
+            reloaded.config().dialogue.text_reveal,
+            TextRevealMode::Instant
+        );
+    }
+
+    #[test]
+    fn duplicate_profile_copies_text_reveal() {
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.dialogue.text_reveal = TextRevealMode::Instant)
+            .unwrap();
+        let slug = controller
+            .duplicate_profile(DEFAULT_PROFILE_SLUG, "Instant copy")
+            .unwrap();
+        let (profile, _) = controller.profiles.load(&slug).unwrap();
+        assert_eq!(profile.text_reveal, TextRevealMode::Instant);
+    }
+
+    #[test]
+    fn rename_profile_preserves_text_reveal() {
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.dialogue.text_reveal = TextRevealMode::Instant)
+            .unwrap();
+        controller
+            .rename_profile(DEFAULT_PROFILE_SLUG, "Renamed")
+            .unwrap();
+        let (profile, _) = controller.profiles.load(DEFAULT_PROFILE_SLUG).unwrap();
+        assert_eq!(profile.text_reveal, TextRevealMode::Instant);
+    }
+
+    #[test]
+    fn new_profile_uses_the_global_text_reveal_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overglot").join("config.toml");
+        let mut global = Config::default();
+        global.dialogue.text_reveal = TextRevealMode::Instant;
+        global.save(&path).unwrap();
+
+        let mut controller = SettingsController::load(&path);
+        let slug = controller.create_profile("New game").unwrap();
+        let (profile, _) = controller.profiles.load(&slug).unwrap();
+        assert_eq!(profile.text_reveal, TextRevealMode::Instant);
     }
 }
 

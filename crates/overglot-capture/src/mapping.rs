@@ -1,4 +1,4 @@
-use overglot_core::{CaptureInfo, GeometryError, OutputInfo, PixelRect, Region};
+use overglot_core::{CaptureError, CaptureInfo, GeometryError, OutputInfo, PixelRect, Region};
 use thiserror::Error;
 
 /// Maximum difference, in physical pixels, between a portal stream size and a
@@ -109,6 +109,31 @@ impl GeometryMapping {
         PixelRect::new(left, top, right - left, bottom - top)
             .map_err(CalibrationError::from_geometry)
     }
+}
+
+/// Rejects a stream that the portal reports from a different output than the
+/// one configured as the game monitor.
+///
+/// The mapping id is only trusted when it names an output the compositor
+/// currently reports. A missing or unknown id falls back to size calibration.
+pub fn validate_configured_output(
+    info: &CaptureInfo,
+    outputs: &[OutputInfo],
+    configured_output: Option<&str>,
+) -> Result<(), CaptureError> {
+    let (Some(configured), Some(captured)) = (configured_output, info.mapping()) else {
+        return Ok(());
+    };
+    if captured == configured {
+        return Ok(());
+    }
+    if outputs.iter().any(|output| output.name() == captured) {
+        return Err(CaptureError::WrongOutput {
+            captured: captured.to_owned(),
+            expected: configured.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Matches a capture stream to one output and builds the mapping between them.

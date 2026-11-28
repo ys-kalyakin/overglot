@@ -101,9 +101,10 @@ is versioned, validated, and written atomically with owner-only permissions.
 version = 2
 active_profile = "default"
 
-# general, region, and dialogue.advance_mode are defaults for new profiles.
-# setup is retained for the default-profile migration. The active profile's
-# values live in profiles/<slug>.toml and override them.
+# general, region, dialogue.advance_mode, and dialogue.text_reveal are
+# defaults for new profiles. setup is retained for the default-profile
+# migration. The active profile's values live in profiles/<slug>.toml and
+# override them.
 [general]
 source_language = "auto"   # auto | ja | en
 target_language = "ru"
@@ -113,8 +114,9 @@ translation_style = "neutral" # neutral | gangster | fantasy | sci-fi | ...
 [capture]
 backend = "auto"           # auto | portal
 fps = 4                    # 1..=10
-# output = "DP-1"          # game monitor connector, empty = primary
-# restore_token = "..."     # written after the first successful grant
+# output = "DP-1"          # game monitor connector, empty = primary/auto
+# restore_token = "..."     # written after the first successful grant;
+#                            # cleared when the selected monitor changes
 
 [region]
 x = 0.15
@@ -141,6 +143,7 @@ min_text_chars = 15        # ignore shorter OCR fragments; 0 disables
 
 [dialogue]
 advance_mode = "auto"      # auto | manual
+text_reveal = "typewriter" # typewriter | instant
 min_visible_ms = 1000      # auto mode only
 max_pending_lines = 12
 
@@ -216,13 +219,23 @@ The wrapper activates the profile, starts Overglot in a detached process if it
 is not running, ensures capture is resumed, and then executes the game. An
 unknown profile fails before the game starts. A game on another monitor still
 needs a new portal grant: the portal chooses the captured monitor, and profiles
-do not change that source.
+do not change that source. Selecting a different **Игровой монитор** stops the
+old stream and clears the grant; press **Запросить захват** to choose the new
+monitor in the system dialog. A stored grant that restores nothing within its
+deadline is cleared automatically, and a stream reported from the wrong monitor
+is rejected before OCR runs.
 
 `advance_mode` is an explicit, per-profile choice. Use `manual` when the game
 waits for the player and `auto` when dialogue advances on its own. The mode is
 never inferred from subtitle timing. In auto mode a ready translation stays
 visible for `min_visible_ms` before the history scrolls, and lines that arrive
 faster than translation wait in a bounded queue.
+
+`text_reveal` is also an explicit, per-profile choice. Use `instant` when the
+game shows the complete line at once; it disables that profile's settle and
+growth waits. Use `typewriter` when the line is typed out or revealed in
+pieces; it uses the global `pipeline.settle_ms` and
+`pipeline.growth_settle_ms`.
 
 `pipeline.min_text_chars` (default 15) drops recognized source text shorter than
 the configured character count before it can create a line, request a

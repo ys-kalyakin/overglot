@@ -18,6 +18,7 @@ pub enum TrayAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayStatus {
     Idle,
+    StartingCapture,
     Capturing,
     Translating,
     Showing,
@@ -29,6 +30,7 @@ impl TrayStatus {
     pub fn label(&self) -> String {
         match self {
             Self::Idle => "Idle".into(),
+            Self::StartingCapture => "Starting capture".into(),
             Self::Capturing => "Capturing".into(),
             Self::Translating => "Translating".into(),
             Self::Showing => "Showing translation".into(),

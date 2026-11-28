@@ -165,6 +165,18 @@ mod tests {
     }
 
     #[test]
+    fn a_monitor_change_requires_a_new_grant_before_setup_is_complete() {
+        let mut facts = complete_facts();
+        facts.capture_granted = false;
+        assert_eq!(facts.remaining(), vec![SetupItem::CapturePermission]);
+        assert!(!facts.is_complete());
+
+        facts.capture_granted = true;
+        assert!(facts.remaining().is_empty());
+        assert!(facts.is_complete());
+    }
+
+    #[test]
     fn region_confirmation_does_not_require_capture() {
         let mut config = Config::default();
         config.setup.region_confirmed = true;

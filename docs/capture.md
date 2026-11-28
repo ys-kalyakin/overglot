@@ -60,9 +60,28 @@ Rules that prevent repeated dialogs:
   the next attempt opens one fresh permission dialog instead of hanging.
 - Keep one capture session for the lifetime of the application. Pause stops
   sampling, not the portal session.
+- Changing the game monitor to a different explicit connector is a capture
+  target change. The old session stops, OCR and translation stop, the overlay
+  hides, and the stored token is cleared because it belongs to the previous
+  monitor. The next **Запросить захват** starts without a token and opens the
+  system dialog. Selecting the same connector or **Авто** keeps the session.
+- A token restore has a short deadline (about 30 seconds). If it produces no
+  stream, the attempt is closed, the token is cleared, and the status asks for
+  a new grant. A fresh request without a token keeps the longer interaction
+  deadline for the system dialog. A timed-out attempt does not leave a portal
+  request behind for the next attempt to collide with.
+- An explicit request also ignores the stored token immediately when the last
+  successful capture was on a different monitor than the configured one. It
+  clears the grant and opens the dialog without waiting for the restore
+  deadline; the last successful output is remembered for the running instance
+  even after its stream ends.
 - If the token is rejected, `CaptureError::RestoreTokenRejected` tells the
   settings UI to clear the stale token and offer an explicit **Grant capture**
   action once. Do not retry the portal in a loop.
+- If the portal returns a stream whose mapping id names a different output than
+  the configured game monitor, `CaptureError::WrongOutput` stops the session,
+  clears the grant, and reports both monitor names. A missing or unknown
+  mapping falls back to size calibration.
 - `CaptureError::PermissionDenied` means the dialog was dismissed; capture
   stays stopped until the user asks again.
 
@@ -91,7 +110,9 @@ are connected.
 The saved region belongs to the active game profile; selecting another profile
 applies that profile's region immediately. `[capture] output` remains global.
 The portal chooses the captured monitor, so a game moved to another monitor
-needs a new grant even when a profile is configured.
+needs a new grant even when a profile is configured. Changing the explicit
+connector clears the old grant and stops the current stream; the next request
+opens the system dialog for the new monitor.
 
 The same fractions are applied to:
 
@@ -160,7 +181,8 @@ also works for the lifetime of one stream but is less safe across reconnects.
   translation generation, and reports `Error { stage: Capture }`.
 - The capture backend can be started again after `stop`. A reconnect creates a
   new portal session; the stored token usually suppresses the dialog, but the
-  portal may ask again after a revocation or identity change.
+  portal may ask again after a revocation or identity change. A monitor change
+  clears the token first, so the reconnect always asks for the new monitor.
 - `FrameSource::ended_reason()` carries a human-readable cause when known
   (`capture stream from HDMI-A-1 ended`, `capture stopped`, or a
   GStreamer/reader error). The captured output name comes from the portal
@@ -221,12 +243,14 @@ Unit and integration coverage:
 - `crates/overglot-capture/tests/crop.rs`: normalized crop, pixel order,
   invalid region.
 - `crates/overglot-capture/tests/mapping.rs`: 100/150/200% scale, mapping id,
-  ambiguity, unmatched output, resolution change.
+  ambiguity, unmatched output, resolution change, and configured-monitor
+  validation for matching, mismatched, missing, and unknown mappings.
 - `crates/overglot-capture/src/gst.rs`: mid-frame EOF, read errors, inherited
   fd.
 - `crates/overglot-capture/tests/process.rs`: real `gst-launch-1.0`
   `videotestsrc` delivery and stop.
 - `crates/overglot-capture/src/portal.rs`: start/stop, drop cleanup, reconnect,
-  spawn failure, end reasons, response-error mapping.
+  spawn failure, end reasons, response-error mapping, token deadlines, and
+  stale-grant timeout classification.
 - `crates/overglot-capture/tests/portal_live.rs`: ignored real-portal test;
   writes `/tmp/overglot-live-full.ppm` and `/tmp/overglot-live-crop.ppm`.

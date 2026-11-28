@@ -23,6 +23,10 @@ pub enum CaptureError {
     PermissionDenied(String),
     #[error("the stored capture token was rejected; grant capture again")]
     RestoreTokenRejected,
+    #[error("the stored capture grant did not restore in time; grant capture again")]
+    RestoreTimedOut,
+    #[error("the portal captured {captured} but the configured monitor is {expected}")]
+    WrongOutput { captured: String, expected: String },
     #[error("capture session ended: {0}")]
     Ended(String),
     #[error("capture backend failed: {0}")]

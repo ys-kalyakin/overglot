@@ -3,7 +3,9 @@
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Layout, RichText, ScrollArea, Stroke, Vec2,
 };
-use overglot_core::{AdvanceMode, OutputInfo, OverlayPlacement, PlaceholderMode, Rgba};
+use overglot_core::{
+    AdvanceMode, OutputInfo, OverlayPlacement, PlaceholderMode, Rgba, TextRevealMode,
+};
 
 use super::presets::{self, OverlayGroup, OverlayPreset};
 use super::{SettingsApp, theme};
@@ -305,7 +307,7 @@ impl SettingsApp {
                 ui,
                 "Поведение",
                 Some(
-                    "Ручной режим подходит для игр, которые ждут подтверждения. Режим сохраняется в активном профиле.",
+                    "Режим диалога и появление текста сохраняются в активном профиле. Минимальное время показа задаётся глобально.",
                 ),
             );
             self.draft.edit_if_changed(|config| {
@@ -322,6 +324,30 @@ impl SettingsApp {
                     config.dialogue.advance_mode = mode;
                     changed = true;
                 }
+                theme::help_text(
+                    ui,
+                    "Авто — игра листает реплики сама, вручную — ждёт игрока.",
+                );
+
+                ui.add_space(8.0);
+                ui.label(RichText::new("Появление текста").color(theme::MUTED));
+                let mut reveal = config.dialogue.text_reveal;
+                if theme::segmented(
+                    ui,
+                    &mut reveal,
+                    &[
+                        (TextRevealMode::Instant, "Сразу"),
+                        (TextRevealMode::Typewriter, "Печатается"),
+                    ],
+                ) {
+                    config.dialogue.text_reveal = reveal;
+                    changed = true;
+                }
+                theme::help_text(
+                    ui,
+                    "«Сразу» отключает ожидание стабилизации и дописывание для этого профиля. «Печатается» использует задержки из расширенных настроек; если OCR поймал фрагмент, возможен повторный перевод.",
+                );
+
                 let auto = min_visible_enabled(config.dialogue.advance_mode);
                 ui.add_enabled_ui(auto, |ui| {
                     changed |= theme::slider_row(

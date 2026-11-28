@@ -33,6 +33,40 @@ impl AdvanceMode {
     }
 }
 
+/// How the game reveals subtitle text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextRevealMode {
+    /// The game types the line out or reveals it in growing pieces.
+    #[default]
+    Typewriter,
+    /// The game shows the complete line at once.
+    Instant,
+}
+
+impl TextRevealMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Typewriter => "typewriter",
+            Self::Instant => "instant",
+        }
+    }
+
+    pub fn effective_settle_ms(self, configured_ms: u64) -> u64 {
+        match self {
+            Self::Typewriter => configured_ms,
+            Self::Instant => 0,
+        }
+    }
+
+    pub fn effective_growth_settle_ms(self, configured_ms: u64) -> u64 {
+        match self {
+            Self::Typewriter => configured_ms,
+            Self::Instant => 0,
+        }
+    }
+}
+
 /// What a slot shows while its translation is still pending.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -351,6 +385,18 @@ pub enum OverlayError {
     Render(String),
 }
 
+/// Asynchronous overlay activity reported after an update is accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayEvent {
+    /// A panel finished rendering into the surface.
+    Rendered { duration_ms: u64 },
+    /// One or more accepted panels were discarded before rendering because a
+    /// newer panel superseded them.
+    Superseded { count: u64 },
+    /// Rendering or committing a panel failed.
+    Failed(OverlayError),
+}
+
 /// A created overlay surface. `show` replaces the panel content without
 /// changing the surface geometry, `hide` removes it, and `destroy` releases
 /// the surface.
@@ -358,6 +404,13 @@ pub trait OverlayHandle: Send {
     fn show(&mut self, panel: &PanelContent) -> Result<(), OverlayError>;
     fn hide(&mut self) -> Result<(), OverlayError>;
     fn destroy(&mut self);
+
+    /// Drains one pending asynchronous event. Content updates are accepted
+    /// without waiting for rendering, so render results and failures arrive
+    /// here instead of through `show`.
+    fn poll_event(&mut self) -> Option<OverlayEvent> {
+        None
+    }
 }
 
 /// An overlay backend selected by the capability probe.
