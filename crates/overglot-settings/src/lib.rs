@@ -20,7 +20,8 @@ pub use config::{
 };
 pub use config::{chain_disable, chain_enable, chain_make_primary, chain_move};
 pub use control::{
-    ControlClient, ControlCommand, ControlConnection, ControlError, ControlReply, ControlServer,
+    CAPTURE_IO_TIMEOUT, CaptureReply, ControlClient, ControlCommand, ControlConnection,
+    ControlError, ControlReply, ControlServer,
 };
 pub use controller::{AUTO_SAVE_DELAY, SettingsController, SettingsDraft};
 pub use credentials::{

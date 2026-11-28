@@ -28,8 +28,8 @@ use overglot_overlay::{
     picker::{PickerOutcome, PickerSession},
 };
 use overglot_settings::{
-    ControlClient, ControlCommand, ControlError, ControlReply, ControlServer, SettingsController,
-    default_config_path, resolve_credential,
+    CAPTURE_IO_TIMEOUT, CaptureReply, ControlClient, ControlCommand, ControlError, ControlReply,
+    ControlServer, SettingsController, default_config_path, resolve_credential,
 };
 
 fn main() {
@@ -180,9 +180,22 @@ fn run_application() -> Result<(), Box<dyn Error>> {
 
 fn capture_command() -> Result<(), Box<dyn Error>> {
     let socket = control_socket_path();
-    ControlClient::send(&socket, ControlCommand::Capture)
-        .map_err(|error| format!("could not start capture: {error}"))?;
-    println!("capture start requested");
+    let reply =
+        ControlClient::send_with_timeout(&socket, ControlCommand::Capture, CAPTURE_IO_TIMEOUT)
+            .map_err(|error| format!("could not start capture: {error}"))?;
+    match reply {
+        ControlReply::Capture(CaptureReply::Started) => println!("capture start requested"),
+        ControlReply::Capture(CaptureReply::StartedWithToken) => {
+            println!("capture restore requested")
+        }
+        ControlReply::Capture(CaptureReply::AlreadyActive) => {
+            println!("capture is already active on the configured monitor")
+        }
+        ControlReply::Capture(CaptureReply::Error(error)) | ControlReply::Error(error) => {
+            return Err(format!("could not start capture: {error}").into());
+        }
+        other => return Err(format!("unexpected capture reply: {other:?}").into()),
+    }
     Ok(())
 }
 
@@ -214,6 +227,7 @@ fn profile_command(name: &str) -> Result<(), Box<dyn Error>> {
         }
         Ok(ControlReply::Error(error)) => Err(format!("could not select profile: {error}").into()),
         Ok(ControlReply::Status(_)) => Err("unexpected status reply from overglot".into()),
+        Ok(ControlReply::Capture(_)) => Err("unexpected capture reply from overglot".into()),
         Err(error) => Err(format!("overglot is not running: {error}").into()),
     }
 }
@@ -268,7 +282,7 @@ fn launch_command(args: &[String]) -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
-            ControlReply::Status(_) => {
+            ControlReply::Status(_) | ControlReply::Capture(_) => {
                 return Err("unexpected status reply from overglot".into());
             }
         }

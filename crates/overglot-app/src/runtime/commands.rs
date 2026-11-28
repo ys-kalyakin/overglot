@@ -9,7 +9,9 @@ use std::{
 };
 
 use overglot_core::{CaptureError, OcrError};
-use overglot_settings::{ControlCommand, ControlError, ControlReply, ControlServer};
+use overglot_settings::{
+    CAPTURE_IO_TIMEOUT, ControlCommand, ControlError, ControlReply, ControlServer,
+};
 use tracing::warn;
 
 use super::capture::StartedCapture;
@@ -78,6 +80,30 @@ impl super::Runtime {
                                                 "the runtime did not apply the profile".into(),
                                             ),
                                         )
+                                    } else {
+                                        ControlReply::Error("runtime stopped".into())
+                                    };
+                                    let _ = connection.reply(&reply);
+                                }
+                                Ok(ControlCommand::Capture) => {
+                                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                                    let sent = commands
+                                        .send(RuntimeCommand::ControlSync(
+                                            ControlCommand::Capture,
+                                            reply_tx,
+                                        ))
+                                        .is_ok();
+                                    let reply = if sent {
+                                        reply_rx
+                                            .recv_timeout(CAPTURE_IO_TIMEOUT)
+                                            .unwrap_or_else(|_| {
+                                                ControlReply::Capture(
+                                                    overglot_settings::CaptureReply::Error(
+                                                        "the runtime did not answer the capture request"
+                                                            .into(),
+                                                    ),
+                                                )
+                                            })
                                     } else {
                                         ControlReply::Error("runtime stopped".into())
                                     };

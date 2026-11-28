@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use overglot_capture::mapping::GeometryMapping;
+use overglot_capture::{mapping::GeometryMapping, portal::CaptureCancel};
 use overglot_core::{
     CaptureBackend, CaptureInfo, FrameSource, OverlayBackend, OverlayHandle, PanelContent,
     RedactionRegistry,
@@ -64,14 +64,24 @@ pub struct Runtime {
     capture_backend: Option<Box<dyn CaptureBackend>>,
     capture: Option<Box<dyn FrameSource>>,
     capture_info: Option<CaptureInfo>,
+    /// The output reported by the portal, or the requested output when the
+    /// portal omitted a mapping. This is the observed identity of the session.
     capture_output: Option<String>,
+    /// The connector requested when the active attempt started.
+    capture_requested_output: Option<String>,
     last_capture_output: Option<String>,
     mapping: Option<GeometryMapping>,
     capture_starting: bool,
+    capture_cancel: Option<CaptureCancel>,
+    capture_attempt_started_at: Option<Instant>,
+    capture_connected_at: Option<Instant>,
+    capture_last_frame_at: Option<Instant>,
     capture_generation: u64,
     capture_failed: bool,
     capture_used_token: bool,
     capture_frames_seen: u64,
+    #[cfg(test)]
+    capture_starter: Option<capture::TestCaptureStarter>,
     /// Earliest time the capture poll may forward the next frame to the
     /// pipeline; the static-content idle mode stretches this interval.
     next_sample_due_ms: u64,
@@ -148,13 +158,20 @@ impl Runtime {
             capture: None,
             capture_info: None,
             capture_output: None,
+            capture_requested_output: None,
             last_capture_output: None,
             mapping: None,
             capture_starting: false,
+            capture_cancel: None,
+            capture_attempt_started_at: None,
+            capture_connected_at: None,
+            capture_last_frame_at: None,
             capture_generation: 0,
             capture_failed: false,
             capture_used_token: false,
             capture_frames_seen: 0,
+            #[cfg(test)]
+            capture_starter: None,
             next_sample_due_ms: 0,
             calibration_error: None,
             ocr: None,
@@ -204,6 +221,7 @@ impl Runtime {
             }
             self.poll_services();
             self.poll_capture();
+            self.check_capture_liveness();
             self.poll_picker();
             self.tick();
             self.periodic_setup();
@@ -262,7 +280,9 @@ impl Runtime {
         match command {
             ControlCommand::OpenSettings => self.open_settings(),
             ControlCommand::SettingsChanged => self.on_settings_changed(),
-            ControlCommand::Capture => self.request_capture(),
+            ControlCommand::Capture => {
+                let _ = self.request_capture();
+            }
             ControlCommand::Pause => self.pause(),
             ControlCommand::Resume => self.resume(),
             ControlCommand::PickRegion => self.start_picker(),
@@ -282,6 +302,7 @@ impl Runtime {
                 Ok(()) => ControlReply::Ok,
                 Err(error) => ControlReply::Error(error),
             },
+            ControlCommand::Capture => ControlReply::Capture(self.request_capture()),
             other => {
                 self.handle_control(other);
                 ControlReply::Ok
@@ -332,6 +353,12 @@ impl Runtime {
                 self.status = TrayStatus::from(&pipeline.state());
             }
         } else {
+            // There is no pipeline to resume yet (setup is incomplete, a
+            // service is loading, or capture is restarting). Clear the paused
+            // status before trying to become ready; otherwise the settings
+            // window keeps deriving "paused" from this stale label and the
+            // resume action never returns to Pause.
+            self.status = TrayStatus::Idle;
             self.ensure_ready();
         }
         info!("pipeline resumed");
@@ -761,6 +788,12 @@ impl Runtime {
         self.capture = None;
         self.capture_info = None;
         self.capture_output = None;
+        self.capture_requested_output = None;
+        self.capture_cancel = None;
+        self.capture_starting = false;
+        self.capture_attempt_started_at = None;
+        self.capture_connected_at = None;
+        self.capture_last_frame_at = None;
         self.ocr = None;
         self.translation = None;
         self.control_shutdown.store(true, Ordering::SeqCst);
@@ -778,10 +811,11 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use overglot_core::{Region, TextRevealMode, TranslationStyle};
-    use overglot_settings::{ControlCommand, ControlReply, DEFAULT_PROFILE_SLUG};
+    use overglot_settings::{
+        CaptureReply, ControlCommand, ControlReply, DEFAULT_PROFILE_SLUG, SettingsController,
+    };
 
-    use crate::runtime::test_support::test_runtime;
-    use overglot_settings::SettingsController;
+    use crate::runtime::test_support::{set_capture, test_runtime};
 
     #[test]
     fn applying_a_profile_switches_the_active_profile_and_reports_errors() {
@@ -806,6 +840,35 @@ mod tests {
             runtime.handle_control_sync(ControlCommand::Profile("missing".into())),
             ControlReply::Error(_)
         ));
+    }
+
+    #[test]
+    fn a_synchronous_capture_request_reports_the_runtime_outcome() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        set_capture(&mut runtime, "DP-1");
+        runtime.capture_connected_at = Some(std::time::Instant::now());
+        runtime.capture_last_frame_at = Some(std::time::Instant::now());
+
+        assert_eq!(
+            runtime.handle_control_sync(ControlCommand::Capture),
+            ControlReply::Capture(CaptureReply::AlreadyActive)
+        );
+    }
+
+    #[test]
+    fn resume_clears_a_paused_status_when_the_pipeline_is_not_running() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.pause();
+        assert_eq!(runtime.status.label(), "Paused");
+
+        runtime.resume();
+
+        assert!(!runtime.paused.load(std::sync::atomic::Ordering::SeqCst));
+        assert_ne!(
+            runtime.status.label(),
+            "Paused",
+            "the settings UI derives the paused button from this status"
+        );
     }
 
     #[test]

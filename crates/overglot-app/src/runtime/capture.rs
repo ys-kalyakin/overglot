@@ -1,15 +1,20 @@
-use std::{sync::atomic::Ordering, thread};
+use std::{
+    sync::atomic::Ordering,
+    thread,
+    time::{Duration, Instant},
+};
 
 use overglot_capture::{
     crop::crop_region,
     mapping::{GeometryMapping, calibrate, validate_configured_output},
-    portal::PortalBackend,
+    portal::{CaptureCancel, PortalBackend, start_deadline},
 };
 use overglot_core::{CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, FrameSource};
 use overglot_overlay::{
     output::query_outputs,
     picker::{PickerOutcome, PickerSession},
 };
+use overglot_settings::CaptureReply;
 use tracing::{info, warn};
 
 use super::Runtime;
@@ -32,32 +37,69 @@ pub(super) struct StartedCapture {
     requested_output: Option<String>,
 }
 
+/// Test hook that replaces the real portal thread so request-decision tests
+/// never open a system dialog.
+#[cfg(test)]
+pub(super) type TestCaptureStarter = Box<
+    dyn Fn(
+            CaptureRequest,
+            CaptureCancel,
+            Option<String>,
+            u64,
+            std::sync::mpsc::Sender<RuntimeCommand>,
+        ) -> Result<(), String>
+        + Send,
+>;
+
+/// A capture start that has produced no first frame is stale after this.
+const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(10);
+/// A session that delivers no frames for this long is stale even without EOS.
+const STALL_DEADLINE: Duration = Duration::from_secs(10);
+/// Extra slack beyond the portal's own start deadline before the runtime
+/// watchdog cancels a lost attempt.
+const START_WATCHDOG_GRACE: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CaptureSnapshot {
+    configured_output: Option<String>,
+    observed_output: Option<String>,
+    starting: bool,
+    source_present: bool,
+    source_ended: bool,
+    last_frame_age: Option<Duration>,
+    token_present: bool,
+    token_matches_target: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CapturePlan {
-    Starting,
+    ReplaceStart,
+    ReplaceSession,
     AlreadyActive,
     StartWithToken,
     StartFresh,
 }
 
-fn capture_plan(
-    configured_output: Option<&str>,
-    active_output: Option<&str>,
-    capture_starting: bool,
-    capture_present: bool,
-    has_token: bool,
-) -> CapturePlan {
-    if capture_starting {
-        return CapturePlan::Starting;
+fn capture_plan(snapshot: &CaptureSnapshot) -> CapturePlan {
+    if snapshot.starting {
+        return CapturePlan::ReplaceStart;
     }
-    if capture_present {
-        return if configured_output.is_none() || configured_output == active_output {
+    if snapshot.source_present {
+        if snapshot.source_ended {
+            return CapturePlan::ReplaceSession;
+        }
+        let output_matches = snapshot.configured_output.is_none()
+            || snapshot.observed_output == snapshot.configured_output;
+        let recently_active = snapshot
+            .last_frame_age
+            .is_some_and(|age| age < STALL_DEADLINE);
+        return if output_matches && recently_active {
             CapturePlan::AlreadyActive
         } else {
-            CapturePlan::StartFresh
+            CapturePlan::ReplaceSession
         };
     }
-    if has_token {
+    if snapshot.token_present && snapshot.token_matches_target {
         CapturePlan::StartWithToken
     } else {
         CapturePlan::StartFresh
@@ -98,73 +140,124 @@ fn token_target_mismatch(configured_output: Option<&str>, last_captured: Option<
     )
 }
 
+fn observed_output(info: &CaptureInfo, requested_output: Option<&str>) -> Option<String> {
+    info.mapping()
+        .map(str::to_owned)
+        .or_else(|| requested_output.map(str::to_owned))
+}
+
 impl Runtime {
     pub(super) fn start_capture(&mut self) {
-        let config = self.controller.config().clone();
-        let plan = capture_plan(
-            config.capture.output.as_deref(),
-            self.active_capture_output().as_deref(),
-            self.capture_starting,
-            self.capture.is_some(),
-            config.capture.restore_token.is_some(),
-        );
+        if self.capture_starting || self.capture.is_some() {
+            return;
+        }
+        let snapshot = self.capture_snapshot();
+        let plan = capture_plan(&snapshot);
         match plan {
-            CapturePlan::StartWithToken => self.begin_capture(true),
-            CapturePlan::StartFresh => self.begin_capture(false),
-            CapturePlan::Starting | CapturePlan::AlreadyActive => {}
+            CapturePlan::StartWithToken => {
+                let _ = self.begin_capture(true);
+            }
+            CapturePlan::StartFresh => {
+                if snapshot.token_present {
+                    self.discard_capture_grant();
+                }
+                let _ = self.begin_capture(false);
+            }
+            CapturePlan::ReplaceStart
+            | CapturePlan::ReplaceSession
+            | CapturePlan::AlreadyActive => {}
         }
     }
 
-    pub(super) fn request_capture(&mut self) {
+    /// Handles an explicit user request. Unlike the automatic start path, a
+    /// request always resolves to a new attempt, an authoritative already
+    /// active result, or a specific error.
+    pub(super) fn request_capture(&mut self) -> CaptureReply {
         self.capture_failed = false;
-        let config = self.controller.config().clone();
-        let active = self.active_capture_output();
-        let has_token = config.capture.restore_token.is_some();
-        let use_token = has_token
-            && !token_target_mismatch(
-                config.capture.output.as_deref(),
-                self.last_capture_output.as_deref(),
-            );
-        match capture_plan(
-            config.capture.output.as_deref(),
-            active.as_deref(),
-            self.capture_starting,
-            self.capture.is_some(),
-            use_token,
-        ) {
-            CapturePlan::Starting => {
-                self.status = TrayStatus::StartingCapture;
+        let snapshot = self.capture_snapshot();
+        let plan = capture_plan(&snapshot);
+        info!(?snapshot, ?plan, "capture request decision");
+
+        match plan {
+            CapturePlan::ReplaceStart => {
+                info!("replacing a pending capture start");
+                self.stop_capture_session();
+                self.discard_capture_grant();
+                self.finish_capture_request(false)
+            }
+            CapturePlan::ReplaceSession => {
+                let name = snapshot
+                    .observed_output
+                    .as_deref()
+                    .unwrap_or("the previous monitor");
+                info!("replacing the capture session on {name}");
+                self.stop_capture_session();
+                self.discard_capture_grant();
+                self.finish_capture_request(false)
             }
             CapturePlan::AlreadyActive => {
-                let name = active.as_deref().unwrap_or("the current monitor");
+                let name = snapshot
+                    .observed_output
+                    .as_deref()
+                    .unwrap_or("the current monitor");
                 self.status = TrayStatus::Capturing;
                 info!("capture is already active on {name}");
+                CaptureReply::AlreadyActive
             }
+            CapturePlan::StartWithToken => self.finish_capture_request(true),
             CapturePlan::StartFresh => {
-                if self.capture.is_some() || self.capture_starting || has_token {
-                    // A token or an active session belongs to the previous
-                    // monitor and must not be reused for the new target.
-                    self.stop_capture_session();
-                    self.clear_capture_grant("Game monitor changed: grant capture again");
+                if snapshot.token_present {
+                    self.discard_capture_grant();
                 }
-                self.begin_capture(false);
+                self.finish_capture_request(false)
             }
-            CapturePlan::StartWithToken => self.begin_capture(true),
+        }
+    }
+
+    fn finish_capture_request(&mut self, use_token: bool) -> CaptureReply {
+        match self.begin_capture(use_token) {
+            Ok(()) if use_token => CaptureReply::StartedWithToken,
+            Ok(()) => CaptureReply::Started,
+            Err(error) => {
+                self.set_error(error.clone());
+                CaptureReply::Error(error)
+            }
         }
     }
 
     pub(super) fn active_capture_output(&self) -> Option<String> {
-        self.capture_output.clone().or_else(|| {
-            self.capture_info
-                .as_ref()
-                .and_then(CaptureInfo::mapping)
-                .map(str::to_owned)
-        })
+        self.capture_info
+            .as_ref()
+            .and_then(CaptureInfo::mapping)
+            .map(str::to_owned)
+            .or_else(|| self.capture_output.clone())
     }
 
-    fn begin_capture(&mut self, use_token: bool) {
+    fn capture_snapshot(&self) -> CaptureSnapshot {
+        let config = self.controller.config();
+        let token_present = config.capture.restore_token.is_some();
+        CaptureSnapshot {
+            configured_output: config.capture.output.clone(),
+            observed_output: self.active_capture_output(),
+            starting: self.capture_starting,
+            source_present: self.capture.is_some(),
+            source_ended: self
+                .capture
+                .as_ref()
+                .is_some_and(|source| source.is_ended()),
+            last_frame_age: self.capture_last_frame_at.map(|instant| instant.elapsed()),
+            token_present,
+            token_matches_target: token_present
+                && !token_target_mismatch(
+                    config.capture.output.as_deref(),
+                    self.last_capture_output.as_deref(),
+                ),
+        }
+    }
+
+    fn begin_capture(&mut self, use_token: bool) -> Result<(), String> {
         if self.capture_starting {
-            return;
+            return Err("capture is already starting".into());
         }
         let config = self.controller.config().clone();
         let used_token = use_token && config.capture.restore_token.is_some();
@@ -177,30 +270,63 @@ impl Runtime {
                     .map(overglot_core::SecretString::expose)
             })
             .flatten();
-        let Ok(request) = build_capture_request(
+        let request = build_capture_request(
             config.capture.fps,
             config.region,
             config.capture.output.as_deref(),
             token,
-        ) else {
-            self.set_error("capture settings are invalid");
-            return;
-        };
+        )
+        .map_err(|error| format!("capture settings are invalid: {error}"))?;
         let requested_output = config.capture.output.clone();
+        let cancel = CaptureCancel::new();
         self.capture_generation = self.capture_generation.wrapping_add(1);
         let generation = self.capture_generation;
         self.capture_used_token = used_token;
         self.capture_frames_seen = 0;
-        let commands = self.commands.clone();
+        self.capture_connected_at = None;
+        self.capture_last_frame_at = None;
+        self.capture_cancel = Some(cancel.clone());
+        self.capture_attempt_started_at = Some(Instant::now());
         self.capture_starting = true;
         self.status = TrayStatus::StartingCapture;
         info!("starting portal capture");
+        #[cfg(test)]
+        let spawned = match self.capture_starter.take() {
+            Some(starter) => starter(
+                request,
+                cancel,
+                requested_output,
+                generation,
+                self.commands.clone(),
+            ),
+            None => self.spawn_capture_start(request, cancel, requested_output, generation),
+        };
+        #[cfg(not(test))]
+        let spawned = self.spawn_capture_start(request, cancel, requested_output, generation);
+        if let Err(error) = spawned {
+            self.capture_starting = false;
+            self.capture_cancel = None;
+            self.capture_attempt_started_at = None;
+            self.capture_failed = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn spawn_capture_start(
+        &self,
+        request: CaptureRequest,
+        cancel: CaptureCancel,
+        requested_output: Option<String>,
+        generation: u64,
+    ) -> Result<(), String> {
+        let commands = self.commands.clone();
         thread::Builder::new()
             .name("overglot-capture-start".into())
             .spawn(move || {
                 let result = (|| -> Result<StartedCapture, CaptureError> {
-                    let mut backend: Box<dyn CaptureBackend> = Box::new(PortalBackend::new());
-                    let source = backend.start(request)?;
+                    let mut backend = PortalBackend::new();
+                    let source = backend.start_cancellable(request, cancel)?;
                     let info = source.info().clone();
                     let (mapping, calibration) = match query_outputs() {
                         Ok(outputs) => {
@@ -217,7 +343,7 @@ impl Runtime {
                         Err(error) => (None, Some(error.to_string())),
                     };
                     Ok(StartedCapture {
-                        backend,
+                        backend: Box::new(backend),
                         info,
                         source,
                         mapping,
@@ -227,7 +353,8 @@ impl Runtime {
                 })();
                 let _ = commands.send(RuntimeCommand::CaptureStarted { generation, result });
             })
-            .expect("spawn capture starter");
+            .map(|_| ())
+            .map_err(|error| format!("could not start the capture thread: {error}"))
     }
 
     pub(super) fn on_capture_started(
@@ -240,6 +367,8 @@ impl Runtime {
             return;
         }
         self.capture_starting = false;
+        self.capture_cancel = None;
+        self.capture_attempt_started_at = None;
         match result {
             Ok(started) => {
                 self.capture_granted.store(true, Ordering::SeqCst);
@@ -253,18 +382,19 @@ impl Runtime {
                     started.info.stream_height(),
                     started.info.mapping()
                 );
-                self.last_capture_output = started
-                    .info
-                    .mapping()
-                    .map(str::to_owned)
-                    .or_else(|| started.requested_output.clone());
+                let observed_output =
+                    observed_output(&started.info, started.requested_output.as_deref());
+                self.last_capture_output = observed_output.clone();
                 self.capture_info = Some(started.info);
-                self.capture_output = started.requested_output;
+                self.capture_output = observed_output;
+                self.capture_requested_output = started.requested_output;
                 self.capture_backend = Some(started.backend);
                 self.capture = Some(started.source);
                 self.mapping = started.mapping;
                 self.calibration_error = started.calibration;
                 self.capture_frames_seen = 0;
+                self.capture_connected_at = Some(Instant::now());
+                self.capture_last_frame_at = None;
                 if let Some(error) = &self.calibration_error {
                     self.set_error(format!("overlay calibration failed: {error}"));
                 } else {
@@ -276,6 +406,10 @@ impl Runtime {
                 self.capture_failed = true;
                 self.capture_used_token = false;
                 self.capture_frames_seen = 0;
+                self.capture_connected_at = None;
+                self.capture_last_frame_at = None;
+                self.capture_output = None;
+                self.capture_requested_output = None;
                 match error {
                     CaptureError::RestoreTokenRejected => self.clear_capture_grant(
                         "The stored capture permission was rejected; grant capture again",
@@ -291,6 +425,10 @@ impl Runtime {
                     CaptureError::PermissionDenied(message) => {
                         self.set_error(format!("Capture permission was denied: {message}"));
                     }
+                    CaptureError::Cancelled => {
+                        self.discard_capture_grant();
+                        self.set_error("Capture start was cancelled; grant capture again");
+                    }
                     other => self.set_error(format!("Capture failed: {other}")),
                 }
             }
@@ -298,17 +436,21 @@ impl Runtime {
     }
 
     pub(super) fn stop_capture_session(&mut self) {
-        // Invalidate a start that may still be in flight.
+        // Cancel an attempt that may still be in flight and invalidate any
+        // result it may send after this point.
+        self.cancel_capture_start();
         self.capture_generation = self.capture_generation.wrapping_add(1);
-        self.capture_starting = false;
         self.capture_backend = None;
         self.capture = None;
         self.capture_info = None;
         self.capture_output = None;
+        self.capture_requested_output = None;
         self.mapping = None;
         self.calibration_error = None;
         self.capture_used_token = false;
         self.capture_frames_seen = 0;
+        self.capture_connected_at = None;
+        self.capture_last_frame_at = None;
         if self.pipeline_active {
             self.handle_pipeline(PipelineEvent::SourceEnded {
                 now_ms: self.now_ms(),
@@ -318,12 +460,72 @@ impl Runtime {
         self.destroy_overlay();
     }
 
-    fn clear_capture_grant(&mut self, message: impl Into<String>) {
+    fn cancel_capture_start(&mut self) -> bool {
+        let had_attempt = self.capture_starting || self.capture_cancel.is_some();
+        if let Some(cancel) = self.capture_cancel.take() {
+            cancel.cancel();
+        }
+        self.capture_starting = false;
+        self.capture_attempt_started_at = None;
+        if had_attempt {
+            self.capture_generation = self.capture_generation.wrapping_add(1);
+        }
+        had_attempt
+    }
+
+    fn discard_capture_grant(&mut self) {
         self.capture_granted.store(false, Ordering::SeqCst);
-        if let Err(error) = self.controller.clear_restore_token() {
+        if self.controller.config().capture.restore_token.is_some()
+            && let Err(error) = self.controller.clear_restore_token()
+        {
             warn!("could not clear the capture grant: {error}");
         }
+    }
+
+    fn clear_capture_grant(&mut self, message: impl Into<String>) {
+        self.discard_capture_grant();
         self.set_error(message);
+    }
+
+    pub(super) fn check_capture_liveness(&mut self) {
+        if self.capture_starting {
+            let deadline = start_deadline(self.capture_used_token) + START_WATCHDOG_GRACE;
+            if self
+                .capture_attempt_started_at
+                .is_some_and(|started| started.elapsed() >= deadline)
+            {
+                warn!("capture start exceeded the watchdog deadline");
+                self.stop_capture_session();
+                self.capture_failed = true;
+                self.clear_capture_grant("Capture start did not finish; grant capture again");
+            }
+            return;
+        }
+        if self.capture.is_none()
+            || self
+                .capture
+                .as_ref()
+                .is_some_and(|source| source.is_ended())
+        {
+            return;
+        }
+        let now = Instant::now();
+        let stale = match (self.capture_last_frame_at, self.capture_connected_at) {
+            (Some(last), _) => now.duration_since(last) >= STALL_DEADLINE,
+            (None, Some(connected)) => now.duration_since(connected) >= FIRST_FRAME_DEADLINE,
+            (None, None) => false,
+        };
+        if stale {
+            let output = self
+                .active_capture_output()
+                .unwrap_or_else(|| "the selected monitor".into());
+            warn!(%output, "capture session stopped delivering frames");
+            self.stop_capture_session();
+            self.capture_failed = true;
+            self.clear_capture_grant(format!(
+                "Capture stream from {output} stopped delivering frames; grant capture again"
+            ));
+        }
     }
 
     pub(super) fn reset_capture_for_target_change(&mut self) {
@@ -406,6 +608,7 @@ impl Runtime {
             }
         }
         if let Some(frame) = latest {
+            self.capture_last_frame_at = Some(Instant::now());
             self.capture_frames_seen = self.capture_frames_seen.saturating_add(1);
             if forwarding {
                 let interval = self
@@ -435,8 +638,11 @@ impl Runtime {
             self.capture = None;
             self.capture_info = None;
             self.capture_output = None;
+            self.capture_requested_output = None;
             self.mapping = None;
             self.capture_failed = true;
+            self.capture_connected_at = None;
+            self.capture_last_frame_at = None;
             if self.pipeline_active {
                 self.handle_pipeline(PipelineEvent::SourceEnded {
                     now_ms: self.now_ms(),
@@ -448,10 +654,7 @@ impl Runtime {
                 // KWin can accept a restore token but fail to recreate the
                 // PipeWire stream. Drop the dead token so the next attempt
                 // opens a fresh permission dialog instead of hanging on it.
-                self.capture_granted.store(false, Ordering::SeqCst);
-                if let Err(error) = self.controller.clear_restore_token() {
-                    warn!("could not clear the stale capture token: {error}");
-                }
+                self.discard_capture_grant();
                 self.set_error(format!(
                     "{reason}; the stored capture permission did not restore the stream, grant capture again"
                 ));
@@ -565,7 +768,11 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, time::Duration};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, atomic::AtomicUsize},
+        time::Duration,
+    };
 
     use overglot_core::{CaptureError, Frame, Region, SecretString};
     use overglot_overlay::picker::PickerError;
@@ -688,32 +895,378 @@ mod tests {
         assert!(capture_target_changed(None, Some("HDMI-A-1"), Some("DP-1")));
     }
 
+    fn snapshot(
+        configured: Option<&str>,
+        observed: Option<&str>,
+        source_present: bool,
+        token_present: bool,
+        token_matches: bool,
+    ) -> CaptureSnapshot {
+        CaptureSnapshot {
+            configured_output: configured.map(str::to_owned),
+            observed_output: observed.map(str::to_owned),
+            starting: false,
+            source_present,
+            source_ended: false,
+            last_frame_age: source_present.then_some(Duration::ZERO),
+            token_present,
+            token_matches_target: token_matches,
+        }
+    }
+
     #[test]
-    fn capture_plan_keeps_same_targets_and_forces_a_fresh_grant_for_changes() {
+    fn capture_plan_only_keeps_a_healthy_session_for_the_configured_target() {
         assert_eq!(
-            capture_plan(Some("HDMI-A-1"), Some("HDMI-A-1"), false, true, true),
+            capture_plan(&snapshot(
+                Some("HDMI-A-1"),
+                Some("HDMI-A-1"),
+                true,
+                true,
+                true
+            )),
             CapturePlan::AlreadyActive
         );
         assert_eq!(
-            capture_plan(Some("HDMI-A-1"), Some("DP-1"), false, true, true),
-            CapturePlan::StartFresh
-        );
-        assert_eq!(
-            capture_plan(None, Some("DP-1"), false, true, true),
+            capture_plan(&snapshot(None, Some("DP-1"), true, true, true)),
             CapturePlan::AlreadyActive
         );
         assert_eq!(
-            capture_plan(Some("HDMI-A-1"), None, false, false, true),
+            capture_plan(&snapshot(Some("HDMI-A-1"), Some("DP-1"), true, true, true)),
+            CapturePlan::ReplaceSession
+        );
+
+        let mut ended = snapshot(Some("HDMI-A-1"), Some("HDMI-A-1"), true, true, true);
+        ended.source_ended = true;
+        assert_eq!(capture_plan(&ended), CapturePlan::ReplaceSession);
+
+        let mut silent = snapshot(Some("HDMI-A-1"), Some("HDMI-A-1"), true, true, true);
+        silent.last_frame_age = Some(STALL_DEADLINE);
+        assert_eq!(capture_plan(&silent), CapturePlan::ReplaceSession);
+
+        let mut first_frame_missing =
+            snapshot(Some("HDMI-A-1"), Some("HDMI-A-1"), true, true, true);
+        first_frame_missing.last_frame_age = None;
+        assert_eq!(
+            capture_plan(&first_frame_missing),
+            CapturePlan::ReplaceSession
+        );
+    }
+
+    #[test]
+    fn capture_plan_replaces_a_start_and_chooses_token_or_fresh_start() {
+        let mut starting = snapshot(Some("HDMI-A-1"), None, false, false, false);
+        starting.starting = true;
+        assert_eq!(capture_plan(&starting), CapturePlan::ReplaceStart);
+
+        assert_eq!(
+            capture_plan(&snapshot(Some("HDMI-A-1"), None, false, true, true)),
             CapturePlan::StartWithToken
         );
         assert_eq!(
-            capture_plan(Some("HDMI-A-1"), None, false, false, false),
+            capture_plan(&snapshot(Some("HDMI-A-1"), None, false, true, false)),
             CapturePlan::StartFresh
         );
         assert_eq!(
-            capture_plan(Some("HDMI-A-1"), None, true, false, false),
-            CapturePlan::Starting
+            capture_plan(&snapshot(Some("HDMI-A-1"), None, false, false, false)),
+            CapturePlan::StartFresh
         );
+    }
+
+    fn recording_starter(starts: Arc<AtomicUsize>) -> TestCaptureStarter {
+        Box::new(move |_request, _cancel, _output, _generation, _commands| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn failing_starter(starts: Arc<AtomicUsize>) -> TestCaptureStarter {
+        Box::new(move |_request, _cancel, _output, _generation, _commands| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            Err("portal unavailable".into())
+        })
+    }
+
+    #[test]
+    fn a_request_from_a_healthy_session_reports_already_active() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_capture(&mut runtime, "DP-1");
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_connected_at = Some(Instant::now());
+        runtime.capture_last_frame_at = Some(Instant::now());
+        let starts = Arc::new(AtomicUsize::new(0));
+        runtime.capture_starter = Some(recording_starter(starts.clone()));
+
+        let reply = runtime.request_capture();
+
+        assert_eq!(reply, CaptureReply::AlreadyActive);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(runtime.capture.is_some());
+        assert!(runtime.controller.config().capture.restore_token.is_some());
+    }
+
+    #[test]
+    fn a_request_while_a_start_is_pending_cancels_and_replaces_it() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_grant(&mut runtime, "old-token");
+        let old_cancel = CaptureCancel::new();
+        runtime.capture_starting = true;
+        runtime.capture_cancel = Some(old_cancel.clone());
+        runtime.capture_attempt_started_at = Some(Instant::now());
+        let starts = Arc::new(AtomicUsize::new(0));
+        runtime.capture_starter = Some(recording_starter(starts.clone()));
+
+        let reply = runtime.request_capture();
+
+        assert_eq!(reply, CaptureReply::Started);
+        assert!(old_cancel.is_cancelled());
+        assert!(runtime.capture_starting);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(!runtime.capture_used_token);
+        assert!(runtime.controller.config().capture.restore_token.is_none());
+        runtime.stop_capture_session();
+    }
+
+    #[test]
+    fn a_request_while_a_session_is_silent_stops_it_and_starts_fresh() {
+        let (mut runtime, _shown, hides) = crate::runtime::test_support::test_runtime();
+        set_capture(&mut runtime, "DP-1");
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_connected_at = Some(Instant::now() - Duration::from_secs(20));
+        runtime.capture_last_frame_at =
+            Some(Instant::now() - STALL_DEADLINE - Duration::from_secs(1));
+        let starts = Arc::new(AtomicUsize::new(0));
+        runtime.capture_starter = Some(recording_starter(starts.clone()));
+
+        let reply = runtime.request_capture();
+
+        assert_eq!(reply, CaptureReply::Started);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(runtime.capture.is_none());
+        assert!(runtime.capture_starting);
+        assert!(runtime.controller.config().capture.restore_token.is_none());
+        assert!(!runtime.capture_granted.load(Ordering::SeqCst));
+        assert!(*hides.lock().unwrap() >= 1);
+        runtime.stop_capture_session();
+    }
+
+    #[test]
+    fn a_request_with_a_matching_token_reports_started_with_token() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_grant(&mut runtime, "old-token");
+        let starts = Arc::new(AtomicUsize::new(0));
+        runtime.capture_starter = Some(recording_starter(starts.clone()));
+
+        let reply = runtime.request_capture();
+
+        assert_eq!(reply, CaptureReply::StartedWithToken);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(runtime.capture_used_token);
+        runtime.stop_capture_session();
+    }
+
+    #[test]
+    fn a_request_without_a_token_starts_fresh() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        let starts = Arc::new(AtomicUsize::new(0));
+        runtime.capture_starter = Some(recording_starter(starts.clone()));
+
+        let reply = runtime.request_capture();
+
+        assert_eq!(reply, CaptureReply::Started);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(!runtime.capture_used_token);
+        runtime.stop_capture_session();
+    }
+
+    #[test]
+    fn a_request_that_cannot_start_returns_a_specific_error() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        let starts = Arc::new(AtomicUsize::new(0));
+        runtime.capture_starter = Some(failing_starter(starts.clone()));
+
+        let reply = runtime.request_capture();
+
+        assert_eq!(reply, CaptureReply::Error("portal unavailable".into()));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(!runtime.capture_starting);
+        assert!(runtime.status.label().contains("portal unavailable"));
+    }
+
+    #[test]
+    fn a_stale_token_for_another_monitor_forces_a_fresh_start() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime
+            .controller
+            .update(|config| config.capture.output = Some("HDMI-A-1".into()))
+            .unwrap();
+        set_grant(&mut runtime, "old-token");
+        runtime.last_capture_output = Some("DP-1".into());
+        let starts = Arc::new(AtomicUsize::new(0));
+        runtime.capture_starter = Some(recording_starter(starts.clone()));
+
+        let snapshot = runtime.capture_snapshot();
+        assert!(!snapshot.token_matches_target);
+        assert_eq!(capture_plan(&snapshot), CapturePlan::StartFresh);
+
+        let reply = runtime.request_capture();
+
+        assert_eq!(reply, CaptureReply::Started);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(runtime.controller.config().capture.restore_token.is_none());
+        runtime.stop_capture_session();
+    }
+
+    #[test]
+    fn frames_refresh_liveness_even_when_forwarding_is_paused() {
+        let mut runtime = queued_runtime(false, 300);
+        runtime.capture = Some(Box::new(queued_capture(1)));
+        runtime.capture_connected_at = Some(Instant::now());
+        runtime.paused.store(true, Ordering::SeqCst);
+        assert!(runtime.capture_last_frame_at.is_none());
+
+        runtime.poll_capture();
+
+        assert!(runtime.capture_last_frame_at.is_some());
+        assert_eq!(runtime.capture_frames_seen, 1);
+    }
+
+    #[test]
+    fn a_first_frame_timeout_stops_the_session_and_clears_the_grant() {
+        let (mut runtime, _shown, hides) = crate::runtime::test_support::test_runtime();
+        set_capture(&mut runtime, "DP-1");
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_connected_at =
+            Some(Instant::now() - FIRST_FRAME_DEADLINE - Duration::from_secs(1));
+
+        runtime.check_capture_liveness();
+
+        assert!(runtime.capture.is_none());
+        assert!(runtime.capture_info.is_none());
+        assert!(runtime.controller.config().capture.restore_token.is_none());
+        assert!(!runtime.capture_granted.load(Ordering::SeqCst));
+        assert!(runtime.status.label().contains("stopped delivering frames"));
+        assert!(*hides.lock().unwrap() >= 1);
+    }
+
+    #[test]
+    fn a_stalled_session_is_stopped_and_requires_a_new_grant() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_capture(&mut runtime, "DP-1");
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_connected_at = Some(Instant::now() - Duration::from_secs(30));
+        runtime.capture_last_frame_at =
+            Some(Instant::now() - STALL_DEADLINE - Duration::from_secs(1));
+
+        runtime.check_capture_liveness();
+
+        assert!(runtime.capture.is_none());
+        assert!(runtime.controller.config().capture.restore_token.is_none());
+        assert!(!runtime.capture_granted.load(Ordering::SeqCst));
+        assert!(runtime.status.label().contains("stopped delivering frames"));
+    }
+
+    #[test]
+    fn a_healthy_session_survives_the_liveness_check() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_capture(&mut runtime, "DP-1");
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_connected_at = Some(Instant::now());
+        runtime.capture_last_frame_at = Some(Instant::now());
+
+        runtime.check_capture_liveness();
+
+        assert!(runtime.capture.is_some());
+        assert_eq!(
+            runtime
+                .controller
+                .config()
+                .capture
+                .restore_token
+                .as_ref()
+                .map(SecretString::expose),
+            Some("old-token")
+        );
+    }
+
+    #[test]
+    fn a_start_watchdog_cancels_a_lost_attempt() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_grant(&mut runtime, "old-token");
+        let cancel = CaptureCancel::new();
+        runtime.capture_starting = true;
+        runtime.capture_used_token = true;
+        runtime.capture_cancel = Some(cancel.clone());
+        runtime.capture_attempt_started_at = Some(
+            Instant::now() - start_deadline(true) - START_WATCHDOG_GRACE - Duration::from_secs(1),
+        );
+
+        runtime.check_capture_liveness();
+
+        assert!(cancel.is_cancelled());
+        assert!(!runtime.capture_starting);
+        assert!(runtime.capture_cancel.is_none());
+        assert!(runtime.controller.config().capture.restore_token.is_none());
+        assert!(runtime.status.label().contains("did not finish"));
+    }
+
+    #[test]
+    fn a_monitor_change_cancels_a_pending_start_and_ignores_its_late_result() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime
+            .controller
+            .update(|config| config.capture.output = Some("DP-1".into()))
+            .unwrap();
+        set_grant(&mut runtime, "old-token");
+        set_capture(&mut runtime, "DP-1");
+        let cancel = CaptureCancel::new();
+        runtime.capture_starting = true;
+        runtime.capture_cancel = Some(cancel.clone());
+        runtime.capture_attempt_started_at = Some(Instant::now());
+
+        let path = runtime.controller.path().to_path_buf();
+        let mut external = SettingsController::load(&path);
+        external
+            .update(|config| config.capture.output = Some("HDMI-A-1".into()))
+            .unwrap();
+        runtime.on_settings_changed();
+
+        assert!(cancel.is_cancelled());
+        assert!(!runtime.capture_starting);
+        assert!(runtime.capture.is_none());
+        assert!(runtime.controller.config().capture.restore_token.is_none());
+        assert!(!runtime.capture_granted.load(Ordering::SeqCst));
+        assert!(runtime.status.label().contains("monitor"));
+
+        let status = runtime.status.clone();
+        runtime.on_capture_started(
+            runtime.capture_generation.wrapping_sub(1),
+            Err(CaptureError::Cancelled),
+        );
+        assert_eq!(runtime.status, status);
+    }
+
+    #[test]
+    fn portal_mapping_is_the_observed_output_with_a_requested_fallback() {
+        let mapped = CaptureInfo::new(2560, 1440, Some("DP-1".into()), None);
+        assert_eq!(
+            observed_output(&mapped, Some("HDMI-A-1")),
+            Some("DP-1".into())
+        );
+        let unmapped = CaptureInfo::new(2560, 1440, None, None);
+        assert_eq!(
+            observed_output(&unmapped, Some("HDMI-A-1")),
+            Some("HDMI-A-1".into())
+        );
+    }
+
+    #[test]
+    fn active_output_prefers_the_portal_mapping_over_the_recorded_request() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.capture_output = Some("HDMI-A-1".into());
+        runtime.capture_requested_output = Some("HDMI-A-1".into());
+        runtime.capture_info = Some(CaptureInfo::new(2560, 1440, Some("DP-1".into()), None));
+
+        assert_eq!(runtime.active_capture_output().as_deref(), Some("DP-1"));
     }
 
     #[test]

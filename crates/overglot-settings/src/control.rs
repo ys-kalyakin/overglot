@@ -13,6 +13,9 @@ use thiserror::Error;
 
 const MAX_LINE: u64 = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// A capture request may need to stop and close the previous portal session
+/// before it can reply, so it gets a larger deadline than other commands.
+pub const CAPTURE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
@@ -73,7 +76,47 @@ impl ControlCommand {
 pub enum ControlReply {
     Ok,
     Status(String),
+    Capture(CaptureReply),
     Error(String),
+}
+
+/// The result of an explicit capture request. `Error` carries a user-facing
+/// explanation when the runtime could not start an attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureReply {
+    Started,
+    StartedWithToken,
+    AlreadyActive,
+    Error(String),
+}
+
+impl CaptureReply {
+    fn encode(&self) -> String {
+        match self {
+            Self::Started => "started".to_owned(),
+            Self::StartedWithToken => "started-with-token".to_owned(),
+            Self::AlreadyActive => "already-active".to_owned(),
+            Self::Error(error) => format!("error:{}", one_line(error)),
+        }
+    }
+
+    fn parse(input: &str) -> Result<Self, ControlError> {
+        if input == "started" {
+            return Ok(Self::Started);
+        }
+        if input == "started-with-token" {
+            return Ok(Self::StartedWithToken);
+        }
+        if input == "already-active" {
+            return Ok(Self::AlreadyActive);
+        }
+        if let Some(error) = input.strip_prefix("error:") {
+            return Ok(Self::Error(error.to_owned()));
+        }
+        Err(ControlError::Protocol(format!(
+            "unknown capture reply `{input}`"
+        )))
+    }
 }
 
 impl ControlReply {
@@ -81,6 +124,7 @@ impl ControlReply {
         match self {
             Self::Ok => "ok\n".to_owned(),
             Self::Status(status) => format!("status:{}\n", one_line(status)),
+            Self::Capture(reply) => format!("capture:{}\n", reply.encode()),
             Self::Error(error) => format!("error:{}\n", one_line(error)),
         }
     }
@@ -92,6 +136,9 @@ impl ControlReply {
         }
         if let Some(status) = line.strip_prefix("status:") {
             return Ok(Self::Status(status.to_owned()));
+        }
+        if let Some(capture) = line.strip_prefix("capture:") {
+            return CaptureReply::parse(capture).map(Self::Capture);
         }
         if let Some(error) = line.strip_prefix("error:") {
             return Ok(Self::Error(error.to_owned()));
@@ -211,8 +258,16 @@ impl ControlClient {
         path: impl AsRef<Path>,
         command: ControlCommand,
     ) -> Result<ControlReply, ControlError> {
+        Self::send_with_timeout(path, command, IO_TIMEOUT)
+    }
+
+    pub fn send_with_timeout(
+        path: impl AsRef<Path>,
+        command: ControlCommand,
+        timeout: Duration,
+    ) -> Result<ControlReply, ControlError> {
         let mut stream = UnixStream::connect(path)?;
-        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         stream.write_all(command.encode().as_bytes())?;
         stream.write_all(b"\n")?;
@@ -273,7 +328,68 @@ mod tests {
             ControlReply::parse("error:boom\n").unwrap(),
             ControlReply::Error("boom".into())
         );
+        for capture in [
+            CaptureReply::Started,
+            CaptureReply::StartedWithToken,
+            CaptureReply::AlreadyActive,
+            CaptureReply::Error("boom now".into()),
+        ] {
+            let reply = ControlReply::Capture(capture);
+            assert_eq!(ControlReply::parse(&reply.encode()).unwrap(), reply);
+        }
         assert_eq!(ControlReply::Status("a\nb".into()).encode(), "status:a b\n");
+    }
+
+    #[test]
+    fn a_capture_reply_reaches_the_client() {
+        let (_dir, path) = temp_socket();
+        let server = ControlServer::bind(&path).expect("bind");
+        let client_path = path.clone();
+        let client = thread::spawn(move || {
+            ControlClient::send_with_timeout(
+                &client_path,
+                ControlCommand::Capture,
+                CAPTURE_IO_TIMEOUT,
+            )
+            .unwrap()
+        });
+
+        let mut connection = server.accept().expect("accept");
+        assert_eq!(
+            connection.read_command().expect("command"),
+            ControlCommand::Capture
+        );
+        connection
+            .reply(&ControlReply::Capture(CaptureReply::AlreadyActive))
+            .expect("reply");
+        assert_eq!(
+            client.join().unwrap(),
+            ControlReply::Capture(CaptureReply::AlreadyActive)
+        );
+    }
+
+    #[test]
+    fn a_custom_client_timeout_is_applied() {
+        let (_dir, path) = temp_socket();
+        let server = ControlServer::bind(&path).expect("bind");
+        let client_path = path.clone();
+        let client = thread::spawn(move || {
+            ControlClient::send_with_timeout(
+                &client_path,
+                ControlCommand::Capture,
+                Duration::from_millis(20),
+            )
+        });
+
+        let mut connection = server.accept().expect("accept");
+        assert_eq!(
+            connection.read_command().expect("command"),
+            ControlCommand::Capture
+        );
+        thread::sleep(Duration::from_millis(60));
+        let _ = connection.reply(&ControlReply::Capture(CaptureReply::Started));
+
+        assert!(client.join().unwrap().is_err());
     }
 
     #[test]

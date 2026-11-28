@@ -261,7 +261,10 @@ do not change that source. Selecting a different **Игровой монитор
 old stream and clears the grant; press **Запросить захват** to choose the new
 monitor in the system dialog. A stored grant that restores nothing within its
 deadline is cleared automatically, and a stream reported from the wrong monitor
-is rejected before OCR runs.
+is rejected before OCR runs. A new request replaces an abandoned start, and a
+session that produces no first frame or stops delivering frames is cleared by
+the liveness watchdog, so recovery needs one action instead of an application
+restart.
 
 `advance_mode` is an explicit, per-profile choice. Use `manual` when the game
 waits for the player and `auto` when dialogue advances on its own. The mode is

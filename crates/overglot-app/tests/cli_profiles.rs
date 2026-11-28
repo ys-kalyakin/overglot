@@ -12,7 +12,9 @@ use std::{
 };
 
 use overglot_core::Region;
-use overglot_settings::{ControlCommand, ControlReply, ControlServer, SettingsController};
+use overglot_settings::{
+    CaptureReply, ControlCommand, ControlReply, ControlServer, SettingsController,
+};
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_overglot")
@@ -63,19 +65,59 @@ fn command(env: &Env, args: &[&str]) -> Command {
 }
 
 fn serve(socket: &Path, count: usize) -> Receiver<ControlCommand> {
+    serve_replies(socket, vec![ControlReply::Ok; count])
+}
+
+fn serve_replies(socket: &Path, replies: Vec<ControlReply>) -> Receiver<ControlCommand> {
     let server = ControlServer::bind(socket).expect("bind control server");
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        for _ in 0..count {
+        for reply in replies {
             let mut connection = server.accept().expect("accept");
             let command = connection.read_command().expect("command");
             if tx.send(command).is_err() {
                 return;
             }
-            connection.reply(&ControlReply::Ok).expect("reply");
+            connection.reply(&reply).expect("reply");
         }
     });
     rx
+}
+
+#[test]
+fn capture_prints_the_runtime_outcome() {
+    let env = env();
+    let commands = serve_replies(
+        &env.socket,
+        vec![ControlReply::Capture(CaptureReply::AlreadyActive)],
+    );
+
+    let output = command(&env, &["capture"]).output().unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ControlCommand::Capture
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("already active"), "{stdout}");
+}
+
+#[test]
+fn capture_reports_a_runtime_error_reply() {
+    let env = env();
+    let _commands = serve_replies(
+        &env.socket,
+        vec![ControlReply::Capture(CaptureReply::Error(
+            "no permission".into(),
+        ))],
+    );
+
+    let output = command(&env, &["capture"]).output().unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no permission"), "{stderr}");
 }
 
 #[test]

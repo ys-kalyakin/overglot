@@ -1037,6 +1037,7 @@ impl SettingsApp {
         ui.add_space(12.0);
         let saved = self.draft.config().region;
         let confirmed = self.draft.config().setup.region_confirmed;
+        let previous_output = self.draft.config().capture.output.clone();
         let mut selected_output = self.draft.config().capture.output.clone();
         let output_names: Vec<String> = self
             .outputs
@@ -1084,11 +1085,22 @@ impl SettingsApp {
                         });
                 });
                 if selected_output != self.draft.config().capture.output {
+                    let needs_renewal = super::monitor_change_needs_renewal(
+                        previous_output.as_deref(),
+                        selected_output.as_deref(),
+                    );
                     self.draft
                         .edit(|config| config.capture.output = selected_output.clone());
                     if self.draft.save(&mut self.controller) {
+                        if needs_renewal {
+                            self.capture_granted.store(false, Ordering::SeqCst);
+                            self.grant_renewal_pending = true;
+                            self.status =
+                                Some("Игровой монитор сохранён; нужно новое разрешение".into());
+                        } else {
+                            self.status = Some("Игровой монитор сохранён".into());
+                        }
                         let _ = self.send(super::UiCommand::SettingsChanged);
-                        self.status = Some("Игровой монитор сохранён".into());
                     }
                 }
             }

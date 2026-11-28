@@ -75,6 +75,19 @@ Rules that prevent repeated dialogs:
   clears the grant and opens the dialog without waiting for the restore
   deadline; the last successful output is remembered for the running instance
   even after its stream ends.
+- An explicit request supersedes a start that is still pending. The superseded
+  portal attempt is cancelled, its session is closed, and exactly one fresh
+  request starts without the old token. A slow or abandoned dialog therefore
+  cannot make **Запросить захват** a silent no-op.
+- A session counts as active only when it is on the configured output and has
+  delivered a frame recently. A started session that produces no first frame
+  within about 10 seconds, or stops delivering frames for about 10 seconds
+  without an end-of-stream signal, is stopped by the liveness watchdog. The
+  grant is cleared and the next request opens a fresh dialog; the application
+  does not need a restart.
+- The settings action consumes the runtime's structured capture result
+  (`Started`, `StartedWithToken`, `AlreadyActive`, or an error), so it reports
+  a specific outcome instead of assuming that a queued command opened a dialog.
 - If the token is rejected, `CaptureError::RestoreTokenRejected` tells the
   settings UI to clear the stale token and offer an explicit **Grant capture**
   action once. Do not retry the portal in a loop.

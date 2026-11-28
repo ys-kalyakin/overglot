@@ -25,6 +25,8 @@ pub enum CaptureError {
     RestoreTokenRejected,
     #[error("the stored capture grant did not restore in time; grant capture again")]
     RestoreTimedOut,
+    #[error("capture start was cancelled")]
+    Cancelled,
     #[error("the portal captured {captured} but the configured monitor is {expected}")]
     WrongOutput { captured: String, expected: String },
     #[error("capture session ended: {0}")]

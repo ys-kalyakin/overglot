@@ -202,8 +202,17 @@ Key paths:
   attempt, clears the token, and asks for a new grant instead of waiting for the
   old two-minute timeout. If the portal returns the wrong monitor, the stream is
   stopped and the status names both monitors.
-- If the capture action seems to do nothing, check the settings status first:
-  a connection error means the running instance is unreachable, while a
+- A request made while an earlier portal start is still pending replaces that
+  attempt: the old session/dialog is cancelled and a fresh request starts. A
+  session that produces no first frame within about 10 seconds, or stops
+  delivering frames for about 10 seconds without ending, is stopped and its
+  grant is cleared. Press **Запросить захват** once to recover; restarting
+  Overglot is not required.
+- `overglot capture` prints the runtime outcome (started, restore started,
+  already active, or the specific error) instead of only confirming that the
+  command was sent.
+- If the capture action still seems to do nothing, check the settings status
+  first: a connection error means the running instance is unreachable, while a
   needs-renewal message means the grant was cleared. Then check the monitor:
 
   ```sh

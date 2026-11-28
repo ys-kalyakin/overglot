@@ -24,8 +24,8 @@ use overglot_overlay::{
     picker::{PickerOutcome, PickerSession},
 };
 use overglot_settings::{
-    ControlClient, ControlCommand, ControlError, ControlReply, SettingsController, SettingsDraft,
-    SetupFacts,
+    CAPTURE_IO_TIMEOUT, CaptureReply, ControlClient, ControlCommand, ControlError, ControlReply,
+    SettingsController, SettingsDraft, SetupFacts,
 };
 
 use crate::{
@@ -67,6 +67,36 @@ impl CommandSink {
     fn send(&self, command: UiCommand) -> Result<ControlReply, ControlError> {
         ControlClient::send(&self.socket, control_command(command))
     }
+
+    fn send_capture_async(&self) -> Receiver<Result<ControlReply, ControlError>> {
+        let socket = self.socket.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = ControlClient::send_with_timeout(
+                &socket,
+                ControlCommand::Capture,
+                CAPTURE_IO_TIMEOUT,
+            );
+            let _ = sender.send(result);
+        });
+        receiver
+    }
+}
+
+fn capture_feedback(reply: &CaptureReply) -> String {
+    match reply {
+        CaptureReply::Started => "Запускаю захват; ожидаю системный диалог…".into(),
+        CaptureReply::StartedWithToken => "Восстанавливаю сохранённое разрешение…".into(),
+        CaptureReply::AlreadyActive => "Захват уже идёт на текущем мониторе".into(),
+        CaptureReply::Error(error) => format!("Не удалось запустить захват: {error}"),
+    }
+}
+
+fn monitor_change_needs_renewal(previous: Option<&str>, next: Option<&str>) -> bool {
+    matches!(
+        (previous, next),
+        (Some(previous), Some(next)) if previous != next
+    )
 }
 
 fn grant_state(token_present: bool, runtime_status: &str) -> bool {
@@ -349,6 +379,8 @@ struct SettingsApp {
     commands: CommandSink,
     capture_granted: Arc<AtomicBool>,
     grant_renewal_pending: bool,
+    capture_events: Option<Receiver<Result<ControlReply, ControlError>>>,
+    last_capture_request: Option<Instant>,
     paused: Arc<AtomicBool>,
     controls_enabled: bool,
     runtime_picker: bool,
@@ -415,6 +447,8 @@ impl SettingsApp {
             commands: handles.commands,
             capture_granted: handles.capture_granted,
             grant_renewal_pending: false,
+            capture_events: None,
+            last_capture_request: None,
             paused: handles.paused,
             controls_enabled: handles.controls_enabled,
             runtime_picker: handles.runtime_picker,
@@ -460,21 +494,54 @@ impl SettingsApp {
     }
 
     fn request_capture_with_feedback(&mut self) {
-        let runtime = self.runtime_status_text();
-        let already_active = !self.grant_renewal_pending
-            && matches!(
-                runtime.trim(),
-                "Capturing" | "Translating" | "Showing translation"
-            );
-        match self.send(UiCommand::RequestCapture) {
-            Ok(_) if already_active => {
-                self.status = Some("Захват уже идёт на текущем мониторе".into());
+        if self.capture_events.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_capture_request
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(500))
+        {
+            return;
+        }
+        self.last_capture_request = Some(now);
+        self.capture_events = Some(self.commands.send_capture_async());
+        self.status = Some("Отправляю запрос захвата…".into());
+    }
+
+    fn poll_capture_reply(&mut self) {
+        let Some(result) = self
+            .capture_events
+            .as_ref()
+            .map(|receiver| receiver.try_recv())
+        else {
+            return;
+        };
+        match result {
+            Ok(Ok(ControlReply::Capture(reply))) => {
+                self.status = Some(capture_feedback(&reply));
+                self.capture_events = None;
             }
-            Ok(_) => {
-                self.status = Some("Запускаю захват; ожидаю системный диалог…".into());
+            Ok(Ok(ControlReply::Error(error))) => {
+                self.status = Some(format!("Не удалось запустить захват: {error}"));
+                self.capture_events = None;
             }
-            Err(error) => {
+            Ok(Ok(ControlReply::Status(status))) => {
+                self.status = Some(status);
+                self.capture_events = None;
+            }
+            Ok(Ok(ControlReply::Ok)) => {
+                self.status = Some("Запрос захвата отправлен".into());
+                self.capture_events = None;
+            }
+            Ok(Err(error)) => {
                 self.status = Some(format!("Не удалось связаться с Overglot: {error}"));
+                self.capture_events = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.status = Some("Не удалось получить ответ от Overglot".into());
+                self.capture_events = None;
             }
         }
     }
@@ -1236,6 +1303,7 @@ impl eframe::App for SettingsApp {
         self.poll_engine();
         self.poll_picker(&ctx);
         self.poll_profile_changes();
+        self.poll_capture_reply();
         if self.draft.auto_save(&mut self.controller, Instant::now()) {
             let _ = self.send(UiCommand::SettingsChanged);
         }
@@ -1288,6 +1356,13 @@ impl eframe::App for SettingsApp {
             || self.picker_active()
         {
             ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        if self.capture_events.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.controls_enabled {
+            // The status and grant pollers update shared state from another
+            // thread; keep the window refreshing even without pointer input.
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 }
@@ -1355,6 +1430,22 @@ mod tests {
             "Разрешение получено"
         );
         assert!(capture_permission_state(false, true).1.contains("заново"));
+    }
+
+    #[test]
+    fn capture_feedback_reports_the_runtime_outcome() {
+        assert!(capture_feedback(&CaptureReply::Started).contains("системный диалог"));
+        assert!(capture_feedback(&CaptureReply::StartedWithToken).contains("Восстанавливаю"));
+        assert!(capture_feedback(&CaptureReply::AlreadyActive).contains("уже идёт"));
+        assert!(capture_feedback(&CaptureReply::Error("denied".into())).contains("denied"));
+    }
+
+    #[test]
+    fn only_a_different_explicit_monitor_needs_immediate_renewal() {
+        assert!(monitor_change_needs_renewal(Some("DP-1"), Some("HDMI-A-1")));
+        assert!(!monitor_change_needs_renewal(Some("DP-1"), Some("DP-1")));
+        assert!(!monitor_change_needs_renewal(Some("DP-1"), None));
+        assert!(!monitor_change_needs_renewal(None, Some("DP-1")));
     }
 
     #[test]

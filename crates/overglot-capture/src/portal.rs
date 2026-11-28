@@ -19,7 +19,7 @@ use ashpd::desktop::{
 use overglot_core::{
     CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, Frame, FrameSource, SecretString,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::{
     gst::{FrameProcess, RawFrameProcess, inherit_fd},
@@ -46,6 +46,61 @@ fn timeout_error(used_token: bool) -> CaptureError {
         CaptureError::RestoreTimedOut
     } else {
         CaptureError::PermissionDenied("the system capture dialog did not open in time".into())
+    }
+}
+
+/// The full deadline for one portal start attempt, including the grace period
+/// that keeps the outer receive guard behind the portal thread's own timeout.
+pub fn start_deadline(used_token: bool) -> Duration {
+    start_timeout(used_token) + PORTAL_TIMEOUT_GRACE
+}
+
+/// A cancellation handle shared by the runtime and one portal start attempt.
+/// Cancellation is sticky, so a late waiter still observes it.
+#[derive(Clone)]
+pub struct CaptureCancel {
+    inner: Arc<CaptureCancelInner>,
+}
+
+struct CaptureCancelInner {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl CaptureCancel {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CaptureCancelInner {
+                cancelled: AtomicBool::new(false),
+                notify: Notify::new(),
+            }),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
+            self.inner.notify.notify_one();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once [`cancel`](Self::cancel) was called. `notify_one` stores a
+    /// permit when nobody is waiting yet, so cancellation cannot be lost
+    /// between the flag check and the await.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        self.inner.notify.notified().await;
+    }
+}
+
+impl Default for CaptureCancel {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -90,7 +145,11 @@ impl Drop for PortalControl {
 /// Opens the portal session. Separated from `PortalBackend` so lifecycle glue
 /// can be tested without a live portal.
 pub(crate) trait PortalOpener: Send {
-    fn open(&mut self, request: &CaptureRequest) -> Result<OpenedPortal, CaptureError>;
+    fn open(
+        &mut self,
+        request: &CaptureRequest,
+        cancel: CaptureCancel,
+    ) -> Result<OpenedPortal, CaptureError>;
 }
 
 /// Starts the GStreamer frame process. Separated for tests.
@@ -139,14 +198,14 @@ impl PortalBackend {
             generation: 0,
         }
     }
-}
 
-impl CaptureBackend for PortalBackend {
-    fn name(&self) -> &'static str {
-        "portal"
-    }
-
-    fn start(&mut self, request: CaptureRequest) -> Result<Box<dyn FrameSource>, CaptureError> {
+    /// Starts a portal stream that can be cancelled while the system dialog or
+    /// a token restore is still pending.
+    pub fn start_cancellable(
+        &mut self,
+        request: CaptureRequest,
+        cancel: CaptureCancel,
+    ) -> Result<Box<dyn FrameSource>, CaptureError> {
         self.stop();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -156,7 +215,7 @@ impl CaptureBackend for PortalBackend {
             fd,
             serial,
             mut control,
-        } = self.opener.open(&request)?;
+        } = self.opener.open(&request, cancel)?;
         let latest = LatestFrame::new();
         let process =
             match self
@@ -179,6 +238,16 @@ impl CaptureBackend for PortalBackend {
         });
         self.active = Arc::downgrade(&state);
         Ok(Box::new(PortalFrameSource { state }))
+    }
+}
+
+impl CaptureBackend for PortalBackend {
+    fn name(&self) -> &'static str {
+        "portal"
+    }
+
+    fn start(&mut self, request: CaptureRequest) -> Result<Box<dyn FrameSource>, CaptureError> {
+        self.start_cancellable(request, CaptureCancel::new())
     }
 
     fn stop(&mut self) {
@@ -263,36 +332,64 @@ impl Drop for PortalFrameSource {
 struct AshpdOpener;
 
 impl PortalOpener for AshpdOpener {
-    fn open(&mut self, request: &CaptureRequest) -> Result<OpenedPortal, CaptureError> {
+    fn open(
+        &mut self,
+        request: &CaptureRequest,
+        cancel: CaptureCancel,
+    ) -> Result<OpenedPortal, CaptureError> {
         let used_token = request.restore_token().is_some();
         let request = request.clone();
         let (setup_tx, setup_rx) = mpsc::sync_channel(1);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let thread_cancel = cancel.clone();
         let thread = thread::Builder::new()
             .name("overglot-portal".to_owned())
-            .spawn(move || portal_thread_main(request, setup_tx, shutdown_rx))
+            .spawn(move || portal_thread_main(request, setup_tx, shutdown_rx, thread_cancel))
             .map_err(|error| {
                 CaptureError::Unavailable(format!("could not start the portal thread: {error}"))
             })?;
 
-        match setup_rx.recv_timeout(start_timeout(used_token) + PORTAL_TIMEOUT_GRACE) {
-            Ok(Ok(started)) => Ok(OpenedPortal {
-                info: started.info,
-                fd: started.fd,
-                serial: started.serial,
-                control: PortalControl::new(shutdown_tx, thread),
-            }),
-            Ok(Err(error)) => {
-                let _ = thread.join();
-                Err(error)
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(timeout_error(used_token)),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = thread.join();
-                Err(CaptureError::Backend(
-                    "the portal thread stopped before reporting a session".into(),
-                ))
-            }
+        let (started, thread) = wait_for_started(
+            thread,
+            setup_rx,
+            start_deadline(used_token),
+            &cancel,
+            used_token,
+        )?;
+        Ok(OpenedPortal {
+            info: started.info,
+            fd: started.fd,
+            serial: started.serial,
+            control: PortalControl::new(shutdown_tx, thread),
+        })
+    }
+}
+
+fn wait_for_started(
+    thread: thread::JoinHandle<()>,
+    setup_rx: mpsc::Receiver<Result<StartedSession, CaptureError>>,
+    deadline: Duration,
+    cancel: &CaptureCancel,
+    used_token: bool,
+) -> Result<(StartedSession, thread::JoinHandle<()>), CaptureError> {
+    match setup_rx.recv_timeout(deadline) {
+        Ok(Ok(started)) => Ok((started, thread)),
+        Ok(Err(error)) => {
+            let _ = thread.join();
+            Err(error)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // The inner portal timeout should fire first; this guard also
+            // cancels and reaps the thread if a portal future gets stuck.
+            cancel.cancel();
+            let _ = thread.join();
+            Err(timeout_error(used_token))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = thread.join();
+            Err(CaptureError::Backend(
+                "the portal thread stopped before reporting a session".into(),
+            ))
         }
     }
 }
@@ -307,6 +404,7 @@ fn portal_thread_main(
     request: CaptureRequest,
     setup_tx: mpsc::SyncSender<Result<StartedSession, CaptureError>>,
     shutdown_rx: oneshot::Receiver<()>,
+    cancel: CaptureCancel,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -321,18 +419,27 @@ fn portal_thread_main(
         }
     };
 
-    match runtime.block_on(open_portal(&request)) {
+    match runtime.block_on(open_portal(&request, &cancel)) {
         Ok((session, started)) => {
             if setup_tx.send(Ok(started)).is_err() {
-                // The caller gave up; drop the session rather than leaving it
+                // The caller gave up; close the session rather than leaving it
                 // open in the portal.
+                runtime.block_on(async {
+                    let _ = tokio::time::timeout(PORTAL_CLOSE_TIMEOUT, session.close()).await;
+                });
                 return;
             }
             // Keep the session (and its D-Bus connection) alive until capture
-            // stops. A dropped sender also ends the loop.
-            let _ = runtime.block_on(shutdown_rx);
+            // stops. A dropped sender, cancellation, or a dropped handle also
+            // ends the loop.
             runtime.block_on(async {
-                let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                tokio::select! {
+                    _ = shutdown_rx => {}
+                    _ = cancel.cancelled() => {}
+                }
+            });
+            runtime.block_on(async {
+                let _ = tokio::time::timeout(PORTAL_CLOSE_TIMEOUT, session.close()).await;
             });
         }
         Err(error) => {
@@ -343,7 +450,11 @@ fn portal_thread_main(
 
 async fn open_portal(
     request: &CaptureRequest,
+    cancel: &CaptureCancel,
 ) -> Result<(Session<Screencast>, StartedSession), CaptureError> {
+    if cancel.is_cancelled() {
+        return Err(CaptureError::Cancelled);
+    }
     let used_token = request.restore_token().is_some();
     let proxy = Screencast::new()
         .await
@@ -355,7 +466,7 @@ async fn open_portal(
 
     match tokio::time::timeout(
         start_timeout(used_token),
-        open_portal_session(&proxy, &session, request, used_token),
+        open_portal_session_or_cancel(&proxy, &session, request, used_token, cancel),
     )
     .await
     {
@@ -370,6 +481,19 @@ async fn open_portal(
             let _ = tokio::time::timeout(PORTAL_CLOSE_TIMEOUT, session.close()).await;
             Err(timeout_error(used_token))
         }
+    }
+}
+
+async fn open_portal_session_or_cancel(
+    proxy: &Screencast,
+    session: &Session<Screencast>,
+    request: &CaptureRequest,
+    used_token: bool,
+    cancel: &CaptureCancel,
+) -> Result<StartedSession, CaptureError> {
+    tokio::select! {
+        result = open_portal_session(proxy, session, request, used_token) => result,
+        _ = cancel.cancelled() => Err(CaptureError::Cancelled),
     }
 }
 
@@ -540,7 +664,11 @@ mod tests {
     }
 
     impl PortalOpener for FakeOpener {
-        fn open(&mut self, _request: &CaptureRequest) -> Result<OpenedPortal, CaptureError> {
+        fn open(
+            &mut self,
+            _request: &CaptureRequest,
+            _cancel: CaptureCancel,
+        ) -> Result<OpenedPortal, CaptureError> {
             self.opens.fetch_add(1, Ordering::SeqCst);
             self.results.remove(0)
         }
@@ -753,11 +881,82 @@ mod tests {
     fn token_restores_use_a_short_deadline_and_report_a_stale_grant() {
         assert_eq!(start_timeout(true), Duration::from_secs(30));
         assert_eq!(start_timeout(false), Duration::from_secs(120));
+        assert_eq!(start_deadline(true), Duration::from_secs(35));
+        assert_eq!(start_deadline(false), Duration::from_secs(125));
         assert_eq!(timeout_error(true), CaptureError::RestoreTimedOut);
         assert_eq!(
             timeout_error(false),
             CaptureError::PermissionDenied("the system capture dialog did not open in time".into())
         );
+    }
+
+    struct BlockingOpener {
+        entered: Arc<AtomicBool>,
+    }
+
+    impl PortalOpener for BlockingOpener {
+        fn open(
+            &mut self,
+            _request: &CaptureRequest,
+            cancel: CaptureCancel,
+        ) -> Result<OpenedPortal, CaptureError> {
+            self.entered.store(true, Ordering::SeqCst);
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(CaptureError::Cancelled)
+        }
+    }
+
+    #[test]
+    fn a_cancelled_start_returns_immediately_without_an_active_session() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let cancel = CaptureCancel::new();
+        let worker_cancel = cancel.clone();
+        let latest = Arc::new(Mutex::new(None));
+        let mut backend = PortalBackend::with_parts(
+            Box::new(BlockingOpener {
+                entered: entered.clone(),
+            }),
+            Box::new(FakeSpawner {
+                process_stopped: Arc::new(AtomicBool::new(false)),
+                latest,
+                fail: false,
+            }),
+        );
+
+        let worker =
+            std::thread::spawn(move || backend.start_cancellable(request(), worker_cancel));
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        cancel.cancel();
+
+        let error = worker
+            .join()
+            .expect("start thread finishes")
+            .err()
+            .expect("cancelled start");
+        assert_eq!(error, CaptureError::Cancelled);
+    }
+
+    #[test]
+    fn an_outer_start_timeout_cancels_and_joins_the_portal_thread() {
+        let cancel = CaptureCancel::new();
+        let thread_cancel = cancel.clone();
+        let thread = std::thread::spawn(move || {
+            while !thread_cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let (_setup_tx, setup_rx) = mpsc::sync_channel(1);
+
+        let error = wait_for_started(thread, setup_rx, Duration::from_millis(20), &cancel, true)
+            .err()
+            .expect("outer timeout");
+
+        assert_eq!(error, CaptureError::RestoreTimedOut);
+        assert!(cancel.is_cancelled());
     }
 
     #[test]

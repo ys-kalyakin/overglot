@@ -154,22 +154,29 @@ grant state for the selected monitor:
 
 - **Разрешение получено** — a token is stored or capture is active.
 - **Разрешение не получено** — no grant exists; press **Запросить захват**.
-- **Нужно новое разрешение** — the game monitor was changed, so the previous
-  grant was cleared and the system dialog must be opened again.
-  **Запуск захвата** in the toolbar shows that a portal request is in progress.
+- **Нужно новое разрешение** — the game monitor was changed or the runtime
+  cleared a stale/lost session, so the previous grant is gone and the system
+  dialog must be opened again. **Запуск захвата** in the toolbar shows that a
+  portal request is in progress.
 
 Selecting a different explicit **Игровой монитор** stops the current stream,
 stops OCR and translation, hides the overlay, and clears the restore token. The
-setup checklist marks capture permission incomplete until the new grant
-succeeds. Selecting the same monitor or **Авто** keeps the session and grant.
-When capture is already running on the selected monitor, the request is reported
-as already active instead of opening another dialog.
+page switches to the needs-renewal state immediately and the setup checklist
+marks capture permission incomplete until the new grant succeeds. Selecting the
+same monitor or **Авто** keeps the session and grant. When a healthy session is
+already running on the selected monitor, the request is reported as already
+active instead of opening another dialog.
 
-The button sends the request to the running instance over the control socket.
-If that instance is unreachable, the page shows a connection error and does not
-claim that a system dialog is pending. A rejected, timed-out, or wrong-monitor
-grant is cleared by the runtime and the page asks for a new grant on the next
-refresh.
+The button sends the request to the running instance over the control socket. A
+request made while an earlier start is pending cancels and replaces that
+attempt, so a stale dialog cannot block the action. The page consumes the
+runtime's result (`Started`, restore started, already active, or an error) and
+refreshes the status and grant state every 500 ms without requiring pointer
+movement. If the instance is unreachable, the page shows a connection error and
+does not claim that a system dialog is pending. A rejected, timed-out,
+silent-session, or wrong-monitor grant is cleared by the runtime and the page
+asks for a new grant on the next refresh. Recovering from any of these states
+requires one press, not an application restart.
 
 ## Region picker
 
