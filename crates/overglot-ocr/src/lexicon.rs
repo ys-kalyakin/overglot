@@ -1,20 +1,18 @@
-//! Embedded English lexicon and the conservative block-level verdict.
+//! Runtime-loaded English dictionary and the conservative block-level verdict.
 //!
-//! The word list is generated from the pinned ESDB/SCOWL tag by
-//! `scripts/fetch-lexicon.sh` and embedded through `build.rs`; see
-//! `data/lexicon.toml` for provenance. An empty embedded list fails open:
-//! blocks are kept and a one-time warning is logged, so OCR availability
-//! never depends on the filter.
+//! The dictionary is the official upstream Hunspell en_US release pinned in
+//! `data/lexicon.toml`; it is installed on first start by
+//! [`crate::lexicon_install`] and consulted through the pure-Rust
+//! `spellbook` checker. An unloaded dictionary fails open: blocks are kept
+//! and a one-time warning is logged, so OCR availability never depends on
+//! the filter.
 
-use std::collections::HashSet;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use spellbook::Dictionary;
 use tracing::debug;
-
-/// The normalized word list embedded by the build script. Empty when the
-/// list was not fetched before building.
-const EMBEDDED_WORDS: &str = include_str!(concat!(env!("OUT_DIR"), "/en-35.txt"));
 
 /// Tokens shorter than this are short content and never require a hit.
 const SHORT_TOKEN_CHARS: usize = 4;
@@ -53,37 +51,69 @@ const FUNCTION_WORDS: &[&str] = &[
     "then", "now",
 ];
 
-/// The embedded word set, built once. `None` when the embedded list is empty
-/// (the filter then fails open).
-static WORDS: OnceLock<Option<HashSet<&'static str>>> = OnceLock::new();
+/// The installed Hunspell dictionary, loaded once. `None` until
+/// [`init_installed`](fn.init_installed) loads a usable pair (the filter
+/// then fails open).
+static WORDS: OnceLock<Option<Dictionary>> = OnceLock::new();
 
 static WARNED_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
-fn words() -> &'static Option<HashSet<&'static str>> {
-    WORDS.get_or_init(|| {
-        if EMBEDDED_WORDS.is_empty() {
-            None
-        } else {
-            Some(EMBEDDED_WORDS.lines().collect())
-        }
-    })
+fn words() -> &'static Option<Dictionary> {
+    WORDS.get_or_init(|| None)
 }
 
-/// Whether the embedded lexicon has content and the English gibberish
-/// filter is active. False when the binary was built without
-/// `scripts/fetch-lexicon.sh` having been run; OCR then fails open.
+/// Loads the installed `.aff`/`.dic` pair into the filter. Later calls keep
+/// the first result: when either file is missing or unusable the dictionary
+/// stays unavailable for this process.
+pub fn init_installed(aff: &Path, dic: &Path) -> bool {
+    WORDS.get_or_init(|| load_dictionary(aff, dic));
+    lexicon_available()
+}
+
+fn load_dictionary(aff: &Path, dic: &Path) -> Option<Dictionary> {
+    let load = || -> std::io::Result<(String, String)> {
+        let aff = std::fs::read_to_string(aff)?;
+        let dic = std::fs::read_to_string(dic)?;
+        Ok((aff, dic))
+    };
+    let (aff_text, dic_text) = match load() {
+        Ok(pair) => pair,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                aff = %aff.display(),
+                dic = %dic.display(),
+                "could not read the installed English dictionary"
+            );
+            return None;
+        }
+    };
+    match Dictionary::new(&aff_text, &dic_text) {
+        Ok(dictionary) => Some(dictionary),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "the installed English dictionary is unusable"
+            );
+            None
+        }
+    }
+}
+
+/// Whether the installed dictionary has been loaded and the English
+/// gibberish filter is active. False until [`init_installed`](fn.init_installed)
+/// succeeds; OCR then fails open.
 pub fn lexicon_available() -> bool {
     words().is_some()
 }
 
-/// Case-insensitive lookup against the embedded lexicon.
+/// Case-insensitive lookup against the installed dictionary.
 #[cfg(test)]
 pub(crate) fn contains(word: &str) -> bool {
-    let Some(set) = words() else {
+    let Some(dictionary) = words() else {
         return false;
     };
-    let lowered = word.to_lowercase();
-    set.get(lowered.as_str()).is_some()
+    dictionary.check(&word.to_lowercase())
 }
 
 /// Logs the unavailable-lexicon warning once per process.
@@ -361,20 +391,20 @@ pub(crate) fn verdict_with(
     }
 }
 
-/// The English block verdict over the embedded lexicon. Rejections are
+/// The English block verdict over the installed lexicon. Rejections are
 /// logged at debug level with the signals; an unavailable lexicon fails
 /// open with a one-time warning.
 pub(crate) fn english_block_verdict(text: &str) -> Verdict {
-    let Some(set) = words() else {
+    let Some(dictionary) = words() else {
         if warn_unavailable_once() {
             tracing::warn!(
-                "English lexicon is unavailable; the OCR gibberish filter fails open. \
-                 Run scripts/fetch-lexicon.sh before building to embed it."
+                "English dictionary is unavailable; the OCR gibberish filter fails open. \
+                 It is installed on the next start with network access."
             );
         }
         return Verdict::Keep;
     };
-    let (signals, verdict) = verdict_with(text, Some(&|word| set.contains(word)));
+    let (signals, verdict) = verdict_with(text, Some(&|word| dictionary.check(word)));
     if verdict == Verdict::Reject {
         debug!(
             block = text,
@@ -394,19 +424,73 @@ mod tests {
     use std::collections::HashSet;
 
     /// A miniature offline lexicon for mechanics tests that must not depend
-    /// on the fetched list.
+    /// on the installed list.
     fn mini_lookup<'a>(words: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
         let set: HashSet<&str> = words.iter().copied().collect();
         move |word: &str| set.contains(word)
     }
 
-    /// Skips scenario tests when the embedded list has not been fetched.
+    /// Where the pinned dictionary archive is expected: `OVERGLOT_LEXICON_ARCHIVE`
+    /// when set, otherwise the repository's downloaded data file.
+    fn lexicon_archive() -> std::path::PathBuf {
+        if let Some(path) = std::env::var_os("OVERGLOT_LEXICON_ARCHIVE") {
+            return std::path::PathBuf::from(path);
+        }
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("data")
+            .join("hunspell-en_US.zip")
+    }
+
+    /// Skips scenario tests when the dictionary archive has not been
+    /// downloaded. Unpacks it through the installer so the same code path
+    /// the runtime uses is exercised.
     fn require_lexicon() -> bool {
         if lexicon_available() {
             return true;
         }
-        eprintln!("skipping: lexicon not embedded; run scripts/fetch-lexicon.sh");
-        false
+        let Ok(manifest) = crate::lexicon_install::LexiconManifest::bundled() else {
+            eprintln!("skipping: the lexicon manifest does not parse");
+            return false;
+        };
+        let archive = lexicon_archive();
+        if !archive.exists() {
+            eprintln!("skipping: dictionary archive not downloaded; run scripts/fetch-lexicon.sh");
+            return false;
+        }
+        let root = tempfile::tempdir().expect("test tempdir");
+        let installer = crate::lexicon_install::LexiconInstaller::new(root.path(), manifest);
+        // Point the installer at the downloaded archive instead of the network.
+        std::fs::create_dir_all(installer.root()).unwrap();
+        std::fs::copy(&archive, installer.archive_path()).unwrap();
+        if !installer
+            .install_with_downloader(&HttpDownloaderStub, false)
+            .unwrap_or(false)
+        {
+            eprintln!(
+                "skipping: the dictionary archive at {} is unusable",
+                archive.display()
+            );
+            return false;
+        }
+        if !init_installed(&installer.aff_path(), &installer.dic_path()) {
+            eprintln!("skipping: the installed dictionary did not load");
+            return false;
+        }
+        true
+    }
+
+    /// Never downloads; used so `install_with_downloader(false)` unpacks a
+    /// locally provided archive.
+    struct HttpDownloaderStub;
+    impl crate::models::Downloader for HttpDownloaderStub {
+        fn download(
+            &self,
+            _url: &str,
+            _writer: &mut dyn std::io::Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>),
+        ) -> Result<(), crate::models::ModelError> {
+            Err(crate::models::ModelError::Offline)
+        }
     }
 
     fn verdict_with_mini(words: &[&str], text: &str) -> Verdict {
@@ -705,13 +789,13 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Scenario tests against the real embedded lexicon. These carry the
+    // Scenario tests against the real installed lexicon. These carry the
     // observed live-corpus behavior; they run once scripts/fetch-lexicon.sh
     // has populated data/en-35.txt (always the case in CI).
     // ------------------------------------------------------------------
 
     #[test]
-    fn embedded_lexicon_lookup_is_case_insensitive() {
+    fn installed_lexicon_lookup_is_case_insensitive() {
         if !require_lexicon() {
             return;
         }
@@ -724,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_lexicon_covers_the_dialogue_corpus() {
+    fn installed_lexicon_covers_the_dialogue_corpus() {
         if !require_lexicon() {
             return;
         }
@@ -745,7 +829,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_lexicon_rejects_observed_garbage() {
+    fn installed_lexicon_rejects_observed_garbage() {
         if !require_lexicon() {
             return;
         }
@@ -769,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_lexicon_preserves_valid_dialogue() {
+    fn installed_lexicon_preserves_valid_dialogue() {
         if !require_lexicon() {
             return;
         }
@@ -791,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_lexicon_has_no_single_letter_or_short_hits_required() {
+    fn installed_lexicon_has_no_single_letter_or_short_hits_required() {
         if !require_lexicon() {
             return;
         }

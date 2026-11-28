@@ -13,9 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::prompt::PromptBuilder;
 
-pub use persistent::{
-    DEFAULT_HOT_CAPACITY, DEFAULT_MAX_BYTES, DEFAULT_MAX_ENTRIES, PersistentCacheConfig,
-};
+pub use persistent::{DEFAULT_HOT_CAPACITY, DEFAULT_MAX_ENTRIES, PersistentCacheConfig};
 
 /// The identity of one cached translation. Every component that can change
 /// the provider output is part of the key.
@@ -173,7 +171,7 @@ impl HotCache {
 }
 
 /// Two-tier translation cache: a bounded hot layer backed by a bounded
-/// persistent journal. Lookups check the hot layer first, then the journal.
+/// persistent store. Lookups check the hot layer first, then the store.
 pub struct TranslationCache {
     hot: HotCache,
     persistent: Option<persistent::PersistentStore>,

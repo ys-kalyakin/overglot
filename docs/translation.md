@@ -142,31 +142,34 @@ its exact context matches. Persistence therefore targets repeats within the
 same dialogue situation and repeats across application restarts, not
 context-free phrase matching.
 
-### Persistent journal
+### Persistent store
 
-The journal lives at `$XDG_CACHE_HOME/overglot/translations.jsonl`, falling
-back to `~/.cache/overglot/translations.jsonl`. When neither variable is usable
+The store lives at `$XDG_CACHE_HOME/overglot/translations.redb`, falling
+back to `~/.cache/overglot/translations.redb`. When neither variable is usable
 the application keeps the in-memory cache only. The directory is created mode
-`0700` and the file mode `0600`. Each line is one versioned JSON record:
-
-```json
-{"v":1,"key":{"normalized_text":"…","provider":"deepseek","model":"deepseek-flash","source_language":"ja","target_language":"ru","prompt_fingerprint":"…","prompt_options":"3:20","game_notes":"…"},"translation":"…","last_used_ms":1764000000000}
-```
+`0700` and the store file mode `0600`. Entries live in a single-file embedded
+key-value store (redb) keyed by the cache-key fingerprint; every value carries
+a recency timestamp and the stored key.
 
 - The hot layer holds up to **1,024** entries and evicts the least recently
-  used entry. Hits refresh recency.
-- The journal is bounded to **20,000** entries and **32 MiB**. When a limit is
-  exceeded, the newest entries are compacted into a temporary file that is
-  synced and renamed over the old journal; the survivors stay below 90% of
-  both limits to leave headroom.
-- At startup the journal is replayed into an offset index. Later records for
-  the same key replace earlier ones. An unreadable, truncated, or corrupt tail
-  is discarded and the recovered prefix is kept. If the file cannot be opened
-  or written at all, translation continues with the hot layer and a warning is
-  logged.
-- A clean shutdown flushes the journal. An abrupt termination can lose only
-  recent unflushed entries; previously written records remain readable.
-- A cache hit from the journal increments both `cache_hits` and the
+  used entry. Hits refresh recency, both in memory and in the store.
+- The store is bounded to **20,000** entries. When the limit is exceeded, the
+  least recently used entries are removed in place; the store never duplicates
+  records, so no separate size bound or compaction is needed.
+- At startup the store is opened, not replayed. An existing
+  `translations.jsonl` journal from a previous version is imported once (the
+  newest record per key wins, the entry limit is honored) and removed after
+  the import commits. A journal left unreadable still imports its valid
+  prefix; without any journal the store starts empty.
+- A missing store file is created without blocking startup. A file that
+  cannot be opened as a valid store is moved aside (`translations.redb.corrupt`)
+  and recreated empty. If the location cannot be created or written, or the
+  store is locked by another instance, translation continues with the hot
+  layer and a warning is logged.
+- Every write commits atomically and durably, so an abrupt termination loses
+  only the write in flight; all committed entries remain readable and no
+  partially written entry is ever visible.
+- A cache hit from the store increments both `cache_hits` and the
   `disk_cache_hits` diagnostic. A hot-layer hit increments only `cache_hits`.
 
 ### Invalidation and late results

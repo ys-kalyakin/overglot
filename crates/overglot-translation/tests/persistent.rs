@@ -1,6 +1,5 @@
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -11,7 +10,6 @@ fn config() -> PersistentCacheConfig {
     PersistentCacheConfig {
         hot_capacity: 2,
         max_entries: 100,
-        max_bytes: 1024 * 1024,
     }
 }
 
@@ -29,7 +27,26 @@ fn key(text: &str) -> CacheKey {
 }
 
 fn cache_path(dir: &Path) -> PathBuf {
+    dir.join("overglot").join("translations.redb")
+}
+
+fn legacy_path(dir: &Path) -> PathBuf {
     dir.join("overglot").join("translations.jsonl")
+}
+
+/// One line of the legacy append-only journal in its original format.
+fn legacy_record(key: &CacheKey, translation: &str, last_used_ms: u64) -> String {
+    format!(
+        r#"{{"v":1,"key":{},"translation":{},"last_used_ms":{}}}"#,
+        serde_json::to_string(key).unwrap(),
+        serde_json::to_string(translation).unwrap(),
+        last_used_ms
+    )
+}
+
+fn write_journal(path: &Path, lines: &[String]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, lines.join("\n") + "\n").unwrap();
 }
 
 #[test]
@@ -91,40 +108,7 @@ fn missing_file_is_created_with_owner_only_permissions() {
 }
 
 #[test]
-fn corrupt_tail_is_truncated_and_recovery_continues() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = cache_path(dir.path());
-    let stored = key("hello");
-
-    {
-        let mut cache = TranslationCache::open(&path, config());
-        cache.store_at(stored.clone(), "Привет".into(), 10);
-        cache.flush();
-    }
-    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-    writeln!(file, "this is not a journal record").unwrap();
-    drop(file);
-
-    let mut recovered = TranslationCache::open(&path, config());
-    assert_eq!(recovered.lookup_at(&stored, 20), Some("Привет"));
-    assert!(recovered.persistence_error().is_none());
-    assert!(
-        !fs::read_to_string(&path)
-            .unwrap()
-            .contains("this is not a journal record")
-    );
-
-    recovered.store_at(key("again"), "Ещё".into(), 30);
-    recovered.flush();
-    drop(recovered);
-
-    let mut reopened = TranslationCache::open(&path, config());
-    assert_eq!(reopened.lookup_at(&stored, 40), Some("Привет"));
-    assert_eq!(reopened.lookup_at(&key("again"), 40), Some("Ещё"));
-}
-
-#[test]
-fn an_unknown_record_version_is_discarded() {
+fn a_corrupt_store_is_recreated_and_repopulated() {
     let dir = tempfile::tempdir().unwrap();
     let path = cache_path(dir.path());
 
@@ -133,14 +117,24 @@ fn an_unknown_record_version_is_discarded() {
         cache.store_at(key("hello"), "Привет".into(), 10);
         cache.flush();
     }
-    let contents = fs::read_to_string(&path).unwrap();
-    let replaced = contents.replace("{\"v\":1", "{\"v\":999");
-    assert_ne!(contents, replaced);
-    fs::write(&path, replaced).unwrap();
+    fs::write(&path, vec![b'x'; 512]).unwrap();
 
-    let mut cache = TranslationCache::open(&path, config());
-    assert!(cache.lookup_at(&key("hello"), 20).is_none());
-    assert!(fs::read_to_string(&path).unwrap().is_empty());
+    let mut recovered = TranslationCache::open(&path, config());
+    assert!(
+        recovered.persistence_error().is_none(),
+        "an unusable store is replaced, not treated as a persistence failure"
+    );
+    assert!(
+        recovered.lookup_at(&key("hello"), 20).is_none(),
+        "entries of an unusable store are gone"
+    );
+
+    recovered.store_at(key("again"), "Ещё".into(), 30);
+    recovered.flush();
+    drop(recovered);
+
+    let mut reopened = TranslationCache::open(&path, config());
+    assert_eq!(reopened.lookup_at(&key("again"), 40), Some("Ещё"));
 }
 
 #[test]
@@ -152,7 +146,6 @@ fn hot_eviction_falls_back_to_disk_and_counts_a_disk_hit() {
     let config = PersistentCacheConfig {
         hot_capacity: 1,
         max_entries: 100,
-        max_bytes: 1024 * 1024,
     };
     let mut cache = TranslationCache::open(&path, config);
     cache.store_at(first.clone(), "1".into(), 10);
@@ -185,7 +178,7 @@ fn clear_removes_the_hot_and_persistent_layers() {
 
     let mut reopened = TranslationCache::open(&path, config());
     assert!(reopened.lookup_at(&stored, 30).is_none());
-    assert!(fs::read_to_string(&path).unwrap().is_empty());
+    assert_eq!(reopened.persistent_len(), 0);
 }
 
 #[test]
@@ -195,17 +188,17 @@ fn entry_limit_keeps_the_most_recent_entries() {
     let config = PersistentCacheConfig {
         hot_capacity: 1,
         max_entries: 3,
-        max_bytes: 1024 * 1024,
     };
     let mut cache = TranslationCache::open(&path, config);
     for index in 0..4 {
         cache.store_at(key(&format!("text {index}")), format!("{index}"), index);
     }
-    assert_eq!(cache.persistent_len(), 2, "compaction keeps 90% headroom");
+    assert_eq!(cache.persistent_len(), 3, "the store holds the entry limit");
 
     cache.store_at(key("text 4"), "4".into(), 4);
     assert_eq!(cache.persistent_len(), 3);
     assert!(cache.lookup_at(&key("text 0"), 10).is_none());
+    assert!(cache.lookup_at(&key("text 1"), 10).is_none());
     assert_eq!(cache.lookup_at(&key("text 2"), 10), Some("2"));
     assert_eq!(cache.lookup_at(&key("text 3"), 10), Some("3"));
     assert_eq!(cache.lookup_at(&key("text 4"), 10), Some("4"));
@@ -218,7 +211,6 @@ fn disk_lru_uses_hit_recency() {
     let config = PersistentCacheConfig {
         hot_capacity: 1,
         max_entries: 3,
-        max_bytes: 1024 * 1024,
     };
     let mut cache = TranslationCache::open(&path, config);
     cache.store_at(key("old"), "old".into(), 1);
@@ -227,68 +219,18 @@ fn disk_lru_uses_hit_recency() {
     assert_eq!(cache.lookup_at(&key("hot"), 10), Some("hot"));
 
     cache.store_at(key("newest"), "newest".into(), 4);
-    assert_eq!(cache.persistent_len(), 2);
+    assert_eq!(cache.persistent_len(), 3);
+    assert!(
+        cache.lookup_at(&key("old"), 20).is_none(),
+        "the least recently used entry is evicted"
+    );
     assert_eq!(cache.lookup_at(&key("hot"), 20), Some("hot"));
-    assert!(cache.lookup_at(&key("new"), 20).is_none());
+    assert_eq!(cache.lookup_at(&key("new"), 20), Some("new"));
     assert_eq!(cache.lookup_at(&key("newest"), 20), Some("newest"));
 }
 
 #[test]
-fn byte_limit_prunes_old_records() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = cache_path(dir.path());
-    let config = PersistentCacheConfig {
-        hot_capacity: 1,
-        max_entries: 1_000,
-        max_bytes: 4_096,
-    };
-    let mut cache = TranslationCache::open(&path, config);
-    let translation = "я".repeat(400);
-    for index in 0..20 {
-        cache.store_at(key(&format!("text {index}")), translation.clone(), index);
-    }
-    assert!(cache.persistent_bytes() <= config.max_bytes);
-    assert!(cache.persistent_len() > 0);
-    assert!(cache.persistent_len() < 20);
-
-    let newest = key("text 19");
-    cache.flush();
-    drop(cache);
-    let mut reopened = TranslationCache::open(&path, config);
-    assert_eq!(reopened.lookup_at(&newest, 100), Some(translation.as_str()));
-}
-
-#[test]
-fn a_failed_compaction_keeps_the_existing_journal_readable() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = cache_path(dir.path());
-    let temporary = path.with_file_name("translations.jsonl.tmp");
-    fs::create_dir_all(&temporary).unwrap();
-
-    let config = PersistentCacheConfig {
-        hot_capacity: 1,
-        max_entries: 1,
-        max_bytes: 1024 * 1024,
-    };
-    let first = key("first");
-    let second = key("second");
-    let mut cache = TranslationCache::open(&path, config);
-    cache.store_at(first.clone(), "1".into(), 10);
-    cache.store_at(second.clone(), "2".into(), 20);
-    assert!(cache.persistence_error().is_some());
-    assert_eq!(cache.lookup_at(&first, 30), Some("1"));
-    assert_eq!(cache.lookup_at(&second, 30), Some("2"));
-    cache.flush();
-    drop(cache);
-
-    let mut reopened = TranslationCache::open(&path, config);
-    assert!(reopened.persistence_error().is_some());
-    assert_eq!(reopened.lookup_at(&first, 40), Some("1"));
-    assert_eq!(reopened.lookup_at(&second, 40), Some("2"));
-}
-
-#[test]
-fn startup_prunes_an_oversized_journal() {
+fn startup_prunes_an_oversized_store() {
     let dir = tempfile::tempdir().unwrap();
     let path = cache_path(dir.path());
     {
@@ -297,7 +239,6 @@ fn startup_prunes_an_oversized_journal() {
             PersistentCacheConfig {
                 hot_capacity: 1,
                 max_entries: 100,
-                max_bytes: 1024 * 1024,
             },
         );
         for index in 0..10 {
@@ -311,16 +252,15 @@ fn startup_prunes_an_oversized_journal() {
         PersistentCacheConfig {
             hot_capacity: 1,
             max_entries: 3,
-            max_bytes: 1024 * 1024,
         },
     );
-    assert_eq!(reopened.persistent_len(), 2);
+    assert_eq!(reopened.persistent_len(), 3);
     assert!(reopened.lookup_at(&key("text 0"), 20).is_none());
     assert_eq!(reopened.lookup_at(&key("text 9"), 20), Some("9"));
 }
 
 #[test]
-fn an_oversized_journal_is_pruned_and_still_accepts_translations() {
+fn an_oversized_store_is_pruned_and_still_accepts_translations() {
     let dir = tempfile::tempdir().unwrap();
     let path = cache_path(dir.path());
     let translation = "я".repeat(100);
@@ -331,7 +271,6 @@ fn an_oversized_journal_is_pruned_and_still_accepts_translations() {
             PersistentCacheConfig {
                 hot_capacity: 1,
                 max_entries: 100,
-                max_bytes: 10 * 1024 * 1024,
             },
         );
         for index in 0..50 {
@@ -343,14 +282,9 @@ fn an_oversized_journal_is_pruned_and_still_accepts_translations() {
     let limits = PersistentCacheConfig {
         hot_capacity: 1,
         max_entries: 5,
-        max_bytes: 2_048,
     };
     let mut cache = TranslationCache::open(&path, limits);
-    assert!(cache.persistent_len() <= 4, "90% entry headroom");
-    assert!(
-        cache.persistent_bytes() <= 2_048 * 9 / 10,
-        "90% byte headroom"
-    );
+    assert_eq!(cache.persistent_len(), 5);
 
     let fresh = key("fresh");
     cache.store_at(fresh.clone(), "свежий".into(), 1_000);
@@ -362,7 +296,7 @@ fn an_unusable_location_falls_back_to_the_hot_layer() {
     let dir = tempfile::tempdir().unwrap();
     let blocker = dir.path().join("blocker");
     fs::write(&blocker, b"not a directory").unwrap();
-    let path = blocker.join("overglot").join("translations.jsonl");
+    let path = blocker.join("overglot").join("translations.redb");
 
     let mut cache = TranslationCache::open(&path, config());
     assert!(cache.persistence_error().is_some());
@@ -370,4 +304,137 @@ fn an_unusable_location_falls_back_to_the_hot_layer() {
     cache.store_at(stored.clone(), "Привет".into(), 10);
     assert_eq!(cache.lookup_at(&stored, 20), Some("Привет"));
     assert!(!path.exists());
+}
+
+#[test]
+fn a_locked_store_degrades_to_memory_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cache_path(dir.path());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _holder = redb::Database::create(&path).expect("the test holds the store lock");
+
+    let mut cache = TranslationCache::open(&path, config());
+    assert!(
+        cache.persistence_error().is_some(),
+        "a store locked by another instance degrades to memory only"
+    );
+    cache.store_at(key("hello"), "Привет".into(), 10);
+    assert_eq!(cache.lookup_at(&key("hello"), 20), Some("Привет"));
+}
+
+#[test]
+fn migration_imports_a_legacy_journal_and_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cache_path(dir.path());
+    let legacy = legacy_path(dir.path());
+    let hello = key("hello");
+    write_journal(
+        &legacy,
+        &[
+            legacy_record(&hello, "старый", 10),
+            legacy_record(&hello, "новый", 20),
+            legacy_record(&key("bye"), "Пока", 30),
+        ],
+    );
+
+    let mut cache = TranslationCache::open(&path, config());
+    assert_eq!(cache.lookup_at(&hello, 40), Some("новый"));
+    assert_eq!(cache.lookup_at(&key("bye"), 40), Some("Пока"));
+    assert_eq!(cache.persistent_len(), 2);
+    assert!(
+        !legacy.exists(),
+        "the journal is removed after a successful import"
+    );
+
+    drop(cache);
+    let mut reopened = TranslationCache::open(&path, config());
+    assert_eq!(reopened.lookup_at(&hello, 50), Some("новый"));
+}
+
+#[test]
+fn migration_honors_the_entry_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cache_path(dir.path());
+    let legacy = legacy_path(dir.path());
+    let records: Vec<String> = (0..5)
+        .map(|index| legacy_record(&key(&format!("text {index}")), &index.to_string(), index))
+        .collect();
+    write_journal(&legacy, &records);
+
+    let mut cache = TranslationCache::open(
+        &path,
+        PersistentCacheConfig {
+            hot_capacity: 1,
+            max_entries: 2,
+        },
+    );
+    assert_eq!(cache.persistent_len(), 2);
+    assert!(cache.lookup_at(&key("text 0"), 10).is_none());
+    assert_eq!(cache.lookup_at(&key("text 3"), 10), Some("3"));
+    assert_eq!(cache.lookup_at(&key("text 4"), 10), Some("4"));
+    assert!(!legacy.exists());
+}
+
+#[test]
+fn a_partially_corrupt_legacy_journal_imports_its_valid_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cache_path(dir.path());
+    let legacy = legacy_path(dir.path());
+    write_journal(
+        &legacy,
+        &[
+            legacy_record(&key("good"), "Год", 10),
+            "this is not a journal record".to_owned(),
+            legacy_record(&key("lost"), "Потеряно", 20),
+        ],
+    );
+
+    let mut cache = TranslationCache::open(&path, config());
+    assert_eq!(cache.lookup_at(&key("good"), 30), Some("Год"));
+    assert!(
+        cache.lookup_at(&key("lost"), 30).is_none(),
+        "entries after the first unusable record are not imported"
+    );
+    assert!(!legacy.exists(), "a processed journal is removed");
+}
+
+#[test]
+fn migration_runs_only_when_the_store_is_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = cache_path(dir.path());
+    let legacy = legacy_path(dir.path());
+
+    {
+        let mut cache = TranslationCache::open(&path, config());
+        cache.store_at(key("hello"), "Привет".into(), 10);
+        cache.flush();
+    }
+    write_journal(&legacy, &[legacy_record(&key("late"), "Поздно", 99)]);
+
+    let mut reopened = TranslationCache::open(&path, config());
+    assert!(
+        reopened.lookup_at(&key("late"), 20).is_none(),
+        "an existing store is not migrated again"
+    );
+    assert!(
+        legacy.exists(),
+        "the journal is left alone when not migrated"
+    );
+}
+
+#[test]
+fn a_store_file_named_like_the_journal_is_never_self_migrated() {
+    // Regression: a cache path ending in `.jsonl` must not treat its own
+    // store file as a legacy journal and delete it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("translations.jsonl");
+    let mut cache = TranslationCache::open(&path, config());
+    cache.store_at(key("hello"), "Привет".into(), 10);
+    cache.flush();
+    assert!(path.exists());
+    drop(cache);
+
+    let mut reopened = TranslationCache::open(&path, config());
+    assert_eq!(reopened.lookup_at(&key("hello"), 20), Some("Привет"));
+    assert!(path.exists());
 }

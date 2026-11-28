@@ -1193,11 +1193,10 @@ fn diagnostics_defaults_are_empty() {
 #[test]
 fn a_repeated_line_is_served_from_disk_after_reopening_the_pipeline() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("overglot").join("translations.jsonl");
+    let path = dir.path().join("overglot").join("translations.redb");
     let cache_config = PersistentCacheConfig {
         hot_capacity: 1,
         max_entries: 100,
-        max_bytes: 1024 * 1024,
     };
 
     {
@@ -1238,14 +1237,13 @@ fn synthetic_key(index: usize) -> CacheKey {
 #[test]
 fn an_oversized_journal_does_not_block_new_translations() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("overglot").join("translations.jsonl");
+    let path = dir.path().join("overglot").join("translations.redb");
     {
         let mut seed = TranslationCache::open(
             &path,
             PersistentCacheConfig {
                 hot_capacity: 1,
                 max_entries: 100,
-                max_bytes: 10 * 1024 * 1024,
             },
         );
         for index in 0..50 {
@@ -1259,7 +1257,6 @@ fn an_oversized_journal_does_not_block_new_translations() {
         PersistentCacheConfig {
             hot_capacity: 1,
             max_entries: 5,
-            max_bytes: 2_048,
         },
     );
     let mut h = Harness::with_cache(config(), cache);

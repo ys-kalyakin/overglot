@@ -25,8 +25,8 @@ pub fn config_path_from(
     base.join("overglot").join("config.toml")
 }
 
-/// Default translation cache file: `$XDG_CACHE_HOME/overglot/translations.jsonl`
-/// or `~/.cache/overglot/translations.jsonl`. Returns `None` when neither
+/// Default translation cache file: `$XDG_CACHE_HOME/overglot/translations.redb`
+/// or `~/.cache/overglot/translations.redb`. Returns `None` when neither
 /// variable is usable, so callers can run without persistence instead of
 /// writing into an arbitrary directory.
 pub fn default_translation_cache_path() -> Option<PathBuf> {
@@ -45,7 +45,7 @@ pub fn translation_cache_path_from(
                 .filter(|path| !path.as_os_str().is_empty())
                 .map(|home| home.join(".cache"))
         })?;
-    Some(base.join("overglot").join("translations.jsonl"))
+    Some(base.join("overglot").join("translations.redb"))
 }
 
 #[cfg(test)]
@@ -56,7 +56,7 @@ mod tests {
     fn cache_xdg_home_wins() {
         assert_eq!(
             translation_cache_path_from(Some("/tmp/xdg".into()), Some("/home/user".into())),
-            Some(PathBuf::from("/tmp/xdg/overglot/translations.jsonl"))
+            Some(PathBuf::from("/tmp/xdg/overglot/translations.redb"))
         );
     }
 
@@ -65,7 +65,7 @@ mod tests {
         assert_eq!(
             translation_cache_path_from(None, Some("/home/user".into())),
             Some(PathBuf::from(
-                "/home/user/.cache/overglot/translations.jsonl"
+                "/home/user/.cache/overglot/translations.redb"
             ))
         );
     }
@@ -75,7 +75,7 @@ mod tests {
         assert_eq!(
             translation_cache_path_from(Some("".into()), Some("/home/user".into())),
             Some(PathBuf::from(
-                "/home/user/.cache/overglot/translations.jsonl"
+                "/home/user/.cache/overglot/translations.redb"
             ))
         );
         assert_eq!(

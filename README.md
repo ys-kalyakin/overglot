@@ -49,8 +49,8 @@ Every command below is run from the repository root and was verified in a
 clean shell on the reference machine.
 
 ```sh
-# Generate the embedded English lexicon for the OCR gibberish filter
-# (idempotent; see "Embedded English lexicon" below).
+# Fetch the English dictionary archive for the gibberish filter tests
+# (idempotent; the app itself downloads it on first start).
 ./scripts/fetch-lexicon.sh
 
 # Check the whole workspace.
@@ -94,26 +94,30 @@ downloading the OCR models. Until all items are complete the pipeline stays
 idle. A credential-free local endpoint completes the provider step without a
 key.
 
-### Embedded English lexicon
+### English dictionary on first start
 
-The OCR crate embeds a normalized English word list (~345 KB) that powers the
-English gibberish filter; the list is **not** committed to the repository.
-`scripts/fetch-lexicon.sh` generates it from the upstream ESDB/SCOWL checkout
-pinned in `crates/overglot-ocr/data/lexicon.toml` (requires `git`, `python3`
-with its `sqlite3` module, `make`, and `sha256sum`), verifies the pinned
-SHA-256, and installs `crates/overglot-ocr/data/en-35.txt` atomically.
-Re-running the script is a no-op when the installed file matches the manifest.
+The English gibberish filter consults the official upstream Hunspell `en_US`
+dictionary (187 KB archive), which is **not** committed to the repository and
+no longer embedded in the binary. On first start the application downloads
+the archive from the URL pinned in `crates/overglot-ocr/data/lexicon.toml`
+(the release asset of the same upstream ESDB repository the dictionary comes
+from), verifies the pinned byte size and SHA-256, unpacks the `.aff`/`.dic`
+pair, and installs it atomically under `$XDG_DATA_HOME/overglot/lexicon/`
+(the same directory scheme as the OCR models). A matching installed
+dictionary is never re-downloaded.
 
-- Offline or vendored builds can place a pre-generated `en-35.txt` at that
-  path instead of fetching; `build.rs` verifies it against the manifest.
-- Building without a valid list works and only emits a `cargo:warning`; the
-  filter then fails open (no English block is lexically rejected) with a
-  one-time runtime warning.
-- Release builds must set `OVERGLOT_REQUIRE_LEXICON=1` so a missing or
-  invalid list fails the build; the release CI workflow runs the fetch step
-  and caches the generated file by its manifest hash.
+- While the dictionary is absent — first start offline, a failed download,
+  or a checksum mismatch — the filter fails open (no English block is
+  lexically rejected) with a logged warning, and the installation is
+  retried on the next start.
+- The word oracle is the pure-Rust `spellbook` checker over the Hunspell
+  dictionary, so the effective vocabulary is the full set of Hunspell
+  wordforms (the raw `en_US.dic` holds 47,551 entries).
+- `scripts/fetch-lexicon.sh` downloads and verifies the same pinned archive
+  for tests and CI (requires `curl` or `wget`, and `sha256sum`); re-running
+  it is a no-op when the archive matches the manifest.
 
-Provenance, the generation recipe, and the checksum are documented in
+Provenance and the checksum are documented in
 `crates/overglot-ocr/data/README.md`; the filtering behavior in `docs/ocr.md`.
 
 ## License
@@ -287,20 +291,20 @@ A credential-free endpoint is allowed when `api_key_required = false`.
 ### Translation cache
 
 Completed translations persist across restarts so a repeated line with the same
-exact context is served without a provider request. The cache is an append-only
-journal at `$XDG_CACHE_HOME/overglot/translations.jsonl`, falling back to
-`~/.cache/overglot/translations.jsonl`; the directory is mode `0700` and the
-file mode `0600`. The hot layer keeps 1,024 entries, and the journal is bounded
-to 20,000 entries and 32 MiB with least-recently-used pruning and automatic
-compaction.
+exact context is served without a provider request. The cache is a single-file
+embedded key-value store (redb) at `$XDG_CACHE_HOME/overglot/translations.redb`,
+falling back to `~/.cache/overglot/translations.redb`; the directory is mode
+`0700` and the file mode `0600`. The hot layer keeps 1,024 entries, and the
+store is bounded to 20,000 entries with least-recently-used pruning.
 
 Context components are part of the cache key. Changing the provider endpoint,
 model, target language, game notes, or context settings makes earlier entries
-unreachable for the new context, but it does not clear the journal; switching
+unreachable for the new context, but it does not clear the store; switching
 game profiles also preserves the cache, so returning to a profile can reuse its
-translations. The journal's existing entry and size bounds prune old entries.
-To reset it manually, stop the application and delete the journal; the next run
-starts empty and recreates the file. Deleting it is safe and is the rollback
+translations. An existing `translations.jsonl` journal from a previous version
+is imported once on first start of the new store and removed afterwards. To
+reset the cache manually, stop the application and delete the store file; the
+next run starts empty and recreates it. Deleting it is safe and is the rollback
 path for the persistent cache.
 
 ### Models

@@ -3,5 +3,5 @@
 **/*.log
 .idea/
 .vscode/
-# Generated English lexicon; reproduce with scripts/fetch-lexicon.sh.
-/crates/overglot-ocr/data/en-35.txt
+# Downloaded upstream dictionary archive; fetch with scripts/fetch-lexicon.sh.
+/crates/overglot-ocr/data/hunspell-en_US.zip

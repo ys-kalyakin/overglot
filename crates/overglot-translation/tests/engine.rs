@@ -65,11 +65,10 @@ async fn cache_hit_does_not_call_the_translator_again() {
 #[tokio::test]
 async fn a_persistent_cache_hit_does_not_call_the_translator() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("overglot").join("translations.jsonl");
+    let path = dir.path().join("overglot").join("translations.redb");
     let config = PersistentCacheConfig {
         hot_capacity: 1,
         max_entries: 100,
-        max_bytes: 1024 * 1024,
     };
     let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let req = request("こんにちは");

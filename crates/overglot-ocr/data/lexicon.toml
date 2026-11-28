@@ -1,9 +1,10 @@
 # English lexicon manifest for the OCR gibberish filter.
 #
-# The normalized word list (`en-35.txt` next to this manifest) is generated
-# from the upstream ESDB (formerly SCOWLv2) checkout pinned below and is NOT
-# committed to this repository. `scripts/fetch-lexicon.sh` regenerates it,
-# verifies it against this manifest, and installs it atomically.
+# The filter consults the official Hunspell en_US dictionary published by
+# the upstream ESDB (formerly SCOWLv2) release pinned below. On first start
+# the application downloads `artifact_url`, verifies it against `size` and
+# `sha256`, unpacks the `.aff`/`.dic` pair, and installs it under the local
+# data directory. Nothing is generated or embedded at build time.
 #
 # License: MIT-like ESDB terms; see `NOTICE.md` at the repository root and
 # the upstream `Copyright` file:
@@ -13,11 +14,15 @@
 language = "en"
 source_repository = "https://github.com/en-wl/wordlist"
 source_tag = "rel-2026.02.25"
-scowl_size = 35
-spellings = "A"
-variant_level = 1
-# Generation: ./scowl --db scowl.db word-list 35 A 1, split into alphabetic
-# tokens, lowercased, de-duplicated, and sorted (one word per line).
-size = 345191
-sha256 = "19de9d39474325ad82ad6a4997d2de1493a3f22256f930c0c0ece7eb00ae6194"
-words = 38900
+# The pinned upstream release asset: the American English Hunspell
+# dictionary. Its bytes are frozen by `size` and `sha256`, so a stale or
+# tampered asset fails verification and OCR fails open until the pinned
+# upstream tag ships a new archive.
+artifact_url = "https://github.com/en-wl/wordlist/releases/download/rel-2026.02.25/hunspell-en_US-2026.02.25.zip"
+artifact_aff = "en_US.aff"
+artifact_dic = "en_US.dic"
+size = 187271
+sha256 = "ac8e73310e951d88c52c2cf2ba54ceaca34f8486a81630ac8a75dc5f931179f9"
+# Dictionary contents: 47,551 entries in en_US.dic; the runtime checker
+# (spellbook) expands affix rules on demand, so the effective vocabulary is
+# the full set of Hunspell wordforms.

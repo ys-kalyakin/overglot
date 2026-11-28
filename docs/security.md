@@ -57,9 +57,9 @@ delimiter boundary in `crates/overglot-translation/tests/prompt.rs`.
 
 Production does not write frames or screenshots. The translation cache is the
 only persistent copy of recognized subtitle text and translations:
-`$XDG_CACHE_HOME/overglot/translations.jsonl` (fallback
-`~/.cache/overglot/translations.jsonl`), with the directory mode `0700` and the
-journal mode `0600`. It is bounded to 20,000 entries and 32 MiB and can be
+`$XDG_CACHE_HOME/overglot/translations.redb` (fallback
+`~/.cache/overglot/translations.redb`), with the directory mode `0700` and the
+store file mode `0600`. It is bounded to 20,000 entries and can be
 deleted at any time to remove the stored text.
 
 The ignored `portal_live` test writes `/tmp/overglot-live-full.ppm` and

@@ -1,33 +1,42 @@
-//! Bounded on-disk journal for cached translations.
+//! Bounded single-file key-value store for cached translations.
+//!
+//! Entries live in a `redb` database keyed by the cache-key fingerprint.
+//! Every commit is durable and atomic, so a store is opened instead of
+//! replayed, updates happen in place, and an unusable file is recreated
+//! instead of repaired.
 
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    fs::{self, File},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
 };
 
+use redb::{
+    Database, DatabaseError, ReadableTable, ReadableTableMetadata, StorageError, TableDefinition,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 use crate::cache::CacheKey;
 
-const JOURNAL_VERSION: u32 = 1;
+const STORE_VERSION: u32 = 1;
+const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("translations");
+/// Recency timestamp kept in front of every encoded record value so a
+/// startup scan can order entries without decoding their bodies.
+const RECENCY_BYTES: usize = 8;
 
 /// Hot-layer capacity used by the application.
 pub const DEFAULT_HOT_CAPACITY: usize = 1_024;
 /// Default maximum number of entries retained in the persistent store.
 pub const DEFAULT_MAX_ENTRIES: usize = 20_000;
-/// Default maximum size of the persistent journal.
-pub const DEFAULT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Limits and hot-layer capacity for a persistent translation cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PersistentCacheConfig {
     pub hot_capacity: usize,
     pub max_entries: usize,
-    pub max_bytes: u64,
 }
 
 impl Default for PersistentCacheConfig {
@@ -35,7 +44,6 @@ impl Default for PersistentCacheConfig {
         Self {
             hot_capacity: DEFAULT_HOT_CAPACITY,
             max_entries: DEFAULT_MAX_ENTRIES,
-            max_bytes: DEFAULT_MAX_BYTES,
         }
     }
 }
@@ -45,40 +53,64 @@ impl PersistentCacheConfig {
         Self {
             hot_capacity: self.hot_capacity.max(1),
             max_entries: self.max_entries.max(1),
-            max_bytes: self.max_bytes.max(1),
         }
     }
 }
 
+/// The body stored under a fingerprint. The recency timestamp travels in the
+/// value prefix, not here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct JournalRecord {
+struct StoredRecord {
+    v: u32,
+    key: CacheKey,
+    translation: String,
+}
+
+impl StoredRecord {
+    fn new(key: CacheKey, translation: String) -> Self {
+        Self {
+            v: STORE_VERSION,
+            key,
+            translation,
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let record: Self = serde_json::from_slice(bytes).ok()?;
+        (record.v == STORE_VERSION).then_some(record)
+    }
+}
+
+/// Splits an encoded value into its recency prefix and record body.
+fn decode_value(bytes: &[u8]) -> Option<(u64, StoredRecord)> {
+    let (prefix, body) = bytes.split_at_checked(RECENCY_BYTES)?;
+    let last_used_ms = u64::from_be_bytes(prefix.try_into().ok()?);
+    Some((last_used_ms, StoredRecord::decode(body)?))
+}
+
+fn encode_value(last_used_ms: u64, record: &StoredRecord) -> Vec<u8> {
+    let mut value = Vec::with_capacity(RECENCY_BYTES + 64);
+    value.extend_from_slice(&last_used_ms.to_be_bytes());
+    // Encoding a record of plain strings cannot fail; fall back to an empty
+    // value that decode rejects rather than panicking.
+    serde_json::to_writer(&mut value, record).ok();
+    value
+}
+
+/// One line of the legacy append-only journal left by previous versions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LegacyRecord {
     v: u32,
     key: CacheKey,
     translation: String,
     last_used_ms: u64,
 }
 
-impl JournalRecord {
-    fn new(key: CacheKey, translation: String, last_used_ms: u64) -> Self {
-        Self {
-            v: JOURNAL_VERSION,
-            key,
-            translation,
-            last_used_ms,
-        }
-    }
-
+impl LegacyRecord {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let record: Self = serde_json::from_slice(bytes).ok()?;
-        (record.v == JOURNAL_VERSION).then_some(record)
+        (record.v == STORE_VERSION).then_some(record)
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RecordRef {
-    offset: u64,
-    len: u32,
-    last_used_ms: u64,
 }
 
 /// Best-effort persistent store. When the file cannot be used, `inner` is
@@ -125,17 +157,15 @@ impl PersistentStore {
     }
 
     pub(crate) fn flush(&mut self) {
-        if let Some(inner) = &mut self.inner {
-            inner.flush();
-        }
+        // Every committed transaction is already durable; nothing is buffered.
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.inner.as_ref().map_or(0, |inner| inner.index.len())
+        self.inner.as_ref().map_or(0, |inner| inner.recency.len())
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.inner.as_ref().map_or(0, |inner| inner.bytes)
+        self.inner.as_ref().map_or(0, |inner| inner.stored_bytes())
     }
 
     pub(crate) fn error(&self) -> Option<&str> {
@@ -145,25 +175,13 @@ impl PersistentStore {
     }
 }
 
-impl Drop for PersistentStore {
-    fn drop(&mut self) {
-        if let Some(inner) = &mut self.inner
-            && let Err(error) = inner.writer.sync_data()
-        {
-            tracing::warn!(%error, "could not flush the translation cache on drop");
-        }
-    }
-}
-
 struct StoreInner {
     path: PathBuf,
     config: PersistentCacheConfig,
-    reader: File,
-    writer: File,
-    index: HashMap<[u8; 32], RecordRef>,
-    bytes: u64,
-    read_only: bool,
-    needs_rewrite: bool,
+    db: Database,
+    /// Fingerprint to recency timestamp, mirroring the stored values so
+    /// eviction order is known without touching the database.
+    recency: HashMap<[u8; 32], u64>,
     error: Option<String>,
 }
 
@@ -182,213 +200,264 @@ impl StoreInner {
             })?;
         }
 
-        let writer = open_append(&path)
-            .map_err(|error| format!("could not open {}: {error}", path.display()))?;
-        let reader_file = File::open(&path)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        let mut reader = BufReader::new(reader_file);
-        let (index, valid_bytes, corrupt_at) = replay(&mut reader)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        let reader = reader.into_inner();
+        let (db, created_fresh) = open_database(&path)?;
+        set_owner_only(&path);
+        ensure_table(&db)?;
 
         let mut store = Self {
             path,
             config,
-            reader,
-            writer,
-            index,
-            bytes: valid_bytes,
-            read_only: false,
-            needs_rewrite: false,
+            db,
+            recency: HashMap::new(),
             error: None,
         };
 
-        if let Some(offset) = corrupt_at {
-            match store.writer.set_len(offset) {
-                Ok(()) => {
-                    store.bytes = offset;
-                    tracing::warn!(
-                        offset,
-                        "discarded an unusable tail of the translation cache"
-                    );
-                }
-                Err(error) => {
-                    store.read_only = true;
-                    store.note_error(format!(
-                        "could not truncate the unusable translation cache tail: {error}"
-                    ));
-                }
-            }
+        if created_fresh
+            && let Some(legacy) = legacy_journal_path(&store.path)
+            && legacy.exists()
+        {
+            store.migrate(&legacy);
         }
 
+        store.load_recency();
         store.prune_if_needed();
         Ok(store)
     }
 
     fn lookup(&mut self, key: &CacheKey, now_ms: u64) -> Option<String> {
         let fingerprint = key.fingerprint();
-        let record_ref = *self.index.get(&fingerprint)?;
-        let mut buffer = vec![0u8; record_ref.len as usize];
-        self.reader.seek(SeekFrom::Start(record_ref.offset)).ok()?;
-        self.reader.read_exact(&mut buffer).ok()?;
-        let body = buffer.strip_suffix(b"\n").unwrap_or(&buffer);
-        let record = JournalRecord::decode(body)?;
+        let (last_used, record) = {
+            let read_txn = self.db.begin_read().ok()?;
+            let table = read_txn.open_table(TABLE).ok()?;
+            let guard = table.get(fingerprint.as_slice()).ok()??;
+            decode_value(guard.value())?
+        };
         if &record.key != key {
             return None;
         }
-        if let Some(entry) = self.index.get_mut(&fingerprint) {
-            entry.last_used_ms = now_ms;
+        if now_ms > last_used
+            && let Err(error) = self.write_value(&fingerprint, key, &record.translation, now_ms)
+        {
+            self.note_error(format!(
+                "could not refresh a translation cache entry: {error}"
+            ));
         }
+        self.recency.insert(fingerprint, now_ms);
         Some(record.translation)
     }
 
     fn store(&mut self, key: &CacheKey, translation: &str, now_ms: u64) -> bool {
-        if self.read_only {
+        let fingerprint = key.fingerprint();
+        if let Err(error) = self.write_value(&fingerprint, key, translation, now_ms) {
+            self.note_error(format!("could not write to the translation cache: {error}"));
             return false;
         }
-        if self.needs_rewrite
-            && let Err(error) = self.compact()
-        {
-            self.note_error(format!("could not rewrite the translation cache: {error}"));
-            return false;
-        }
-
-        let record = JournalRecord::new(key.clone(), translation.to_owned(), now_ms);
-        let mut line = match serde_json::to_vec(&record) {
-            Ok(line) => line,
-            Err(error) => {
-                self.note_error(format!(
-                    "could not encode a translation cache record: {error}"
-                ));
-                return false;
-            }
-        };
-        line.push(b'\n');
-
-        let offset = self.bytes;
-        let len = line.len() as u64;
-        if let Err(error) = self.writer.write_all(&line) {
-            if self.writer.set_len(offset).is_err() {
-                self.read_only = true;
-            }
-            self.note_error(format!(
-                "could not append to the translation cache: {error}"
-            ));
-            return false;
-        }
-        self.bytes = offset + len;
-        self.index.insert(
-            key.fingerprint(),
-            RecordRef {
-                offset,
-                len: len as u32,
-                last_used_ms: now_ms,
-            },
-        );
+        self.recency.insert(fingerprint, now_ms);
         self.prune_if_needed();
         true
     }
 
-    fn clear(&mut self) {
-        self.index.clear();
-        self.bytes = 0;
-        if let Err(error) = self.writer.set_len(0) {
-            self.needs_rewrite = true;
-            self.note_error(format!("could not truncate the translation cache: {error}"));
-        } else {
-            self.needs_rewrite = false;
+    fn write_value(
+        &self,
+        fingerprint: &[u8; 32],
+        key: &CacheKey,
+        translation: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let record = StoredRecord::new(key.clone(), translation.to_owned());
+        let value = encode_value(now_ms, &record);
+        let transaction = self.db.begin_write().map_err(|error| error.to_string())?;
+        {
+            let mut table = transaction
+                .open_table(TABLE)
+                .map_err(|error| error.to_string())?;
+            table
+                .insert(fingerprint.as_slice(), value.as_slice())
+                .map_err(|error| error.to_string())?;
         }
+        transaction.commit().map_err(|error| error.to_string())
     }
 
-    fn flush(&mut self) {
-        if let Err(error) = self.writer.sync_data() {
-            self.note_error(format!("could not flush the translation cache: {error}"));
+    fn clear(&mut self) {
+        if let Err(error) = self.remove_all() {
+            self.note_error(format!("could not clear the translation cache: {error}"));
+            return;
         }
+        self.recency.clear();
+    }
+
+    fn remove_all(&self) -> Result<(), String> {
+        let transaction = self.db.begin_write().map_err(|error| error.to_string())?;
+        {
+            let mut table = transaction
+                .open_table(TABLE)
+                .map_err(|error| error.to_string())?;
+            let keys: Vec<Vec<u8>> = table
+                .iter()
+                .map_err(|error| error.to_string())?
+                .filter_map(|item| item.ok())
+                .map(|(key, _)| key.value().to_vec())
+                .collect();
+            for key in keys {
+                table
+                    .remove(key.as_slice())
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        transaction.commit().map_err(|error| error.to_string())
     }
 
     fn prune_if_needed(&mut self) {
-        if self.index.len() <= self.config.max_entries && self.bytes <= self.config.max_bytes {
+        if self.recency.len() <= self.config.max_entries {
             return;
         }
-        if let Err(error) = self.compact() {
-            self.note_error(format!("could not compact the translation cache: {error}"));
+        let mut entries: Vec<([u8; 32], u64)> = self
+            .recency
+            .iter()
+            .map(|(&key, &value)| (key, value))
+            .collect();
+        entries.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+        let excess = self.recency.len() - self.config.max_entries;
+        let victims: Vec<[u8; 32]> = entries
+            .into_iter()
+            .take(excess)
+            .map(|(key, _)| key)
+            .collect();
+
+        if let Err(error) = self.remove_entries(&victims) {
+            self.note_error(format!("could not prune the translation cache: {error}"));
+            return;
+        }
+        for fingerprint in &victims {
+            self.recency.remove(fingerprint);
         }
     }
 
-    fn compact(&mut self) -> io::Result<()> {
-        let mut records = Vec::with_capacity(self.index.len());
-        for (&fingerprint, &record_ref) in &self.index {
-            let mut buffer = vec![0u8; record_ref.len as usize];
-            self.reader.seek(SeekFrom::Start(record_ref.offset))?;
-            self.reader.read_exact(&mut buffer)?;
-            let body = buffer.strip_suffix(b"\n").unwrap_or(&buffer);
-            let Some(record) = JournalRecord::decode(body) else {
-                continue;
-            };
-            if record.key.fingerprint() != fingerprint {
-                continue;
+    fn remove_entries(&self, victims: &[[u8; 32]]) -> Result<(), String> {
+        let transaction = self.db.begin_write().map_err(|error| error.to_string())?;
+        {
+            let mut table = transaction
+                .open_table(TABLE)
+                .map_err(|error| error.to_string())?;
+            for fingerprint in victims {
+                table
+                    .remove(fingerprint.as_slice())
+                    .map_err(|error| error.to_string())?;
             }
-            records.push((record, record_ref.last_used_ms));
         }
-        records.sort_by(|left, right| {
-            right
-                .1
-                .cmp(&left.1)
-                .then_with(|| left.0.key.fingerprint().cmp(&right.0.key.fingerprint()))
-        });
+        transaction.commit().map_err(|error| error.to_string())
+    }
 
-        let entry_limit = (self.config.max_entries.saturating_mul(9) / 10).max(1);
-        let byte_limit = (self.config.max_bytes.saturating_mul(9) / 10).max(1);
-        let mut selected = Vec::new();
-        let mut selected_bytes = 0u64;
-        for (mut record, last_used_ms) in records {
-            if selected.len() >= entry_limit {
-                break;
+    /// Imports a legacy append-only journal into the fresh store. The newest
+    /// line per key wins, the entry limit is honored, and the journal is
+    /// removed only after a successful commit.
+    fn migrate(&mut self, legacy: &Path) {
+        let Some(records) = read_journal(legacy, self.config.max_entries) else {
+            tracing::warn!(
+                path = %legacy.display(),
+                "could not read the legacy translation cache journal; starting empty"
+            );
+            return;
+        };
+        let transaction = match self.db.begin_write() {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                self.note_error(format!(
+                    "could not import the legacy translation cache journal: {error}"
+                ));
+                return;
             }
-            record.last_used_ms = last_used_ms;
-            let line_len = serde_json::to_vec(&record).map_err(json_error)?.len() as u64 + 1;
-            if selected_bytes.saturating_add(line_len) > byte_limit {
-                continue;
+        };
+        let result = (|| -> Result<(), String> {
+            {
+                let mut table = transaction
+                    .open_table(TABLE)
+                    .map_err(|error| error.to_string())?;
+                for (fingerprint, record) in &records {
+                    let stored = StoredRecord {
+                        v: STORE_VERSION,
+                        key: record.key.clone(),
+                        translation: record.translation.clone(),
+                    };
+                    let value = encode_value(record.last_used_ms, &stored);
+                    table
+                        .insert(fingerprint.as_slice(), value.as_slice())
+                        .map_err(|error| error.to_string())?;
+                }
             }
-            selected_bytes += line_len;
-            selected.push((record, line_len));
-        }
-
-        let temporary = temporary_path(&self.path);
-        let result = (|| -> io::Result<()> {
-            let mut temporary_file = open_truncated(&temporary)?;
-            let mut index = HashMap::with_capacity(selected.len());
-            let mut offset = 0u64;
-            for (record, line_len) in &selected {
-                let line = serde_json::to_vec(record).map_err(json_error)?;
-                temporary_file.write_all(&line)?;
-                temporary_file.write_all(b"\n")?;
-                index.insert(
-                    record.key.fingerprint(),
-                    RecordRef {
-                        offset,
-                        len: *line_len as u32,
-                        last_used_ms: record.last_used_ms,
-                    },
-                );
-                offset += *line_len;
-            }
-            temporary_file.sync_all()?;
-            drop(temporary_file);
-            fs::rename(&temporary, &self.path)?;
-
-            self.reader = File::open(&self.path)?;
-            self.writer = open_append(&self.path)?;
-            self.index = index;
-            self.bytes = offset;
-            self.needs_rewrite = false;
-            Ok(())
+            transaction.commit().map_err(|error| error.to_string())
         })();
 
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
+        match result {
+            Ok(()) => {
+                if let Err(error) = fs::remove_file(legacy) {
+                    tracing::warn!(
+                        %error,
+                        path = %legacy.display(),
+                        "imported the legacy translation cache journal but could not remove it"
+                    );
+                } else {
+                    tracing::info!(
+                        entries = records.len(),
+                        "imported the legacy translation cache journal"
+                    );
+                }
+            }
+            Err(error) => {
+                self.note_error(format!(
+                    "could not import the legacy translation cache journal: {error}"
+                ));
+            }
         }
-        result
+    }
+
+    /// Loads the fingerprint-to-recency map from the stored value prefixes.
+    fn load_recency(&mut self) {
+        let read_txn = match self.db.begin_read() {
+            Ok(read_txn) => read_txn,
+            Err(error) => {
+                self.note_error(format!("could not read the translation cache: {error}"));
+                return;
+            }
+        };
+        let table = match read_txn.open_table(TABLE) {
+            Ok(table) => table,
+            Err(error) => {
+                self.note_error(format!("could not read the translation cache: {error}"));
+                return;
+            }
+        };
+        let Ok(iter) = table.iter() else {
+            self.note_error("could not scan the translation cache".to_owned());
+            return;
+        };
+        for item in iter {
+            let Ok((key, value)) = item else { continue };
+            let bytes = key.value();
+            if bytes.len() != 32 {
+                continue;
+            }
+            let mut fingerprint = [0u8; 32];
+            fingerprint.copy_from_slice(bytes);
+            let last_used = value
+                .value()
+                .first_chunk::<RECENCY_BYTES>()
+                .map(|prefix| u64::from_be_bytes(*prefix))
+                .unwrap_or(0);
+            self.recency.insert(fingerprint, last_used);
+        }
+    }
+
+    /// The size of the live records as reported by the store, which shrinks
+    /// when entries are removed even though the file itself does not.
+    fn stored_bytes(&self) -> u64 {
+        let Ok(read_txn) = self.db.begin_read() else {
+            return 0;
+        };
+        let Ok(table) = read_txn.open_table(TABLE) else {
+            return 0;
+        };
+        table.stats().map(|stats| stats.stored_bytes()).unwrap_or(0)
     }
 
     fn note_error(&mut self, message: String) {
@@ -397,61 +466,123 @@ impl StoreInner {
     }
 }
 
-type Replay = (HashMap<[u8; 32], RecordRef>, u64, Option<u64>);
+/// Opens the store file, recreating it when its contents are unusable.
+/// Returns the database and whether the file did not exist before, in which
+/// case a legacy journal may need importing.
+fn open_database(path: &Path) -> Result<(Database, bool), String> {
+    let existed = path.exists();
+    match Database::create(path) {
+        Ok(db) => Ok((db, !existed)),
+        Err(error) if is_unusable_contents(&error) => recreate(path, &error.to_string()),
+        Err(DatabaseError::DatabaseAlreadyOpen) => Err(format!(
+            "the translation cache {} is locked by another instance",
+            path.display()
+        )),
+        Err(error) => Err(format!("could not open {}: {error}", path.display())),
+    }
+}
 
-fn replay(reader: &mut BufReader<File>) -> io::Result<Replay> {
-    let mut index = HashMap::new();
-    let mut offset = 0u64;
+/// Whether an open failure means the file's contents are unusable — a corrupt
+/// store, unparseable data, or an older database format. Unwritable or locked
+/// locations must not destroy the file.
+fn is_unusable_contents(error: &DatabaseError) -> bool {
+    match error {
+        DatabaseError::Storage(StorageError::Corrupted(_)) => true,
+        DatabaseError::Storage(StorageError::Io(io_error)) => {
+            io_error.kind() == std::io::ErrorKind::InvalidData
+        }
+        DatabaseError::UpgradeRequired(_) => true,
+        _ => false,
+    }
+}
+
+/// Moves an unusable store file aside and starts a fresh one.
+fn recreate(path: &Path, reason: &str) -> Result<(Database, bool), String> {
+    let aside = corrupt_path(path);
+    let _ = fs::remove_file(&aside);
+    if let Err(error) = fs::rename(path, &aside) {
+        return Err(format!(
+            "could not move the unusable translation cache aside: {error}"
+        ));
+    }
+    match Database::create(path) {
+        Ok(db) => {
+            tracing::warn!(
+                %reason,
+                aside = %aside.display(),
+                "the translation cache was unusable and has been recreated"
+            );
+            Ok((db, true))
+        }
+        Err(error) => Err(format!("could not recreate {}: {error}", path.display())),
+    }
+}
+
+fn ensure_table(db: &Database) -> Result<(), String> {
+    let transaction = db.begin_write().map_err(|error| error.to_string())?;
+    {
+        transaction
+            .open_table(TABLE)
+            .map_err(|error| error.to_string())?;
+    }
+    transaction.commit().map_err(|error| error.to_string())
+}
+
+/// Reads a legacy journal, stopping at the first unusable line. Later lines
+/// replace earlier ones; the surviving records are capped at `max_entries`
+/// by recency.
+fn read_journal(legacy: &Path, max_entries: usize) -> Option<Vec<([u8; 32], LegacyRecord)>> {
+    let file = File::open(legacy).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut latest: HashMap<[u8; 32], LegacyRecord> = HashMap::new();
     let mut line = Vec::new();
-    let mut corrupt_at = None;
 
     loop {
         line.clear();
-        let start = offset;
-        let read = reader.read_until(b'\n', &mut line)?;
+        let read = reader.read_until(b'\n', &mut line).ok()?;
         if read == 0 {
             break;
         }
-        offset += read as u64;
-        if !line.ends_with(b"\n") {
-            corrupt_at = Some(start);
-            break;
-        }
-        let body = &line[..line.len() - 1];
-        if body.is_empty() {
-            continue;
-        }
-        let Some(record) = JournalRecord::decode(body) else {
-            corrupt_at = Some(start);
+        let body = strip_newline(&line);
+        let Some(record) = LegacyRecord::decode(body) else {
             break;
         };
-        index.insert(
-            record.key.fingerprint(),
-            RecordRef {
-                offset: start,
-                len: u32::try_from(read).unwrap_or(u32::MAX),
-                last_used_ms: record.last_used_ms,
-            },
-        );
+        latest.insert(record.key.fingerprint(), record);
     }
 
-    Ok((index, offset, corrupt_at))
+    let mut records: Vec<([u8; 32], LegacyRecord)> = latest.into_iter().collect();
+    records.sort_by(|left, right| {
+        right
+            .1
+            .last_used_ms
+            .cmp(&left.1.last_used_ms)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    records.truncate(max_entries);
+    Some(records)
 }
 
-fn json_error(error: serde_json::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
+fn strip_newline(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\n").unwrap_or(line)
 }
 
-fn temporary_path(path: &Path) -> PathBuf {
+/// The legacy journal location next to the store, or `None` when the store
+/// file itself already uses the legacy name and must not migrate itself.
+fn legacy_journal_path(path: &Path) -> Option<PathBuf> {
+    let legacy = path.with_extension("jsonl");
+    (legacy != path).then_some(legacy)
+}
+
+fn corrupt_path(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
         .map(|name| name.to_os_string())
-        .unwrap_or_else(|| "translations.jsonl".into());
-    name.push(".tmp");
+        .unwrap_or_else(|| "translations.redb".into());
+    name.push(".corrupt");
     path.with_file_name(name)
 }
 
-fn create_cache_dir(path: &Path) -> io::Result<()> {
+fn create_cache_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -459,20 +590,14 @@ fn create_cache_dir(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-fn open_append(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.create(true).read(true).append(true);
+/// Best-effort owner-only permissions on the store file.
+fn set_owner_only(path: &Path) {
     #[cfg(unix)]
-    options.mode(0o600);
-    options.open(path)
-}
-
-fn open_truncated(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    options.open(path)
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(0o600);
+        let _ = fs::set_permissions(path, permissions);
+    }
 }
 
 #[cfg(test)]
@@ -495,19 +620,64 @@ mod tests {
     }
 
     #[test]
-    fn journal_record_round_trip() {
-        let record = JournalRecord::new(key("こんにちは"), "Привет".into(), 42);
-        let encoded = serde_json::to_vec(&record).expect("record serializes");
-        let decoded = JournalRecord::decode(&encoded).expect("record deserializes");
+    fn stored_value_round_trips_through_the_prefix() {
+        let record = StoredRecord::new(key("こんにちは"), "Привет".into());
+        let encoded = encode_value(42, &record);
+        let (last_used, decoded) = decode_value(&encoded).expect("value decodes");
+        assert_eq!(last_used, 42);
         assert_eq!(decoded, record);
     }
 
     #[test]
-    fn journal_rejects_an_unknown_version() {
-        let record = JournalRecord::new(key("こんにちは"), "Привет".into(), 42);
+    fn an_unknown_record_version_is_rejected() {
+        let record = StoredRecord::new(key("こんにちは"), "Привет".into());
         let mut value = serde_json::to_value(&record).expect("record serializes");
         value["v"] = 999.into();
-        let encoded = serde_json::to_vec(&value).expect("record serializes");
-        assert!(JournalRecord::decode(&encoded).is_none());
+        let mut encoded = 42u64.to_be_bytes().to_vec();
+        encoded.extend_from_slice(serde_json::to_vec(&value).unwrap().as_slice());
+        assert!(decode_value(&encoded).is_none());
+    }
+
+    #[test]
+    fn a_truncated_value_is_rejected() {
+        let record = StoredRecord::new(key("こんにちは"), "Привет".into());
+        let encoded = encode_value(42, &record);
+        assert!(decode_value(&encoded[..RECENCY_BYTES]).is_none());
+        assert!(decode_value(&encoded[..encoded.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn legacy_journal_records_decode() {
+        let json = format!(
+            r#"{{"v":1,"key":{},"translation":"Привет","last_used_ms":42}}"#,
+            serde_json::to_string(&key("こんにちは")).unwrap()
+        );
+        let record = LegacyRecord::decode(json.as_bytes()).expect("legacy record decodes");
+        assert_eq!(record.translation, "Привет");
+        assert_eq!(record.last_used_ms, 42);
+
+        let mut unknown = json.replace(r#""v":1"#, r#""v":7"#);
+        assert!(LegacyRecord::decode(unknown.as_bytes()).is_none());
+        unknown.clear();
+        assert!(LegacyRecord::decode(unknown.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn the_legacy_journal_sits_next_to_the_store() {
+        let path = Path::new("/tmp/overglot/translations.redb");
+        assert_eq!(
+            legacy_journal_path(path).as_deref(),
+            Some(Path::new("/tmp/overglot/translations.jsonl"))
+        );
+        assert_eq!(
+            corrupt_path(path),
+            Path::new("/tmp/overglot/translations.redb.corrupt")
+        );
+    }
+
+    #[test]
+    fn a_store_named_like_the_journal_has_no_legacy_path() {
+        let path = Path::new("/tmp/overglot/translations.jsonl");
+        assert_eq!(legacy_journal_path(path), None);
     }
 }

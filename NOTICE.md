@@ -4,17 +4,18 @@ Overglot is licensed under `MIT OR Apache-2.0`. This file carries the
 copyright and source notices for third-party material that is embedded in or
 distributed with the application.
 
-## English word list (ESDB / SCOWL)
+## English dictionary (ESDB / SCOWL)
 
-The English lexicon embedded in `overglot-ocr` (`crates/overglot-ocr/data/`,
-see `data/README.md`) is a word list created from the English Speller
-Database (ESDB, previously known as SCOWLv2), pinned to upstream release
-`rel-2026.02.25`:
+The English dictionary consulted by the gibberish filter in `overglot-ocr`
+(see `crates/overglot-ocr/data/README.md`) is the official Hunspell `en_US`
+dictionary published with the English Speller Database (ESDB, previously
+known as SCOWLv2) release `rel-2026.02.25`; the application downloads the
+pinned upstream archive on first start:
 
 - Source: https://github.com/en-wl/wordlist
-- License: MIT-like terms, reproduced verbatim below. For a generated word
-  list of this size and dialect no additional upstream copyright applies.
-- The same notice accompanies any distributed copy of the word list.
+- License: MIT-like terms, reproduced verbatim below. For a dictionary of
+  this size and dialect no additional upstream copyright applies.
+- The same notice accompanies any distributed copy of the dictionary.
 
 ```
 Copyright 2000-2026 by Kevin Atkinson

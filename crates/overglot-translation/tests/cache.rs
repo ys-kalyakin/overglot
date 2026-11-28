@@ -60,7 +60,6 @@ fn persistent_cache_defaults_match_the_design() {
     let config = PersistentCacheConfig::default();
     assert_eq!(config.hot_capacity, 1_024);
     assert_eq!(config.max_entries, 20_000);
-    assert_eq!(config.max_bytes, 32 * 1024 * 1024);
 }
 
 #[test]
@@ -118,7 +117,7 @@ fn prompt_options_change_invalidates_the_key() {
 #[test]
 fn styles_have_separate_keys_and_keep_both_entries_in_the_journal() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("overglot").join("translations.jsonl");
+    let path = dir.path().join("overglot").join("translations.redb");
     let req = request("こんにちは", vec![], "", "ru");
     let neutral = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let gangster = PromptBuilder::new(3, 20, TranslationStyle::Gangster);

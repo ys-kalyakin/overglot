@@ -12,14 +12,12 @@ pure-onnx-ocr = "0.3.2"
 reqwest = { version = "0.13", features = ["blocking"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+spellbook = "0.4"
 thiserror = "2"
 toml = "0.9"
 tracing = "0.1"
 unicode-normalization = "0.1"
-
-[build-dependencies]
-sha2 = "0.10"
-toml = "0.9"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -101,12 +101,17 @@ and glued words are kept. Correctly recognized world text (`AMBULANCE`,
 license plates without gibberish, menu labels) is not rejected either; that
 needs a semantic or geometry filter, which is out of scope here.
 
-**Fail-open.** The lexicon is embedded at build time from a pinned,
-checksum-verified word list produced by `scripts/fetch-lexicon.sh`. A build
-without the list stays buildable: the filter then fails open (no English
-block is lexically rejected) and a one-time warning is logged. Release
-builds set `OVERGLOT_REQUIRE_LEXICON=1` to turn a missing list into a build
-error.
+**Fail-open.** The lexicon is the official upstream Hunspell `en_US`
+dictionary, pinned and checksum-verified: the application downloads the
+archive named in `crates/overglot-ocr/data/lexicon.toml` on first start,
+verifies the pinned size and SHA-256, unpacks the `.aff`/`.dic` pair, and
+installs it atomically under `$XDG_DATA_HOME/overglot/lexicon/`. The word
+oracle is the pure-Rust `spellbook` checker, so the effective vocabulary is
+the full set of Hunspell wordforms. While the dictionary is absent (first
+start offline, a failed download, or a checksum mismatch) the filter fails
+open — no English block is lexically rejected, a one-time warning is logged,
+and the installation is retried on the next start. `scripts/fetch-lexicon.sh`
+downloads and verifies the same pinned archive for tests and CI.
 
 **Observability.** Rejected blocks are logged at debug level with the block
 text and its coverage/anchor/shape signals. Run with `RUST_LOG=debug` to see

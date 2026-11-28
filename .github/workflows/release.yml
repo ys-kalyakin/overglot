@@ -1,7 +1,8 @@
-# Release builds require the embedded English lexicon: the fetch step
-# generates it from the pinned upstream tag (see
-# crates/overglot-ocr/data/lexicon.toml) and OVERGLOT_REQUIRE_LEXICON=1
-# turns a missing or invalid list into a hard build failure.
+# Release builds carry no lexicon data: the app downloads the pinned
+# upstream Hunspell dictionary archive on first start (see
+# crates/overglot-ocr/data/lexicon.toml), so there is nothing to embed,
+# fetch, or publish here. Tests that exercise the filter run
+# scripts/fetch-lexicon.sh locally to obtain the archive.
 
 name: release
 
@@ -17,21 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Restore the generated lexicon
-        uses: actions/cache@v4
-        with:
-          # The manifest hash pins the cache key: any change to the pinned
-          # upstream tag, size, or SHA-256 regenerates the list.
-          path: crates/overglot-ocr/data/en-35.txt
-          key: lexicon-en-35-${{ hashFiles('crates/overglot-ocr/data/lexicon.toml') }}
-
-      - name: Fetch the English lexicon
-        run: ./scripts/fetch-lexicon.sh
-
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build (release)
-        env:
-          OVERGLOT_REQUIRE_LEXICON: "1"
         run: cargo build --release --workspace

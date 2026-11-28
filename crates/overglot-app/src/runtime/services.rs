@@ -7,6 +7,8 @@ use std::{
 use overglot_core::{OcrError, OverlayEvent, OverlayRequest, PanelContent};
 use overglot_ocr::engine::PpOcrV6Config;
 use overglot_ocr::engine::PpOcrV6Engine;
+use overglot_ocr::lexicon;
+use overglot_ocr::lexicon_install::{LexiconInstaller, LexiconManifest, default_lexicon_root};
 use overglot_settings::{ProviderPreset, resolve_credential};
 use overglot_translation::{
     client::{OpenAiClient, OpenAiClientConfig, OpenAiPreset},
@@ -45,6 +47,7 @@ impl Runtime {
         thread::Builder::new()
             .name("overglot-ocr-load".into())
             .spawn(move || {
+                ensure_lexicon();
                 let result = PpOcrV6Engine::new(&paths, engine_config)
                     .map(|engine| OcrService::start(Box::new(engine)));
                 let _ = commands.send(RuntimeCommand::OcrLoaded(result));
@@ -370,17 +373,105 @@ impl Runtime {
     }
 }
 
+/// Installs and loads the English lexicon before the OCR engine starts.
+/// Any failure keeps OCR fully functional: the gibberish filter fails open
+/// until a later start retries the installation.
+fn ensure_lexicon() {
+    let manifest = match LexiconManifest::bundled() {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            warn!(%error, "the English lexicon manifest is invalid; the gibberish filter fails open");
+            return;
+        }
+    };
+    let installer = LexiconInstaller::new(default_lexicon_root(), manifest);
+    ensure_lexicon_with(&installer);
+}
+
+fn ensure_lexicon_with(installer: &LexiconInstaller) {
+    let ready = if installer.verify() {
+        true
+    } else {
+        match installer.install(true) {
+            Ok(true) => {
+                info!("installed the English dictionary");
+                true
+            }
+            Ok(false) => {
+                warn!(
+                    "English dictionary installation is disabled; the gibberish filter fails open"
+                );
+                false
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    "the English dictionary is unavailable; the gibberish filter fails open \
+                     until a later start installs it"
+                );
+                false
+            }
+        }
+    };
+    if ready && !lexicon::init_installed(&installer.aff_path(), &installer.dic_path()) {
+        warn!(
+            "the installed English dictionary could not be loaded; the gibberish filter fails open"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::pipeline::state::{Pipeline, PipelineConfig, PipelineEvent, PipelineState};
     use overglot_core::{
         Language, OcrOutcome, OverlayError, OverlayEvent, PanelContent, PanelEntry,
     };
+    use overglot_ocr::lexicon_install::{LexiconInstaller, LexiconManifest};
     use std::time::Duration;
 
+    use super::ensure_lexicon_with;
     use crate::runtime::test_support::{
         frame, test_mapping, test_runtime, test_runtime_with_overlay,
     };
+
+    #[test]
+    fn an_unreachable_lexicon_fails_open_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        // The pinned URL is real, so point the installer at a port that
+        // cannot connect to exercise the unreachable path deterministically.
+        let mut manifest = LexiconManifest::bundled().unwrap();
+        manifest.artifact_url = "http://127.0.0.1:1/hunspell-en_US.zip".to_owned();
+        let installer = LexiconInstaller::new(dir.path(), manifest);
+        ensure_lexicon_with(&installer);
+        assert!(
+            !(installer.aff_path().exists() || installer.dic_path().exists()),
+            "a failed install leaves nothing behind"
+        );
+    }
+
+    #[test]
+    fn a_verified_dictionary_is_loaded_into_the_filter() {
+        let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../overglot-ocr/data/hunspell-en_US.zip");
+        if !archive.exists() {
+            eprintln!("skipping: the dictionary archive has not been downloaded");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = LexiconManifest::bundled().unwrap();
+        let installer = LexiconInstaller::new(dir.path(), manifest);
+        std::fs::create_dir_all(installer.root()).unwrap();
+        std::fs::copy(&archive, installer.archive_path()).unwrap();
+        assert!(
+            installer.install(false).unwrap(),
+            "the downloaded archive matches the manifest and unpacks"
+        );
+        ensure_lexicon_with(&installer);
+        assert!(
+            overglot_ocr::lexicon::lexicon_available(),
+            "the loaded dictionary activates the gibberish filter"
+        );
+    }
 
     #[test]
     fn runtime_drains_overlay_events_into_diagnostics() {

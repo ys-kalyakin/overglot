@@ -118,15 +118,15 @@ OCR models, capture monitor, pipeline timing, and overlay appearance are global.
   once; line updates resize the existing surface only when the populated slot
   count changes.
 - Changing languages, context, game notes, the provider, or the model changes
-  the cache key and applies to the next subtitle. It does not clear the journal;
+  the cache key and applies to the next subtitle. It does not clear the store;
   earlier contexts remain available, and switching back can reuse them.
   Switching profiles also preserves the cache.
 - Translations persist across restarts in
-  `$XDG_CACHE_HOME/overglot/translations.jsonl` (fallback
-  `~/.cache/overglot/translations.jsonl`). The hot layer keeps 1,024 entries;
-  the journal is bounded to 20,000 entries and 32 MiB. A repeated line with the
+  `$XDG_CACHE_HOME/overglot/translations.redb` (fallback
+  `~/.cache/overglot/translations.redb`). The hot layer keeps 1,024 entries;
+  the store is bounded to 20,000 entries. A repeated line with the
   same exact context is shown without a provider request. To reset the cache,
-  stop the app and delete the journal; it is recreated on the next run.
+  stop the app and delete the store file; it is recreated on the next run.
 - Changing capture FPS reopens the capture session; the stored token normally
   keeps the dialog hidden.
 

@@ -315,43 +315,16 @@ impl ModelManager {
         progress: &mut dyn FnMut(&str, u64, Option<u64>),
     ) -> Result<(), ModelError> {
         let dest = self.root.join(&file.dest);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(io_error)?;
-        }
-        let temp = temp_path(&dest);
-        let result = (|| -> Result<(), ModelError> {
-            let mut handle = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-                .map_err(io_error)?;
-            let mut hashing = HashingWriter::new(&mut handle);
-            downloader.download(&file.url, &mut hashing, &mut |done, total| {
-                progress(&file.dest, done, total);
-            })?;
-            let (bytes, digest) = hashing.finish().map_err(io_error)?;
-            handle.sync_all().map_err(io_error)?;
-            if bytes != file.size {
-                return Err(ModelError::SizeMismatch {
-                    file: file.dest.clone(),
-                    expected: file.size,
-                    actual: bytes,
-                });
-            }
-            if digest != file.sha256.to_ascii_lowercase() {
-                return Err(ModelError::ChecksumMismatch {
-                    file: file.dest.clone(),
-                    expected: file.sha256.clone(),
-                    actual: digest,
-                });
-            }
-            fs::rename(&temp, &dest).map_err(io_error)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result
+        let sha256 = file.sha256.to_ascii_lowercase();
+        download_verified(
+            downloader,
+            &file.url,
+            &dest,
+            &file.dest,
+            file.size,
+            &sha256,
+            &mut |done, total| progress(&file.dest, done, total),
+        )
     }
 
     fn atomic_copy(&self, source: &Path, dest: &Path) -> Result<(), ModelError> {
@@ -365,10 +338,7 @@ impl ModelManager {
     }
 
     fn file_matches(&self, path: &Path, file: &ModelFile) -> bool {
-        let Ok(bytes) = fs::read(path) else {
-            return false;
-        };
-        bytes.len() as u64 == file.size && hex_digest(&bytes) == file.sha256.to_ascii_lowercase()
+        file_has_digest(path, file.size, &file.sha256.to_ascii_lowercase())
     }
 
     /// Removes the engine directory. OCR remains unavailable until reinstall.
@@ -436,6 +406,65 @@ pub fn default_models_root() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from(".local/share"));
     data_home.join("overglot/models")
+}
+
+/// Whether `path` exists with exactly `expected_size` bytes and the expected
+/// lowercase hex SHA-256.
+pub(crate) fn file_has_digest(path: &Path, expected_size: u64, expected_sha256: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    bytes.len() as u64 == expected_size && hex_digest(&bytes) == expected_sha256
+}
+
+/// Downloads `url` into `dest` through a temporary file, verifying the byte
+/// size and SHA-256 before the atomic rename. `file_label` names the file in
+/// error messages. A failed download leaves `dest` untouched and removes the
+/// temporary file.
+pub(crate) fn download_verified(
+    downloader: &dyn Downloader,
+    url: &str,
+    dest: &Path,
+    file_label: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), ModelError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    let temp = temp_path(dest);
+    let result = (|| -> Result<(), ModelError> {
+        let mut handle = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(io_error)?;
+        let mut hashing = HashingWriter::new(&mut handle);
+        downloader.download(url, &mut hashing, progress)?;
+        let (bytes, digest) = hashing.finish().map_err(io_error)?;
+        handle.sync_all().map_err(io_error)?;
+        if bytes != expected_size {
+            return Err(ModelError::SizeMismatch {
+                file: file_label.to_owned(),
+                expected: expected_size,
+                actual: bytes,
+            });
+        }
+        if digest != expected_sha256 {
+            return Err(ModelError::ChecksumMismatch {
+                file: file_label.to_owned(),
+                expected: expected_sha256.to_owned(),
+                actual: digest,
+            });
+        }
+        fs::rename(&temp, dest).map_err(io_error)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn map_reqwest(error: reqwest::Error) -> ModelError {
