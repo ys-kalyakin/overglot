@@ -72,13 +72,29 @@ portal restore token. Game profiles live next to it in
 `0700` and each profile file is `0600`.
 
 The global file has `version = 2` and `active_profile = "<slug>"`. It keeps
-`[general]`, `[region]`, `[dialogue].advance_mode`, and
-`[dialogue].text_reveal` as defaults for newly created profiles; `[setup]` is
-retained for the default-profile migration. A profile file owns the
-game-specific values for one game, including `general.translation_style`.
+`[general]`, `[region]`, `[dialogue].advance_mode`,
+`[dialogue].text_reveal`, and the `[overlay]` placement/gap as defaults for
+newly created profiles; `[setup]` is retained for the default-profile
+migration. A profile file owns the game-specific values for one game, including
+`general.translation_style` and an optional `[overlay]` positioning block.
 Creating a profile starts from the global defaults with unconfirmed region and
 languages; duplicating a profile copies its values and confirmations. Switching
 profiles does not clear the translation cache.
+
+A profile without `[overlay]` keeps using the global placement and gap until
+its position is edited. The optional block accepts:
+
+```toml
+[overlay]
+placement = "manual" # below | above | overlay | manual
+gap_px = 24
+manual_x = 320       # logical output pixels; required for manual
+manual_y = 640
+```
+
+`overlay` centers the panel on the captured subtitle region and may cover it;
+`manual` places the top-left at `manual_x`/`manual_y`. Manual coordinates are
+clamped into the current output after a resolution or scale change.
 
 `general.translation_style` accepts `neutral` (default), `gangster`, `fantasy`,
 `sci-fi`, `horror`, `military`, `historical`, `anime`, `comedy`, `noir`,
@@ -203,6 +219,27 @@ frame or a portal permission grant. The game monitor and **Выбрать на
   the error and keeps the saved region. There is no in-window preview
   fallback.
 
+## Overlay positioning session
+
+**Разместить на экране…** on the Overlay page, or **Position overlay…** in the
+tray, opens a fullscreen layer-shell session on the game monitor.
+
+- Drag the panel with the left mouse button. The panel is drawn at its maximum
+  history footprint and clamped to the output, so the saved top edge stays
+  fixed as history grows.
+- Enter or a double-click saves the top-left coordinate to the active profile
+  and selects **Вручную**. Esc or a right-click leaves the previous mode and
+  position unchanged.
+- The session pauses OCR frame forwarding until it closes and restores the
+  latest translation panel afterwards.
+- Only one positioning session can be open. A second request reports that
+  positioning is already active instead of creating another surface.
+- When a running instance is reachable, the settings window sends the request
+  through the control channel and waits for the saved profile position to
+  appear. Otherwise the settings process opens the session itself.
+- If layer-shell, the game output, or KWin capture exclusion is unavailable,
+  the session does not open and the page reports the reason.
+
 ## Languages and context
 
 The language, context, game-information, and engine controls are on the
@@ -299,18 +336,36 @@ rendered with the same layout and text renderer as the real overlay. The preview
 uses a stylized game scene rather than a captured frame, so it works before
 capture permission, a region, or a running pipeline exists.
 
-- The preview shows the panel on the configured side of a mock subtitle region.
-  **Снизу**/**Сверху** changes placement; **История** and **Ожидание** toggle
-  previous lines and a pending placeholder in the preview only.
+- The preview shows the panel for the active profile's position:
+  **Снизу** и **Сверху** place it next to the mock subtitle region, **Поверх**
+  centers it over the region, and **Вручную** uses the saved top-left
+  coordinates. **История** and **Ожидание** toggle previous lines and a pending
+  placeholder in the preview only.
 - The preview is a detail crop scaled to fit the card. The caption reports the
   output size and effective scale. If the panel cannot fit, the card reports
   the placement error and draws no panel.
 - Presets are **По умолчанию**, **Кино**, **Компактно**, and **Контраст**.
   They change typography, panel, history, and pending-placeholder values while
-  preserving placement, gap, and unrelated settings. Editing a preset-controlled
-  value switches the indicator to **Custom**.
+  preserving placement, gap, manual coordinates, and unrelated settings.
+  Editing a preset-controlled value switches the indicator to **Custom**.
 - Controls are grouped into Position, Text, Panel, History, Pending, and
-  Behavior. The **Сброс** card resets each group or the whole Overlay page.
+  Behavior. Positioning is stored in the active profile: the Position card
+  shows the mode, the gap for **Снизу**/**Сверху**, the saved **Вручную**
+  coordinates, and **Разместить на экране…**. The **Сброс** card resets each
+  group or the whole Overlay page; resetting Position returns to **Снизу** and
+  clears the manual coordinates.
+- **Разместить на экране…** opens a fullscreen positioning session on the game
+  monitor. Drag the panel with the left mouse button; Enter or a double-click
+  saves, Esc or a right-click cancels. The session draws the panel at its
+  maximum history footprint, clamps it to the output, and pauses OCR frame
+  forwarding. With a running instance the request goes through the control
+  channel; without one the settings process opens the session itself.
+- Overlapping placement requires KWin capture exclusion. The app marks the
+  overlay surface with `excludeFromCapture` before its first visible draw; if
+  KWin scripting or the property is unavailable, **Поверх** and an overlapping
+  **Вручную** position are refused with an explanation and adjacent placement
+  keeps working. The exclusion is active only while overlap is needed, so
+  adjacent panels remain visible to other screen recordings.
 - The Text group includes a **Шрифт** picker with a **Поиск шрифта** field.
   **Системный** uses the system sans-serif default; any installed family can
   be selected. A saved family that is no longer installed stays visible with a
@@ -318,9 +373,11 @@ capture permission, a region, or a running pipeline exists.
 - Font presets preserve the selected family. Resetting the Text group or the
   whole Overlay page restores the system default.
 - All values map to the existing `overlay.*` keys plus
-  `overlay.font_family`, `dialogue.advance_mode`, `dialogue.text_reveal`, and
-  `dialogue.min_visible_ms`. Changes reach the live overlay after the normal
-  auto-save.
+  `overlay.font_family`, `overlay.placement`, `overlay.gap_px`,
+  `overlay.manual_x`, `overlay.manual_y`, `dialogue.advance_mode`,
+  `dialogue.text_reveal`, and `dialogue.min_visible_ms`. Appearance changes
+  apply globally; position changes are saved to the active profile. Changes
+  reach the live overlay after the normal auto-save.
 
 ## Dialogue panel and pacing
 

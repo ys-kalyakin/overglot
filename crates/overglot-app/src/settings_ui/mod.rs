@@ -17,11 +17,12 @@ use overglot_bergamot::{
     BergamotModelError, BergamotModels, EngineCatalog, HttpDownloader as BergamotDownloader,
     current_platform, engine_dir, install_engine, resolve_engine,
 };
-use overglot_core::{EngineKind, OutputInfo};
+use overglot_core::{EngineKind, OutputInfo, OverlayPosition};
 use overglot_ocr::models::{HttpDownloader, ModelError, ModelManager, ModelManifest};
 use overglot_overlay::{
     output::query_outputs,
     picker::{PickerOutcome, PickerSession},
+    positioner::{PositionOutcome, PositionSession},
 };
 use overglot_settings::{
     CAPTURE_IO_TIMEOUT, CaptureReply, ControlClient, ControlCommand, ControlError, ControlReply,
@@ -30,8 +31,10 @@ use overglot_settings::{
 
 use crate::{
     bergamot_ui::{BergamotUi, EngineUi, plan_rows},
+    kwin::KwinCaptureExclusion,
     models::ModelUi,
-    region_picker::{PickerUiState, SharedPickerUiState, picker_request},
+    overlay_positioner::sample_panel,
+    region_picker::{PickerUiState, SharedPickerUiState, picker_request, resolve_picker_output},
 };
 
 mod overlay;
@@ -47,6 +50,7 @@ pub enum UiCommand {
     Pause,
     Resume,
     PickRegion,
+    PositionOverlay,
     Quit,
 }
 
@@ -75,6 +79,20 @@ impl CommandSink {
             let result = ControlClient::send_with_timeout(
                 &socket,
                 ControlCommand::Capture,
+                CAPTURE_IO_TIMEOUT,
+            );
+            let _ = sender.send(result);
+        });
+        receiver
+    }
+
+    fn send_position_async(&self) -> Receiver<Result<ControlReply, ControlError>> {
+        let socket = self.socket.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = ControlClient::send_with_timeout(
+                &socket,
+                ControlCommand::PositionOverlay,
                 CAPTURE_IO_TIMEOUT,
             );
             let _ = sender.send(result);
@@ -159,6 +177,7 @@ fn control_command(command: UiCommand) -> ControlCommand {
         UiCommand::Pause => ControlCommand::Pause,
         UiCommand::Resume => ControlCommand::Resume,
         UiCommand::PickRegion => ControlCommand::PickRegion,
+        UiCommand::PositionOverlay => ControlCommand::PositionOverlay,
         UiCommand::Quit => ControlCommand::Quit,
     }
 }
@@ -260,6 +279,19 @@ pub(crate) fn initial_page(setup_incomplete: bool) -> SettingsPage {
     } else {
         SettingsPage::Overview
     }
+}
+
+pub(crate) fn filter_patterns_text(patterns: &[String]) -> String {
+    patterns.join("\n")
+}
+
+pub(crate) fn parse_filter_patterns(input: &str) -> Vec<String> {
+    input
+        .lines()
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(crate) fn page_for_field(field: &str) -> Option<SettingsPage> {
@@ -376,10 +408,16 @@ struct SettingsApp {
     picker_revision: u64,
     picker_message: Option<String>,
     standalone_picker: Option<PickerSession>,
+    positioner_message: Option<String>,
+    standalone_positioner: Option<PositionSession>,
+    positioner_kwin: Option<KwinCaptureExclusion>,
+    positioner_baseline: Option<OverlayPosition>,
+    positioner_wait_started: Option<Instant>,
     commands: CommandSink,
     capture_granted: Arc<AtomicBool>,
     grant_renewal_pending: bool,
     capture_events: Option<Receiver<Result<ControlReply, ControlError>>>,
+    position_events: Option<Receiver<Result<ControlReply, ControlError>>>,
     last_capture_request: Option<Instant>,
     paused: Arc<AtomicBool>,
     controls_enabled: bool,
@@ -404,6 +442,8 @@ struct SettingsApp {
     engine_events: Option<Receiver<EngineEvent>>,
     profile_name_input: String,
     profile_rename_input: String,
+    /// Multiline editor buffer for the active profile's OCR filters.
+    filter_patterns_input: String,
     profile_delete: Option<String>,
     profile_error: Option<String>,
     profile_notice: Option<String>,
@@ -436,6 +476,8 @@ impl SettingsApp {
             Err(error) => (None, Some(error.to_string())),
         };
         let active_profile_name = controller.active_profile_name().to_owned();
+        let filter_patterns_input =
+            filter_patterns_text(&controller.config().pipeline.filter_patterns);
         let mut app = Self {
             draft: SettingsDraft::new(controller.config()),
             page: SettingsPage::Overview,
@@ -445,11 +487,17 @@ impl SettingsApp {
             picker_revision: 0,
             picker_message: None,
             standalone_picker: None,
+            positioner_message: None,
+            standalone_positioner: None,
+            positioner_kwin: None,
+            positioner_baseline: None,
+            positioner_wait_started: None,
             controller,
             commands: handles.commands,
             capture_granted: handles.capture_granted,
             grant_renewal_pending: false,
             capture_events: None,
+            position_events: None,
             last_capture_request: None,
             paused: handles.paused,
             controls_enabled: handles.controls_enabled,
@@ -471,6 +519,7 @@ impl SettingsApp {
             engine_events: None,
             profile_name_input: String::new(),
             profile_rename_input: active_profile_name,
+            filter_patterns_input,
             profile_delete: None,
             profile_error: None,
             profile_notice: None,
@@ -1006,6 +1055,201 @@ impl SettingsApp {
         }
     }
 
+    fn begin_position_selection(&mut self) {
+        if self.standalone_positioner.is_some() || self.positioner_baseline.is_some() {
+            self.positioner_message = Some("Позиционирование уже открыто".into());
+            return;
+        }
+        let was_dirty = self.draft.is_dirty();
+        if !self.draft.save(&mut self.controller) {
+            self.positioner_message =
+                Some("Исправьте некорректные настройки перед позиционированием".into());
+            return;
+        }
+        if was_dirty {
+            let _ = self.send(UiCommand::SettingsChanged);
+        }
+
+        if self.controls_enabled {
+            if self.position_events.is_some() {
+                self.positioner_message = Some("Открываю позиционирование…".into());
+                return;
+            }
+            self.position_events = Some(self.commands.send_position_async());
+            self.positioner_message = Some("Открываю позиционирование…".into());
+            return;
+        }
+
+        let config = self.draft.config().clone();
+        let outputs = match query_outputs() {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                self.positioner_message =
+                    Some(format!("Позиционирование на экране недоступно: {error}"));
+                return;
+            }
+        };
+        let output = match resolve_picker_output(&outputs, config.capture.output.as_deref(), None) {
+            Ok(output) => output,
+            Err(error) => {
+                self.positioner_message = Some(error.to_string());
+                return;
+            }
+        };
+        let region = match config
+            .region
+            .to_pixel_rect(output.logical_width(), output.logical_height())
+        {
+            Ok(region) => region,
+            Err(error) => {
+                self.positioner_message =
+                    Some(format!("Не удалось определить область субтитров: {error}"));
+                return;
+            }
+        };
+        if self.positioner_kwin.is_none() {
+            match KwinCaptureExclusion::start() {
+                Ok(bridge) => self.positioner_kwin = Some(bridge),
+                Err(error) => {
+                    self.positioner_message = Some(format!(
+                        "Для позиционирования поверх субтитров нужен KWin capture exclusion: {error}"
+                    ));
+                    return;
+                }
+            }
+        }
+        let panel = sample_panel(&config.overlay.style);
+        let request = match crate::overlay_positioner::request(
+            output,
+            region,
+            config.overlay.style.clone(),
+            config.overlay.position,
+            panel,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.positioner_kwin = None;
+                self.positioner_message = Some(error.to_string());
+                return;
+            }
+        };
+        match PositionSession::start(request) {
+            Ok(session) => {
+                self.standalone_positioner = Some(session);
+                self.positioner_message = Some("Перетащите панель на игровом экране".into());
+            }
+            Err(error) => {
+                self.positioner_kwin = None;
+                self.positioner_message = Some(error.to_string());
+            }
+        }
+    }
+
+    fn poll_position_reply(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.position_events.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(ControlReply::Ok)) => {
+                self.position_events = None;
+                self.positioner_baseline = Some(self.controller.config().overlay.position);
+                self.positioner_wait_started = Some(Instant::now());
+                self.positioner_message = Some("Позиционирование на игровом экране…".into());
+                ctx.request_repaint();
+            }
+            Ok(Ok(ControlReply::Error(error))) => {
+                self.position_events = None;
+                self.positioner_message =
+                    Some(format!("Не удалось открыть позиционирование: {error}"));
+            }
+            Ok(Ok(other)) => {
+                self.position_events = None;
+                self.positioner_message = Some(format!("Неожиданный ответ: {other:?}"));
+            }
+            Ok(Err(error)) => {
+                self.position_events = None;
+                self.positioner_message = Some(format!("Не удалось связаться с Overglot: {error}"));
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.position_events = None;
+                self.positioner_message = Some("Не удалось получить ответ от Overglot".into());
+            }
+        }
+    }
+
+    fn poll_positioner(&mut self, ctx: &egui::Context) {
+        if let Some(session) = self.standalone_positioner.as_mut() {
+            if let Some(result) = session.try_result() {
+                self.standalone_positioner = None;
+                self.positioner_kwin = None;
+                match result {
+                    Ok(PositionOutcome::Confirmed(position)) => {
+                        let current = self.draft.config().overlay.position;
+                        let saved = OverlayPosition {
+                            placement: overglot_core::OverlayPlacement::Manual,
+                            gap_px: current.gap_px,
+                            manual: Some(position),
+                        };
+                        match self.controller.set_overlay_position(saved) {
+                            Ok(()) => {
+                                self.draft.apply_saved_position(saved);
+                                self.positioner_message = Some("Позиция оверлея сохранена".into());
+                                self.status = Some("Позиция оверлея сохранена".into());
+                                let _ = self.send(UiCommand::SettingsChanged);
+                            }
+                            Err(error) => {
+                                self.positioner_message =
+                                    Some(format!("Не удалось сохранить позицию: {error}"));
+                            }
+                        }
+                    }
+                    Ok(PositionOutcome::Cancelled) => {
+                        self.positioner_message = Some("Позиционирование отменено".into());
+                    }
+                    Err(error) => {
+                        self.positioner_message = Some(error.to_string());
+                    }
+                }
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+        }
+
+        let Some(baseline) = self.positioner_baseline else {
+            return;
+        };
+        let started = self.positioner_wait_started.unwrap_or_else(Instant::now);
+        if started.elapsed() < Duration::from_millis(500) {
+            ctx.request_repaint_after(Duration::from_millis(500));
+            return;
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            self.positioner_baseline = None;
+            self.positioner_wait_started = None;
+            self.positioner_message = Some("Позиционирование не завершено".into());
+            ctx.request_repaint();
+            return;
+        }
+        self.controller.reload();
+        let current = self.controller.config().overlay.position;
+        if current != baseline {
+            self.draft.apply_saved_position(current);
+            self.positioner_baseline = None;
+            self.positioner_wait_started = None;
+            self.positioner_message = Some("Позиция оверлея сохранена".into());
+            self.status = Some("Позиция оверлея сохранена".into());
+            ctx.request_repaint();
+        } else if self.controller.active_profile_slug() != self.draft.profile_slug() {
+            self.positioner_baseline = None;
+            self.positioner_wait_started = None;
+        }
+    }
+
     fn confirm_languages(&mut self) {
         self.draft
             .edit(|config| config.setup.languages_confirmed = true);
@@ -1044,6 +1288,8 @@ impl SettingsApp {
                 );
             } else {
                 self.draft = SettingsDraft::new(self.controller.config());
+                self.filter_patterns_input =
+                    filter_patterns_text(&self.draft.config().pipeline.filter_patterns);
                 self.target_language_custom = false;
                 self.profile_rename_input = self.controller.active_profile_name().to_owned();
                 self.status = Some("Активный профиль изменён".into());
@@ -1310,6 +1556,8 @@ impl eframe::App for SettingsApp {
         self.poll_bergamot();
         self.poll_engine();
         self.poll_picker(&ctx);
+        self.poll_position_reply(&ctx);
+        self.poll_positioner(&ctx);
         self.poll_profile_changes();
         self.poll_capture_reply();
         if self.draft.auto_save(&mut self.controller, Instant::now()) {
@@ -1393,6 +1641,7 @@ fn picker_error_message(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use overglot_settings::DEFAULT_PROFILE_SLUG;
 
     #[test]
     fn command_sink_reports_a_missing_runtime() {
@@ -1547,6 +1796,10 @@ mod tests {
             page_for_field("pipeline.settle_ms"),
             Some(SettingsPage::Advanced)
         );
+        assert_eq!(
+            page_for_field("pipeline.filter_patterns"),
+            Some(SettingsPage::Advanced)
+        );
         assert_eq!(page_for_field("ocr.threads"), Some(SettingsPage::Advanced));
         assert_eq!(
             page_for_field("setup.languages_confirmed"),
@@ -1599,6 +1852,10 @@ mod tests {
         assert_eq!(
             control_command(UiCommand::PickRegion),
             ControlCommand::PickRegion
+        );
+        assert_eq!(
+            control_command(UiCommand::PositionOverlay),
+            ControlCommand::PositionOverlay
         );
         assert_eq!(control_command(UiCommand::Quit), ControlCommand::Quit);
     }
@@ -1680,6 +1937,87 @@ mod tests {
         assert_eq!(
             reloaded.config().translation.primary(),
             overglot_core::EngineKind::Google
+        );
+    }
+
+    #[test]
+    fn filter_pattern_editor_buffer_roundtrips_and_ignores_blank_lines() {
+        let patterns = vec![r"(?i)\bHUD\b".to_owned(), r"\d{4}".to_owned()];
+        let text = filter_patterns_text(&patterns);
+        assert_eq!(text, "(?i)\\bHUD\\b\n\\d{4}");
+        assert_eq!(parse_filter_patterns(&text), patterns);
+
+        assert_eq!(
+            parse_filter_patterns("  \n  (?i)LC  \n\n\t\\d+ \n"),
+            vec!["(?i)LC", "\\d+"]
+        );
+        assert!(parse_filter_patterns("\n \n\t").is_empty());
+    }
+
+    #[test]
+    fn filter_editor_text_follows_the_active_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overglot").join("config.toml");
+        let mut controller = SettingsController::load(path);
+
+        controller
+            .update(|config| config.pipeline.filter_patterns = vec![r"\bA\b".into()])
+            .unwrap();
+        let default_text = filter_patterns_text(&controller.config().pipeline.filter_patterns);
+        assert_eq!(default_text, r"\bA\b");
+
+        let slug = controller.create_profile("Other game").unwrap();
+        controller
+            .update(|config| config.pipeline.filter_patterns = vec![r"\bB\b".into()])
+            .unwrap();
+        assert_eq!(
+            filter_patterns_text(&controller.config().pipeline.filter_patterns),
+            r"\bB\b"
+        );
+
+        controller.select_profile(DEFAULT_PROFILE_SLUG).unwrap();
+        assert_eq!(
+            filter_patterns_text(&controller.config().pipeline.filter_patterns),
+            default_text
+        );
+        controller.select_profile(&slug).unwrap();
+        assert_eq!(
+            filter_patterns_text(&controller.config().pipeline.filter_patterns),
+            r"\bB\b"
+        );
+    }
+
+    #[test]
+    fn invalid_filter_pattern_fails_to_save_and_points_at_advanced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overglot").join("config.toml");
+        let mut controller = SettingsController::load(path);
+        let mut draft = SettingsDraft::new(controller.config());
+
+        draft.edit(|config| config.pipeline.filter_patterns = vec!["(unclosed".into()]);
+        assert!(!draft.save(&mut controller));
+        let field = draft.last_error_field().expect("a validation error");
+        assert_eq!(field, "pipeline.filter_patterns");
+        assert_eq!(
+            page_for_field(field),
+            Some(SettingsPage::Advanced),
+            "the error points at the filter editor"
+        );
+        assert!(
+            controller.config().pipeline.filter_patterns.is_empty(),
+            "the persisted list stays unchanged"
+        );
+        assert_eq!(
+            draft.config().pipeline.filter_patterns,
+            vec!["(unclosed"],
+            "the invalid edit stays in the draft for the editor"
+        );
+
+        draft.edit(|config| config.pipeline.filter_patterns = vec![r"(?i)\bHUD\b".into()]);
+        assert!(draft.save(&mut controller));
+        assert_eq!(
+            controller.config().pipeline.filter_patterns,
+            vec![r"(?i)\bHUD\b"]
         );
     }
 

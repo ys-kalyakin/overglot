@@ -2,7 +2,7 @@ use std::fs;
 
 use overglot_core::{AdvanceMode, Region, SourceLanguage, TranslationStyle};
 use overglot_settings::{
-    ConfigError, DEFAULT_PROFILE_SLUG, Profile, SettingsController, SettingsDraft,
+    ConfigError, DEFAULT_PROFILE_SLUG, Profile, ProfileStore, SettingsController, SettingsDraft,
 };
 
 fn controller() -> (tempfile::TempDir, SettingsController) {
@@ -130,6 +130,91 @@ fn selecting_a_profile_applies_its_idle_mode() {
     assert!(controller.config().dialogue.static_content_idle);
     controller.select_profile(&slug).unwrap();
     assert!(!controller.config().dialogue.static_content_idle);
+}
+
+#[test]
+fn update_splits_filter_patterns_into_the_active_profile() {
+    let (_dir, mut controller) = controller();
+    let pattern = r"(?i)\b[A-Z]{2}\s?\d{4}\b".to_owned();
+    controller
+        .update(|config| config.pipeline.filter_patterns = vec![pattern.clone()])
+        .unwrap();
+
+    let profile_text = fs::read_to_string(controller.profiles_dir().join("default.toml")).unwrap();
+    let global_text = fs::read_to_string(controller.path()).unwrap();
+    assert!(profile_text.contains("filter_patterns"), "{profile_text}");
+    assert!(profile_text.contains("A-Z"), "{profile_text}");
+    // The global document keeps its own default for new profiles.
+    assert!(
+        global_text.contains("filter_patterns = []"),
+        "{global_text}"
+    );
+
+    let reloaded = SettingsController::load(controller.path());
+    assert_eq!(reloaded.config().pipeline.filter_patterns, vec![pattern]);
+}
+
+#[test]
+fn selecting_a_profile_applies_its_filter_patterns() {
+    let (_dir, mut controller) = controller();
+    controller
+        .update(|config| config.pipeline.filter_patterns = vec![r"(?i)\b[A-Z]{2}\s?\d{4}\b".into()])
+        .unwrap();
+    let slug = controller.create_profile("Settings off game").unwrap();
+    assert!(
+        controller.config().pipeline.filter_patterns.is_empty(),
+        "a new profile uses the empty global default"
+    );
+
+    controller.select_profile(DEFAULT_PROFILE_SLUG).unwrap();
+    assert_eq!(
+        controller.config().pipeline.filter_patterns,
+        vec![r"(?i)\b[A-Z]{2}\s?\d{4}\b"]
+    );
+    controller.select_profile(&slug).unwrap();
+    assert!(controller.config().pipeline.filter_patterns.is_empty());
+}
+
+#[test]
+fn duplicate_profile_copies_filter_patterns() {
+    let (_dir, mut controller) = controller();
+    let pattern = r"(?i)\bHUD\b".to_owned();
+    controller
+        .update(|config| config.pipeline.filter_patterns = vec![pattern.clone()])
+        .unwrap();
+    let slug = controller
+        .duplicate_profile(DEFAULT_PROFILE_SLUG, "Filter copy")
+        .unwrap();
+    let store = ProfileStore::new(controller.profiles_dir());
+    let (profile, _) = store.load(&slug).unwrap();
+    assert_eq!(profile.filter_patterns, vec![pattern]);
+}
+
+#[test]
+fn new_profiles_inherit_the_global_filter_pattern_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        r#"
+version = 2
+
+[pipeline]
+filter_patterns = ["(?i)\\bHUD\\b"]
+"#,
+    )
+    .unwrap();
+
+    let mut controller = SettingsController::load(&path);
+    assert_eq!(
+        controller.config().pipeline.filter_patterns,
+        vec![r"(?i)\bHUD\b"]
+    );
+    let slug = controller.create_profile("Game B").unwrap();
+    let store = ProfileStore::new(controller.profiles_dir());
+    let (profile, _) = store.load(&slug).unwrap();
+    assert_eq!(profile.filter_patterns, vec![r"(?i)\bHUD\b"]);
 }
 
 #[test]

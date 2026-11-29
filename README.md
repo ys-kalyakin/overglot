@@ -187,8 +187,10 @@ max_pending_lines = 12
 
 [overlay]
 backend = "auto"           # auto | layer-shell
-placement = "below"        # below | above
+placement = "below"        # below | above | overlay | manual
 gap_px = 24
+# manual_x = 320           # manual top-left in logical output pixels
+# manual_y = 640
 font_size = 28
 # font_family = "Noto Sans" # installed family; omit for the system default
 max_width_px = 900
@@ -227,15 +229,37 @@ warnings and replaced by defaults; a malformed file is preserved for inspection
 and the application still starts. The old `overlay.max_lines` field is ignored
 with a deprecation warning; `overlay.slot_lines` replaces it.
 
+`overlay.placement` selects `below` or `above` for an adjacent panel, `overlay`
+for a panel centered on the captured subtitles (it may cover them), or `manual`
+for a top-left position in `manual_x`/`manual_y`. Positioning belongs to the
+active game profile; the global `[overlay]` values are defaults for new
+profiles. A profile can override the whole block:
+
+```toml
+# profiles/elden-ring.toml
+[overlay]
+placement = "manual"
+gap_px = 24
+manual_x = 320
+manual_y = 640
+```
+
+When an overlapping panel is active, Overglot asks KWin to exclude the overlay
+surface from ScreenCast before drawing it. KWin scripting and
+`Window.excludeFromCapture` are required; without them, `overlay` and
+overlapping `manual` positions are refused and the app keeps `below`/`above`
+working. The exclusion is active only while the panel can cover the subtitle
+region, so adjacent panels remain visible to other recordings.
+
 ### Game profiles
 
 A profile is a named, game-specific override stored in
 `$XDG_CONFIG_HOME/overglot/profiles/<slug>.toml` with mode `0600` (the
 directory is `0700`). It owns the subtitle region, source language, target
-language, game information, dialogue advance mode, translation style, and the
-region/language setup confirmations. Provider, credentials, OCR models and
-tuning, capture backend and output, pipeline timing, and overlay appearance
-remain global.
+language, game information, dialogue advance mode, translation style, overlay placement
+mode and gap, optional manual overlay coordinates, and the region/language
+setup confirmations. Provider, credentials, OCR models and tuning, capture
+backend and output, pipeline timing, and overlay appearance remain global.
 
 `translation_style` selects a built-in genre voice for the translation prompt.
 The default is `neutral`; the other ids are `gangster`, `fantasy`, `sci-fi`,

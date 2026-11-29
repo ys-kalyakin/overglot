@@ -147,6 +147,14 @@ impl PixelRect {
         self.y.saturating_add(self.height)
     }
 
+    pub fn center_x(&self) -> u32 {
+        self.x.saturating_add(self.width / 2)
+    }
+
+    pub fn center_y(&self) -> u32 {
+        self.y.saturating_add(self.height / 2)
+    }
+
     pub fn area(&self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
     }

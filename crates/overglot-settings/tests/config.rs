@@ -20,6 +20,7 @@ fn defaults_match_the_design() {
     assert_eq!(config.capture.fps, 4);
     assert_eq!(config.capture.output, None);
     assert_eq!(config.region, Region::default());
+    assert!(config.pipeline.filter_patterns.is_empty());
     assert_eq!(config.ocr.engine, OcrEngineKind::PpocrV6);
     assert_eq!(config.ocr.confidence, 0.5);
     assert_eq!(config.ocr.min_chars, 2);
@@ -43,7 +44,7 @@ fn defaults_match_the_design() {
     assert_eq!(config.dialogue.min_visible_ms, 1000);
     assert_eq!(config.dialogue.max_pending_lines, 12);
     assert_eq!(config.overlay.backend, OverlayBackendKind::Auto);
-    assert_eq!(config.overlay.style.placement, OverlayPlacement::Below);
+    assert_eq!(config.overlay.position.placement, OverlayPlacement::Below);
     assert_eq!(config.overlay.style.font_family, None);
     assert_eq!(config.overlay.style.history_slots, 2);
     assert_eq!(config.overlay.style.slot_lines, 2);
@@ -189,10 +190,10 @@ timeout_ms = 1
     assert_eq!(config.dialogue.max_pending_lines, 12);
     assert_eq!(config.overlay.backend, defaults.overlay.backend);
     assert_eq!(
-        config.overlay.style.placement,
-        defaults.overlay.style.placement
+        config.overlay.position.placement,
+        defaults.overlay.position.placement
     );
-    assert_eq!(config.overlay.style.gap_px, 24);
+    assert_eq!(config.overlay.position.gap_px, 24);
     assert_eq!(config.overlay.style.font_size, 28.0);
     assert_eq!(config.overlay.style.max_width_px, 900);
     assert_eq!(config.overlay.style.history_slots, 2);
@@ -588,6 +589,61 @@ fn the_documented_config_parses_without_warnings() {
 }
 
 #[test]
+fn custom_filter_patterns_sanitize_and_roundtrip() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+[pipeline]
+filter_patterns = [
+    "  (?i)\\b[A-Z]{2}\\s?\\d{4}\\b  ",
+    "",
+    "   ",
+    "(unclosed",
+    "\\bHUD\\b",
+]
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        config.pipeline.filter_patterns,
+        vec![r"(?i)\b[A-Z]{2}\s?\d{4}\b", r"\bHUD\b"]
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("is invalid"), "{warnings:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+    config.save(&path).unwrap();
+    let loaded = Config::load(&path);
+    assert_eq!(
+        loaded.config.pipeline.filter_patterns,
+        config.pipeline.filter_patterns
+    );
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+    let toml = config.to_toml_string().unwrap();
+    assert!(toml.contains("filter_patterns"), "{toml}");
+}
+
+#[test]
+fn invalid_filter_patterns_refuse_to_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("config.toml");
+
+    let mut config = Config::default();
+    config.pipeline.filter_patterns = vec!["(unclosed".into()];
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.pipeline.filter_patterns = vec!["a".repeat(513)];
+    assert!(config.save(&path).is_err());
+
+    let mut config = Config::default();
+    config.pipeline.filter_patterns = (0..65).map(|index| format!("w{index}")).collect();
+    assert!(config.save(&path).is_err());
+}
+
+#[test]
 fn invalid_dialogue_ranges_refuse_to_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("overglot").join("config.toml");
@@ -700,4 +756,81 @@ fn config_debug_redacts_credentials_and_tokens() {
     let toml = config.to_toml_string().unwrap();
     assert!(toml.contains("sk-super-secret"));
     assert!(toml.contains("portal-token-secret"));
+}
+
+#[test]
+fn overlay_position_modes_parse_and_serialize() {
+    use overglot_core::{ManualPosition, OverlayPosition};
+
+    let (config, warnings) = Config::parse_str(
+        r#"
+version = 2
+[overlay]
+placement = "overlay"
+gap_px = 40
+manual_x = 320
+manual_y = 640
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.overlay.position.placement, OverlayPlacement::Overlay);
+    assert_eq!(config.overlay.position.gap_px, 40);
+    assert_eq!(
+        config.overlay.position.manual,
+        Some(ManualPosition { x: 320, y: 640 })
+    );
+
+    let toml = config.to_toml_string().unwrap();
+    assert!(toml.contains("placement = \"overlay\""), "{toml}");
+    assert!(toml.contains("manual_x = 320"), "{toml}");
+    let (roundtrip, warnings) = Config::parse_str(&toml).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(roundtrip.overlay.position, config.overlay.position);
+    assert_eq!(config.overlay.position, {
+        OverlayPosition {
+            placement: OverlayPlacement::Overlay,
+            gap_px: 40,
+            manual: Some(ManualPosition { x: 320, y: 640 }),
+        }
+    });
+}
+
+#[test]
+fn manual_without_coordinates_falls_back_with_a_warning() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+version = 2
+[overlay]
+placement = "manual"
+manual_x = 100
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.overlay.position.placement, OverlayPlacement::Below);
+    assert_eq!(config.overlay.position.manual, None);
+    assert!(
+        warnings.iter().any(|warning| warning.contains("manual")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn manual_coordinates_outside_the_supported_range_are_dropped() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+version = 2
+[overlay]
+placement = "manual"
+manual_x = -1
+manual_y = 20
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.overlay.position.placement, OverlayPlacement::Below);
+    assert_eq!(config.overlay.position.manual, None);
+    assert!(
+        warnings.iter().any(|warning| warning.contains("manual")),
+        "{warnings:?}"
+    );
 }

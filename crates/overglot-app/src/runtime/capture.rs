@@ -9,19 +9,29 @@ use overglot_capture::{
     mapping::{GeometryMapping, calibrate, validate_configured_output},
     portal::{CaptureCancel, PortalBackend, start_deadline},
 };
-use overglot_core::{CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, FrameSource};
+use overglot_core::{
+    CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, FrameSource, ManualPosition,
+    OverlayPlacement, OverlayPosition,
+};
 use overglot_overlay::{
+    layout::PanelLayout,
     output::query_outputs,
     picker::{PickerOutcome, PickerSession},
+    placement,
+    positioner::{PositionOutcome, PositionSession},
 };
 use overglot_settings::CaptureReply;
 use tracing::{info, warn};
 
 use super::Runtime;
 use super::commands::RuntimeCommand;
+use crate::kwin::{CaptureExclusionState, KwinCaptureExclusion};
+use crate::overlay_positioner::{
+    mark_position_active, mark_position_finished, request as position_request, sample_panel,
+};
 use crate::pipeline::state::PipelineEvent;
 use crate::region_picker::{
-    PickerUiState, mark_picker_active, mark_picker_finished, picker_request,
+    PickerUiState, mark_picker_active, mark_picker_finished, picker_request, resolve_picker_output,
 };
 use crate::tray::TrayStatus;
 
@@ -585,8 +595,10 @@ impl Runtime {
     }
 
     pub(super) fn poll_capture(&mut self) {
-        let forwarding =
-            self.picker.is_none() && self.pipeline_active && !self.paused.load(Ordering::SeqCst);
+        let forwarding = self.picker.is_none()
+            && self.positioner.is_none()
+            && self.pipeline_active
+            && !self.paused.load(Ordering::SeqCst);
         let now = self.now_ms();
         // The static-content idle mode stretches the sampling interval through
         // its ladder. When a pull is not due, the newest frame stays in the
@@ -621,6 +633,10 @@ impl Runtime {
                 // never on the whole monitor.
                 match crop_region(&frame, self.controller.config().region) {
                     Ok(cropped) => {
+                        #[cfg(test)]
+                        {
+                            self.forwarded_frames = self.forwarded_frames.saturating_add(1);
+                        }
                         self.handle_pipeline(PipelineEvent::Frame {
                             now_ms: self.now_ms(),
                             frame: cropped,
@@ -705,6 +721,10 @@ impl Runtime {
             info!("region picker is already open");
             return;
         }
+        if self.positioner.is_some() {
+            self.fail_picker("finish overlay positioning before selecting a region");
+            return;
+        }
         let config = self.controller.config().clone();
         let outputs = match query_outputs() {
             Ok(outputs) => outputs,
@@ -764,6 +784,251 @@ impl Runtime {
             .unwrap_or_else(|error| error.into_inner());
         edit(&mut state);
     }
+
+    pub(super) fn start_positioner(&mut self) -> Result<(), String> {
+        if self.pending_capture_gate.take().is_some() {
+            self.overlay_overlap = false;
+            self.overlay_capture_excluded = false;
+            if let Some(mut overlay) = self.overlay.take() {
+                overlay.destroy();
+            }
+        }
+        if self.positioner.is_some() {
+            info!("overlay positioning is already open");
+            self.with_position_state(|state| {
+                state.status = Some("Overlay positioning is already active".into());
+            });
+            return Err("overlay positioning is already active".into());
+        }
+        if self.picker.is_some() {
+            return self.positioner_error("finish region selection before positioning the overlay");
+        }
+        let config = self.controller.config().clone();
+        let outputs = match query_outputs() {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                return self
+                    .positioner_error(format!("overlay positioning is unavailable: {error}"));
+            }
+        };
+        let mapped = self
+            .mapping
+            .as_ref()
+            .map(|mapping| mapping.output().clone());
+        let output = match resolve_picker_output(
+            &outputs,
+            config.capture.output.as_deref(),
+            mapped.as_ref(),
+        ) {
+            Ok(output) => output,
+            Err(error) => return self.positioner_error(error),
+        };
+        let region = match self
+            .mapping
+            .as_ref()
+            .and_then(|mapping| mapping.logical_rect(config.region).ok())
+        {
+            Some(region) => region,
+            None => match config
+                .region
+                .to_pixel_rect(output.logical_width(), output.logical_height())
+            {
+                Ok(region) => region,
+                Err(error) => {
+                    return self
+                        .positioner_error(format!("could not map the subtitle region: {error}"));
+                }
+            },
+        };
+        if let Err(error) = self.ensure_capture_exclusion() {
+            return self.positioner_error(error);
+        }
+        let panel = self
+            .latest_panel
+            .clone()
+            .unwrap_or_else(|| sample_panel(&config.overlay.style));
+        let request = match position_request(
+            output,
+            region,
+            config.overlay.style.clone(),
+            config.overlay.position,
+            panel,
+        ) {
+            Ok(request) => request,
+            Err(error) => return self.positioner_error(error),
+        };
+        let mark = self
+            .capture_exclusion
+            .as_ref()
+            .map(KwinCaptureExclusion::report_count)
+            .unwrap_or(0);
+        match PositionSession::start(request) {
+            Ok(session) => {
+                if let Some(bridge) = &mut self.capture_exclusion
+                    && let Err(error) = bridge.wait_for_exclusion_since(mark)
+                {
+                    session.cancel();
+                    let message = format!(
+                        "the positioning surface could not be excluded from capture: {error}"
+                    );
+                    self.fail_positioner(&message);
+                    self.stop_capture_exclusion_if_unneeded();
+                    return Err(message);
+                }
+                self.hide_overlay_surface();
+                self.positioner = Some(Box::new(session));
+                self.with_position_state(|state| {
+                    mark_position_active(state, "Drag the panel on the game screen");
+                });
+                info!("on-screen overlay positioning opened");
+                Ok(())
+            }
+            Err(error) => {
+                self.fail_positioner(&error);
+                self.stop_capture_exclusion_if_unneeded();
+                Err(error.to_string())
+            }
+        }
+    }
+
+    pub(super) fn poll_positioner(&mut self) {
+        let Some(positioner) = self.positioner.as_mut() else {
+            return;
+        };
+        let Some(result) = positioner.try_result() else {
+            return;
+        };
+        self.positioner = None;
+        let restore = self.latest_panel.clone();
+        match result {
+            Ok(PositionOutcome::Confirmed(position)) => {
+                let current = self.controller.config().overlay.position;
+                let saved = OverlayPosition {
+                    placement: OverlayPlacement::Manual,
+                    gap_px: current.gap_px,
+                    manual: Some(ManualPosition {
+                        x: position.x.max(0),
+                        y: position.y.max(0),
+                    }),
+                };
+                match self.controller.set_overlay_position(saved) {
+                    Ok(()) => {
+                        self.on_settings_changed();
+                        self.with_position_state(|state| {
+                            mark_position_finished(state, true, "Overlay position saved");
+                        });
+                        info!(
+                            x = saved.manual.map(|manual| manual.x).unwrap_or(0),
+                            y = saved.manual.map(|manual| manual.y).unwrap_or(0),
+                            "overlay position updated by the on-screen positioner"
+                        );
+                    }
+                    Err(error) => {
+                        self.fail_positioner(format!(
+                            "could not save the overlay position: {error}"
+                        ));
+                    }
+                }
+            }
+            Ok(PositionOutcome::Cancelled) => {
+                self.with_position_state(|state| {
+                    mark_position_finished(state, false, "Overlay positioning cancelled");
+                });
+            }
+            Err(error) => self.fail_positioner(error),
+        }
+        if let Some(panel) = restore {
+            self.show_overlay(&panel);
+        }
+        self.stop_capture_exclusion_if_unneeded();
+    }
+
+    fn fail_positioner(&mut self, message: impl ToString) {
+        let message = message.to_string();
+        warn!("{message}");
+        self.with_position_state(|state| {
+            mark_position_finished(state, false, message.clone());
+        });
+        self.set_error(message);
+    }
+
+    fn positioner_error(&mut self, message: impl ToString) -> Result<(), String> {
+        let message = message.to_string();
+        self.fail_positioner(&message);
+        Err(message)
+    }
+
+    pub(super) fn with_position_state(
+        &self,
+        edit: impl FnOnce(&mut crate::overlay_positioner::PositionUiState),
+    ) {
+        let mut state = self
+            .positioner_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        edit(&mut state);
+    }
+
+    pub(super) fn ensure_capture_exclusion(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(result) = &self.capture_exclusion_override {
+            return result.clone();
+        }
+        if self.capture_exclusion.is_some() {
+            return Ok(());
+        }
+        match KwinCaptureExclusion::start() {
+            Ok(bridge) => {
+                self.capture_exclusion_state = bridge.state().clone();
+                self.capture_exclusion = Some(bridge);
+                info!("KWin capture exclusion enabled for overlapping overlay placement");
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!(
+                    "overlapping overlay placement requires KWin capture exclusion: {error}"
+                );
+                self.capture_exclusion_state = CaptureExclusionState::Unavailable(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    pub(super) fn stop_capture_exclusion_if_unneeded(&mut self) {
+        if self.positioner.is_some() {
+            return;
+        }
+        let Some(mapping) = &self.mapping else {
+            self.capture_exclusion = None;
+            return;
+        };
+        let config = self.controller.config();
+        let Ok(region) = mapping.logical_rect(config.region) else {
+            return;
+        };
+        if !overlay_would_overlap(mapping.output(), region, config) {
+            self.capture_exclusion = None;
+        }
+    }
+}
+
+pub(super) fn overlay_would_overlap(
+    output: &overglot_core::OutputInfo,
+    region: overglot_core::PixelRect,
+    config: &overglot_settings::Config,
+) -> bool {
+    let Ok(layout) = PanelLayout::new(&config.overlay.style, output.logical_width()) else {
+        return false;
+    };
+    placement::maximum_rect(
+        output,
+        region,
+        layout.width,
+        layout.height,
+        &config.overlay.position,
+    )
+    .map(|maximum| maximum.intersects(&region))
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1482,6 +1747,230 @@ mod tests {
         let state = runtime.picker_state.lock().unwrap().clone();
         assert!(state.active);
         assert_eq!(state.status.as_deref(), Some("already open"));
+    }
+
+    #[test]
+    #[ignore = "requires a live KWin Wayland session"]
+    fn live_runtime_confirms_capture_exclusion_without_blocking() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("overglot_app::kwin=debug")
+            .try_init();
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        runtime
+            .controller
+            .update(|config| {
+                config.overlay.position = OverlayPosition {
+                    placement: OverlayPlacement::Overlay,
+                    gap_px: 24,
+                    manual: None,
+                };
+            })
+            .unwrap();
+        runtime.overlay = None;
+        runtime.overlay_backend =
+            Box::new(overglot_overlay::backend::LayerShellOverlayBackend::new());
+        let panel =
+            overglot_core::PanelContent::new(vec![overglot_core::PanelEntry::current("overlay")]);
+        let started = std::time::Instant::now();
+        runtime.show_overlay(&panel);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "show_overlay blocked the runtime"
+        );
+        assert!(runtime.pending_capture_gate.is_some());
+        for _ in 0..100 {
+            runtime.poll_capture_gate();
+            if runtime.pending_capture_gate.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            runtime.pending_capture_gate.is_none(),
+            "KWin did not confirm capture exclusion: {:?}",
+            runtime.status
+        );
+        assert!(runtime.overlay.is_some());
+        assert!(runtime.overlay_capture_excluded);
+
+        // Hiding and showing the same surface must reuse the confirmation:
+        // KWin reports exclusion once per surface, not once per draw.
+        runtime.hide_overlay();
+        let started = std::time::Instant::now();
+        runtime.show_overlay(&panel);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "re-showing an excluded surface blocked the runtime"
+        );
+        assert!(
+            runtime.pending_capture_gate.is_none(),
+            "an already exclusion-confirmed surface waited for a new KWin report"
+        );
+        assert!(runtime.overlay_capture_excluded);
+    }
+
+    #[test]
+    #[ignore = "requires a live KWin Wayland session"]
+    fn live_runtime_starts_and_cancels_the_positioner() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        runtime.start_positioner().expect("positioner starts");
+        assert!(runtime.positioner.is_some());
+        let mut positioner = runtime.positioner.take().expect("positioner");
+        positioner.cancel();
+        runtime.positioner = Some(positioner);
+        std::thread::sleep(Duration::from_millis(200));
+        runtime.poll_positioner();
+        assert!(runtime.positioner.is_none());
+    }
+
+    #[test]
+    fn positioner_confirmation_saves_the_manual_position_and_restores_the_panel() {
+        let (mut runtime, shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        let panel =
+            overglot_core::PanelContent::new(vec![overglot_core::PanelEntry::current("subtitle")]);
+        runtime.show_overlay(&panel);
+        runtime.positioner = Some(crate::runtime::test_support::fake_positioner(Some(Ok(
+            PositionOutcome::Confirmed(ManualPosition { x: 320, y: 640 }),
+        ))));
+
+        runtime.poll_positioner();
+
+        let position = runtime.controller.config().overlay.position;
+        assert_eq!(position.placement, OverlayPlacement::Manual);
+        assert_eq!(position.manual, Some(ManualPosition { x: 320, y: 640 }));
+        assert_eq!(
+            shown.lock().unwrap().last(),
+            Some(&panel),
+            "the active panel must return after positioning"
+        );
+        let state = runtime.positioner_state.lock().unwrap().clone();
+        assert!(!state.active);
+        assert_eq!(state.revision, 1);
+    }
+
+    #[test]
+    fn positioner_cancellation_restores_the_panel_without_changing_the_position() {
+        let (mut runtime, shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        let before = runtime.controller.config().overlay.position;
+        let panel =
+            overglot_core::PanelContent::new(vec![overglot_core::PanelEntry::current("subtitle")]);
+        runtime.show_overlay(&panel);
+        runtime.positioner = Some(crate::runtime::test_support::fake_positioner(Some(Ok(
+            PositionOutcome::Cancelled,
+        ))));
+
+        runtime.poll_positioner();
+
+        assert_eq!(runtime.controller.config().overlay.position, before);
+        assert_eq!(shown.lock().unwrap().last(), Some(&panel));
+        let state = runtime.positioner_state.lock().unwrap().clone();
+        assert!(!state.active);
+        assert_eq!(state.revision, 0);
+    }
+
+    #[test]
+    fn positioner_pauses_frame_forwarding() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        let mut pipeline = Pipeline::new(runtime.pipeline_config());
+        let _ = pipeline.start();
+        runtime.pipeline = Some(pipeline);
+        runtime.pipeline_active = true;
+        runtime.capture = Some(Box::new(queued_capture(2)));
+        runtime.positioner = Some(crate::runtime::test_support::fake_positioner(None));
+
+        runtime.poll_capture();
+        assert_eq!(runtime.forwarded_frames, 0);
+
+        runtime.positioner = None;
+        runtime.poll_capture();
+        assert_eq!(runtime.forwarded_frames, 1);
+    }
+
+    #[test]
+    fn a_pending_capture_gate_fails_without_blocking_the_pipeline() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.pending_capture_gate = Some((
+            0,
+            std::time::Instant::now() - std::time::Duration::from_millis(1),
+        ));
+        runtime.capture_exclusion = None;
+        let started = std::time::Instant::now();
+        runtime.poll_capture_gate();
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(runtime.pending_capture_gate.is_none());
+        assert!(runtime.overlay.is_none());
+        assert!(matches!(runtime.status, crate::tray::TrayStatus::Error(_)));
+    }
+
+    #[test]
+    fn overlapping_placement_is_refused_without_capture_exclusion() {
+        let (mut runtime, shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        runtime
+            .controller
+            .update(|config| {
+                config.overlay.position = OverlayPosition {
+                    placement: OverlayPlacement::Overlay,
+                    gap_px: 24,
+                    manual: None,
+                };
+            })
+            .unwrap();
+        runtime.overlay = None;
+        runtime.capture_exclusion_override = Some(Err("KWin is unavailable".into()));
+        let panel =
+            overglot_core::PanelContent::new(vec![overglot_core::PanelEntry::current("subtitle")]);
+
+        runtime.show_overlay(&panel);
+
+        assert!(runtime.overlay.is_none());
+        assert!(shown.lock().unwrap().is_empty());
+        assert!(matches!(runtime.status, crate::tray::TrayStatus::Error(_)));
+    }
+
+    #[test]
+    fn overlapping_placement_is_shown_when_capture_exclusion_is_ready() {
+        let (mut runtime, shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        runtime
+            .controller
+            .update(|config| {
+                config.overlay.position = OverlayPosition {
+                    placement: OverlayPlacement::Overlay,
+                    gap_px: 24,
+                    manual: None,
+                };
+            })
+            .unwrap();
+        runtime.overlay = None;
+        runtime.capture_exclusion_override = Some(Ok(()));
+        runtime.capture_exclusion_ready_override = true;
+        let panel =
+            overglot_core::PanelContent::new(vec![overglot_core::PanelEntry::current("subtitle")]);
+
+        runtime.show_overlay(&panel);
+
+        assert!(runtime.overlay.is_some());
+        assert_eq!(shown.lock().unwrap().last(), Some(&panel));
+    }
+
+    #[test]
+    fn overlay_overlap_detection_follows_the_configured_position() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 2560, 1440, 1.0).unwrap();
+        let region = overglot_core::PixelRect::new(384, 1123, 1792, 230).unwrap();
+        let mut config = overglot_settings::Config::default();
+        assert!(!overlay_would_overlap(&output, region, &config));
+        config.overlay.position = OverlayPosition {
+            placement: OverlayPlacement::Overlay,
+            gap_px: 24,
+            manual: None,
+        };
+        assert!(overlay_would_overlap(&output, region, &config));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::{
     sync::{Arc, atomic::Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use overglot_bergamot::{
@@ -25,6 +25,7 @@ use tracing::{debug, info, warn};
 
 use super::Runtime;
 use super::commands::RuntimeCommand;
+use crate::kwin::KwinCaptureExclusion;
 use crate::ocr_service::{OcrEvent, OcrService};
 use crate::pipeline::state::{PipelineAction, PipelineEvent};
 use crate::translation_service::{TranslationEvent, TranslationService};
@@ -308,11 +309,63 @@ impl Runtime {
             current = panel.current().map(|entry| entry.text()),
             "showing overlay panel"
         );
-        if self.picker.is_some() {
+        if self.picker.is_some() || self.positioner.is_some() {
             return;
         }
-        if let Err(error) = self.ensure_overlay() {
-            self.set_error(format!("overlay is unavailable: {error}"));
+        let overlap = match self.ensure_overlay() {
+            Ok(overlap) => overlap,
+            Err(error) => {
+                self.set_error(format!("overlay is unavailable: {error}"));
+                return;
+            }
+        };
+        if overlap {
+            if self.overlay_capture_excluded {
+                if let Some(overlay) = &mut self.overlay
+                    && let Err(error) = overlay.show(panel)
+                {
+                    self.overlay = None;
+                    self.overlay_capture_excluded = false;
+                    self.set_error(format!("overlay failed: {error}"));
+                }
+                return;
+            }
+            #[cfg(test)]
+            if self.capture_exclusion_ready_override {
+                if let Some(overlay) = &mut self.overlay
+                    && let Err(error) = overlay.show(panel)
+                {
+                    self.overlay = None;
+                    self.set_error(format!("overlay failed: {error}"));
+                }
+                return;
+            }
+            let mark = self
+                .capture_exclusion
+                .as_ref()
+                .map(KwinCaptureExclusion::report_count)
+                .unwrap_or(0);
+            if let Some(overlay) = &mut self.overlay
+                && let Err(error) = overlay.show(panel)
+            {
+                self.overlay = None;
+                self.pending_capture_gate = None;
+                self.set_error(format!("overlay failed: {error}"));
+                return;
+            }
+            if self.capture_exclusion.is_none() {
+                self.overlay = None;
+                self.set_error(
+                    "overlapping overlay placement requires KWin capture exclusion: \
+                     the exclusion bridge is not ready",
+                );
+                return;
+            }
+            if self.pending_capture_gate.is_none() {
+                self.pending_capture_gate =
+                    Some((mark, Instant::now() + std::time::Duration::from_secs(2)));
+                debug!(mark, "waiting for KWin overlay capture exclusion");
+            }
             return;
         }
         if let Some(overlay) = &mut self.overlay
@@ -323,36 +376,113 @@ impl Runtime {
         }
     }
 
-    fn ensure_overlay(&mut self) -> Result<(), String> {
-        if self.overlay.is_some() {
-            return Ok(());
+    pub(super) fn poll_capture_gate(&mut self) {
+        let Some((mark, deadline)) = self.pending_capture_gate else {
+            return;
+        };
+        if self.overlay.is_none() {
+            self.pending_capture_gate = None;
+            return;
         }
-        let mapping = self
-            .mapping
-            .as_ref()
-            .ok_or_else(|| "capture is not calibrated".to_owned())?;
+        let Some(bridge) = self.capture_exclusion.as_mut() else {
+            self.fail_capture_gate("the exclusion bridge is not ready");
+            return;
+        };
+        match bridge.try_exclusion_since(mark) {
+            Ok(Some(_report)) => {
+                if let Some(overlay) = &mut self.overlay
+                    && let Err(error) = overlay.confirm_capture_exclusion()
+                {
+                    self.overlay = None;
+                    self.pending_capture_gate = None;
+                    self.set_error(format!("overlay failed: {error}"));
+                    return;
+                }
+                self.pending_capture_gate = None;
+                self.overlay_capture_excluded = true;
+                debug!("KWin confirmed capture exclusion; overlay first draw released");
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    self.fail_capture_gate("KWin did not confirm overlay capture exclusion");
+                }
+            }
+            Err(error) => self.fail_capture_gate(&error.to_string()),
+        }
+    }
+
+    fn fail_capture_gate(&mut self, message: &str) {
+        self.pending_capture_gate = None;
+        self.overlay_overlap = false;
+        self.overlay_capture_excluded = false;
+        if let Some(mut overlay) = self.overlay.take() {
+            overlay.destroy();
+        }
+        self.capture_exclusion = None;
+        self.set_error(format!(
+            "overlapping overlay placement requires KWin capture exclusion: {message}"
+        ));
+    }
+
+    fn ensure_overlay(&mut self) -> Result<bool, String> {
+        if self.overlay.is_some() {
+            return Ok(self.overlay_overlap);
+        }
+        let (output, region) = {
+            let mapping = self
+                .mapping
+                .as_ref()
+                .ok_or_else(|| "capture is not calibrated".to_owned())?;
+            let region = mapping
+                .logical_rect(self.controller.config().region)
+                .map_err(|error| error.to_string())?;
+            (mapping.output().clone(), region)
+        };
         let config = self.controller.config().clone();
-        let region = mapping
-            .logical_rect(config.region)
-            .map_err(|error| error.to_string())?;
-        let request = OverlayRequest::new(mapping.output().clone(), region, config.overlay.style)
-            .map_err(|error| error.to_string())?;
+        let overlap = super::capture::overlay_would_overlap(&output, region, &config);
+        debug!(
+            placement = ?config.overlay.position.placement,
+            gap = config.overlay.position.gap_px,
+            manual = ?config.overlay.position.manual,
+            ?region,
+            overlap,
+            "overlay placement check"
+        );
+        if overlap {
+            self.ensure_capture_exclusion()?;
+        } else {
+            self.capture_exclusion = None;
+        }
+        let request = OverlayRequest::new(
+            output,
+            region,
+            config.overlay.style,
+            config.overlay.position,
+        )
+        .map_err(|error| error.to_string())?;
         debug!(
             output = request.output().name(),
             region = ?request.avoid_region(),
+            overlap,
             "creating overlay surface"
         );
-        let overlay = self
+        let mut overlay = self
             .overlay_backend
             .create(request)
             .map_err(|error| error.to_string())?;
+        overlay
+            .require_capture_exclusion(overlap)
+            .map_err(|error| error.to_string())?;
         self.overlay = Some(overlay);
+        self.overlay_overlap = overlap;
+        self.overlay_capture_excluded = false;
         debug!("overlay surface ready");
-        Ok(())
+        Ok(overlap)
     }
 
     pub(super) fn hide_overlay(&mut self) {
         self.latest_panel = None;
+        self.pending_capture_gate = None;
         self.hide_overlay_surface();
     }
 
@@ -364,6 +494,9 @@ impl Runtime {
 
     pub(super) fn destroy_overlay(&mut self) {
         self.latest_panel = None;
+        self.overlay_overlap = false;
+        self.overlay_capture_excluded = false;
+        self.pending_capture_gate = None;
         if let Some(mut overlay) = self.overlay.take() {
             overlay.destroy();
         }

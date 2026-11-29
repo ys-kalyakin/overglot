@@ -19,6 +19,7 @@ fn config() -> PipelineConfig {
         similarity: 0.85,
         linger_ms: 2500,
         min_text_chars: 0,
+        filter_patterns: Vec::new(),
         context_lines: 3,
         min_context_chars: 20,
         target_language: "ru".into(),
@@ -802,7 +803,7 @@ fn a_translation_that_echoes_context_is_not_shown_as_the_new_line() {
     h.translation_ok(first, old_translation);
 
     h.frame(10);
-    h.text("LC9020");
+    h.text("What do you want?");
     h.tick(500);
     let second = h.last_tag();
 
@@ -840,14 +841,14 @@ fn a_context_echo_prefix_is_stripped_from_a_valid_translation() {
     h.translation_ok(first, old_translation);
 
     h.frame(10);
-    h.text("LC9020");
+    h.text("What do you want?");
     h.tick(500);
     let second = h.last_tag();
-    let actions = h.translation_ok(second, &format!("{old_translation}\nLC9020"));
+    let actions = h.translation_ok(second, &format!("{old_translation}\nWhat do you want?"));
     let panel = h.panel(&actions).expect("panel after the echoed result");
     assert_eq!(
         panel.current().map(|entry| entry.text()),
-        Some("LC9020"),
+        Some("What do you want?"),
         "only the current line translation should remain"
     );
 }

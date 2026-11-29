@@ -9,6 +9,7 @@ pub mod layout;
 pub mod output;
 pub mod picker;
 pub mod placement;
+pub mod positioner;
 
 /// Crate name used by startup diagnostics and tests.
 pub const NAME: &str = "overglot-overlay";

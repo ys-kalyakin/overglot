@@ -26,6 +26,7 @@ fn config() -> PipelineConfig {
         similarity: 0.85,
         linger_ms: 2500,
         min_text_chars: 0,
+        filter_patterns: Vec::new(),
         context_lines: 3,
         min_context_chars: 20,
         target_language: "ru".into(),

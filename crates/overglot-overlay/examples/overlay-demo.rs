@@ -6,7 +6,8 @@
 use std::{thread, time::Duration};
 
 use overglot_core::{
-    OutputInfo, OverlayBackend, OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PixelRect,
+    OutputInfo, OverlayBackend, OverlayPosition, OverlayRequest, OverlayStyle, PanelContent,
+    PanelEntry, PixelRect,
 };
 
 use overglot_overlay::backend::LayerShellOverlayBackend;
@@ -25,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         history_slots,
         ..OverlayStyle::default()
     };
-    let request = OverlayRequest::new(output, avoid, style.clone())?;
+    let request = OverlayRequest::new(output, avoid, style.clone(), OverlayPosition::default())?;
     let mut backend = LayerShellOverlayBackend::new();
     let mut handle = backend.create(request)?;
 

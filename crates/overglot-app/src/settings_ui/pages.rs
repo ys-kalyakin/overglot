@@ -11,7 +11,9 @@ use overglot_settings::{
     SettingsDraft, SetupItem, mask_secret, resolve_credential,
 };
 
-use super::{SettingsApp, SettingsPage, UiCommand, theme};
+use super::{
+    SettingsApp, SettingsPage, UiCommand, filter_patterns_text, parse_filter_patterns, theme,
+};
 use crate::bergamot_ui::{EngineUiState, plan_rows};
 
 const TARGET_LANGUAGES: &[(&str, &str)] = &[
@@ -1376,6 +1378,43 @@ impl SettingsApp {
         });
 
         ui.add_space(12.0);
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                "Фильтры OCR",
+                Some(
+                    "Регулярные выражения удаляют мусор из распознанного текста до перевода. Настройка сохраняется в активном профиле.",
+                ),
+            );
+            let mut input = std::mem::take(&mut self.filter_patterns_input);
+            let changed = ui
+                .add(
+                    TextEdit::multiline(&mut input)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(r"(?i)\b[A-Z]{2}\s?\d{4}\b"),
+                )
+                .changed();
+            self.filter_patterns_input = input;
+            if changed {
+                let patterns = parse_filter_patterns(&self.filter_patterns_input);
+                if patterns != self.draft.config().pipeline.filter_patterns {
+                    self.draft
+                        .edit(|config| config.pipeline.filter_patterns = patterns);
+                }
+            }
+            theme::help_text(
+                ui,
+                "По одному выражению на строку. Синтаксис Rust regex; регистр учитывается, если не указать (?i). Совпавшие фрагменты вырезаются, остальной текст переводится. Пустые строки игнорируются; до 64 выражений по 512 символов.",
+            );
+            theme::help_text(
+                ui,
+                r"Пример: (?i)\b[A-Z]{2}\s?\d{4}\b удаляет номера вида LC 5241. Слишком широкое выражение может удалить часть реплики.",
+            );
+        });
+        self.inline_error(ui, "pipeline.filter_patterns");
+
+        ui.add_space(12.0);
         self.draft.edit_if_changed(|config| {
             let mut changed = false;
             theme::section_title(
@@ -1700,6 +1739,8 @@ impl SettingsApp {
 
     fn after_profile_change(&mut self, message: &str) {
         self.draft = SettingsDraft::new(self.controller.config());
+        self.filter_patterns_input =
+            filter_patterns_text(&self.draft.config().pipeline.filter_patterns);
         self.target_language_custom = false;
         self.profile_rename_input = self.controller.active_profile_name().to_owned();
         self.profile_name_input.clear();
@@ -1787,6 +1828,8 @@ impl SettingsApp {
     fn reload_after_external_profile_change(&mut self) {
         self.controller.reload();
         self.draft = SettingsDraft::new(self.controller.config());
+        self.filter_patterns_input =
+            filter_patterns_text(&self.draft.config().pipeline.filter_patterns);
         self.target_language_custom = false;
         self.profile_rename_input = self.controller.active_profile_name().to_owned();
         self.profile_delete = None;

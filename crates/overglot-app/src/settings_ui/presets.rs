@@ -110,13 +110,15 @@ pub(crate) enum OverlayGroup {
     Pending,
 }
 
-pub(crate) fn reset_style_group(style: &mut OverlayStyle, group: OverlayGroup) {
+pub(crate) fn reset_group(config: &mut Config, group: OverlayGroup) {
+    if group == OverlayGroup::Position {
+        config.overlay.position = overglot_core::OverlayPosition::default();
+        return;
+    }
+    let style = &mut config.overlay.style;
     let default = OverlayStyle::default();
     match group {
-        OverlayGroup::Position => {
-            style.placement = default.placement;
-            style.gap_px = default.gap_px;
-        }
+        OverlayGroup::Position => unreachable!(),
         OverlayGroup::Text => {
             style.font_size = default.font_size;
             style.font_family = default.font_family;
@@ -141,6 +143,7 @@ pub(crate) fn reset_style_group(style: &mut OverlayStyle, group: OverlayGroup) {
 
 pub(crate) fn reset_overlay_section(config: &mut Config) {
     config.overlay.style = OverlayStyle::default();
+    config.overlay.position = overglot_core::OverlayPosition::default();
     config.dialogue.advance_mode = overglot_core::AdvanceMode::Auto;
     config.dialogue.min_visible_ms = 1000;
 }
@@ -179,17 +182,21 @@ mod tests {
     }
 
     #[test]
-    fn applying_a_preset_preserves_position_and_gap() {
-        let mut style = OverlayStyle {
+    fn applying_a_preset_preserves_the_position() {
+        let mut config = Config::default();
+        config.overlay.position = overglot_core::OverlayPosition {
             placement: overglot_core::OverlayPlacement::Above,
             gap_px: 77,
-            ..OverlayStyle::default()
+            manual: None,
         };
-        OverlayPreset::Cinema.apply(&mut style);
-        assert_eq!(style.placement, overglot_core::OverlayPlacement::Above);
-        assert_eq!(style.gap_px, 77);
-        assert_eq!(style.font_size, 36.0);
-        assert_eq!(current(&style), Some(OverlayPreset::Cinema));
+        OverlayPreset::Cinema.apply(&mut config.overlay.style);
+        assert_eq!(
+            config.overlay.position.placement,
+            overglot_core::OverlayPlacement::Above
+        );
+        assert_eq!(config.overlay.position.gap_px, 77);
+        assert_eq!(config.overlay.style.font_size, 36.0);
+        assert_eq!(current(&config.overlay.style), Some(OverlayPreset::Cinema));
     }
 
     #[test]
@@ -213,12 +220,10 @@ mod tests {
 
     #[test]
     fn text_group_reset_clears_the_font_family() {
-        let mut style = OverlayStyle {
-            font_family: Some("Noto Sans".into()),
-            ..OverlayStyle::default()
-        };
-        reset_style_group(&mut style, OverlayGroup::Text);
-        assert_eq!(style.font_family, None);
+        let mut config = Config::default();
+        config.overlay.style.font_family = Some("Noto Sans".into());
+        reset_group(&mut config, OverlayGroup::Text);
+        assert_eq!(config.overlay.style.font_family, None);
     }
 
     #[test]
@@ -231,18 +236,31 @@ mod tests {
 
     #[test]
     fn group_reset_only_touches_the_group() {
-        let mut style = OverlayStyle {
-            font_size: 40.0,
-            max_width_px: 1500,
-            history_slots: 0,
-            placeholder: PlaceholderMode::Dots,
-            ..OverlayStyle::default()
+        let mut config = Config::default();
+        config.overlay.style.font_size = 40.0;
+        config.overlay.style.max_width_px = 1500;
+        config.overlay.style.history_slots = 0;
+        config.overlay.style.placeholder = PlaceholderMode::Dots;
+        reset_group(&mut config, OverlayGroup::History);
+        assert_eq!(config.overlay.style.history_slots, 2);
+        assert_eq!(config.overlay.style.font_size, 40.0);
+        assert_eq!(config.overlay.style.max_width_px, 1500);
+        assert_eq!(config.overlay.style.placeholder, PlaceholderMode::Dots);
+    }
+
+    #[test]
+    fn position_group_reset_clears_the_manual_position() {
+        let mut config = Config::default();
+        config.overlay.position = overglot_core::OverlayPosition {
+            placement: overglot_core::OverlayPlacement::Manual,
+            gap_px: 77,
+            manual: Some(overglot_core::ManualPosition { x: 10, y: 20 }),
         };
-        reset_style_group(&mut style, OverlayGroup::History);
-        assert_eq!(style.history_slots, 2);
-        assert_eq!(style.font_size, 40.0);
-        assert_eq!(style.max_width_px, 1500);
-        assert_eq!(style.placeholder, PlaceholderMode::Dots);
+        reset_group(&mut config, OverlayGroup::Position);
+        assert_eq!(
+            config.overlay.position,
+            overglot_core::OverlayPosition::default()
+        );
     }
 
     #[test]
@@ -253,6 +271,10 @@ mod tests {
         config.dialogue.min_visible_ms = 9000;
         reset_overlay_section(&mut config);
         assert_eq!(config.overlay.style, OverlayStyle::default());
+        assert_eq!(
+            config.overlay.position,
+            overglot_core::OverlayPosition::default()
+        );
         assert_eq!(
             config.dialogue.advance_mode,
             overglot_core::AdvanceMode::Auto

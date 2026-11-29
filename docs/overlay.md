@@ -199,21 +199,26 @@ breaks, rounded corners, empty content, and renderer reuse.
 
 `crates/overglot-overlay/src/placement.rs`:
 
-1. `anchor` tries the preferred side using the **maximum** panel height.
-2. It records the side, the horizontal position centered on the OCR region and
-   clamped to the output, and the region-facing edge: `region.bottom + gap` for
-   `below`, `region.y - gap` for `above`.
-3. `anchored_rect` places the actual height against that edge: the top edge is
-   fixed below the region, the bottom edge is fixed above it.
-4. If the maximum height does not fit on the preferred side, `anchor` tries the
-   other side. If neither fits, placement fails and the overlay stays hidden.
-5. The actual rectangle is checked against output bounds and the OCR region.
+1. `anchor` uses the **maximum** panel height and the profile's position mode.
+2. For `below`, it records the top edge at `region.bottom + gap`; for `above`,
+   the bottom edge at `region.y - gap`. Both center the panel horizontally on
+   the OCR region and clamp it to the output.
+3. For `overlay`, it records a vertical center on the OCR region, clamped so the
+   maximum panel fits, and centers the panel horizontally.
+4. For `manual`, it records the saved top-left, clamped so the maximum panel
+   stays inside the output.
+5. `anchored_rect` places the actual height against that anchor: the top edge is
+   fixed for `below` and `manual`, the bottom edge is fixed for `above`, and the
+   panel grows symmetrically for `overlay`.
+6. Adjacent modes reject a rectangle that intersects the OCR region. `overlay`
+   and `manual` allow it only when capture exclusion is active.
 
-The side is chosen from the maximum height, so a small panel cannot fit below
-and flip above when the history grows. A zero gap still produces adjacent,
-non-overlapping rectangles. Tests cover fitting, fallback, growth in both
-directions from a stable edge, maximum-height side selection, edge clamping,
-impossible placement, overlay wider than the output, zero gap, and an
+The anchor is chosen from the maximum height, so a small panel cannot flip to
+another side or drift when the history grows. A zero gap still produces
+adjacent, non-overlapping rectangles. Tests cover fitting, fallback, growth in
+both directions from a stable edge, maximum-height side selection, edge
+clamping, overlay centering and symmetric growth, manual clamping and downward
+growth, impossible placement, overlay wider than the output, zero gap, and an
 out-of-bounds region.
 
 ## Lifecycle
@@ -223,6 +228,11 @@ out-of-bounds region.
   compact height changes (a new dialogue line or a changed wrapped-line count)
   it updates size and margin, commits, and waits for configure before drawing
   the new buffer. At the same height it only replaces the buffer.
+- An overlapping panel first attaches a fully transparent buffer after the
+  layer configure event. KWin announces the window, the capture-exclusion
+  script marks it, and the runtime confirms the report before releasing the
+  first visible draw. A timeout destroys the surface instead of showing an
+  unexcluded panel.
 - `hide()` attaches a fully transparent buffer at the current size. The surface
   remains at the current geometry, invisible and input-transparent. A hide that
   arrives during a pending resize is completed from the configure handler. Hide
@@ -238,9 +248,10 @@ out-of-bounds region.
   rather than drawn as an empty box.
 - A style, output, or region change recreates the surface once so the maximum
   geometry and anchor can be recomputed.
-- A maximum panel that does not fit on either side reports a placement error and
+- A maximum panel that fits neither adjacent side reports a placement error and
   keeps the overlay hidden; the surface is not partially shown over the OCR
-  region.
+  region. `overlay` and `manual` positions remain available when capture
+  exclusion is active.
 
 ## Verified on KDE
 
@@ -258,6 +269,9 @@ out-of-bounds region.
   click-through at the kernel level. The production backend uses the same
   sctk calls; the combined fullscreen + production click test is part of the
   end-to-end verification.
+- The live KWin exclusion checks in `docs/spikes/kwin-capture-exclusion.md`
+  mark a production layer-shell surface and confirm that a green panel
+  contributes zero pixels to a full-desktop Spectacle screenshot.
 
 ## Known limits
 
@@ -270,6 +284,12 @@ out-of-bounds region.
   only one physical output (2560x1440, scale 1) was available for manual
   verification. Multi-monitor and fractional-scale manual checks are still
   open.
+- **Capture exclusion:** overlapping panels require KWin scripting and
+  `Window.excludeFromCapture`. While the exclusion is active the panel is also
+  absent from other KWin screencasts and screenshots; adjacent modes do not
+  start the integration and remain visible to recordings.
+- **Manual coordinates:** `manual_x`/`manual_y` are absolute logical output
+  pixels and are clamped, not scaled, after a resolution change.
 - **Fonts:** the panel uses the system sans-serif family. Cyrillic renders with
   the installed fonts; Japanese target output relies on the system CJK
   fallback.

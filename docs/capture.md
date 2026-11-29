@@ -121,7 +121,8 @@ picker uses the only enabled output and refuses to guess when several monitors
 are connected.
 
 The saved region belongs to the active game profile; selecting another profile
-applies that profile's region immediately. `[capture] output` remains global.
+applies that profile's region immediately. The profile's `[overlay]`
+positioning also applies immediately. `[capture] output` remains global.
 The portal chooses the captured monitor, so a game moved to another monitor
 needs a new grant even when a profile is configured. Changing the explicit
 connector clears the old grant and stops the current stream; the next request
@@ -155,9 +156,11 @@ For a calibrated mapping:
 
 Fractional scaling rounds `wl_output` logical dimensions to whole pixels, so
 the scaled crop and the direct fractional rectangle can differ by 1 px. The
-overlay always uses the direct logical rectangle and placement validates
-non-overlap against it. If calibration fails, the overlay must stay hidden and
-the status must report a calibration error; capture continues for diagnostics.
+overlay always uses the direct logical rectangle. Adjacent placement validates
+non-overlap against it; `overlay` and `manual` positions may cover it only after
+KWin confirms that the overlay surface is excluded from ScreenCast. If
+calibration fails, the overlay must stay hidden and the status must report a
+calibration error; capture continues for diagnostics.
 
 Tested scale cases (unit tests): 100% (2560x1440 logical / 2560x1440 stream),
 150% (1707x960 logical / 2560x1440 stream), and 200% (1280x720 logical /

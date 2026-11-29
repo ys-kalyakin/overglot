@@ -8,6 +8,7 @@ use overglot_core::{
 use overglot_translation::cache::{CacheKey, TranslationCache, cache_key, plain_cache_key};
 use overglot_translation::hygiene::visible_partial_translation;
 use overglot_translation::prompt::PromptBuilder;
+use regex::Regex;
 
 use crate::pipeline::gate::FrameGate;
 use crate::pipeline::idle::{FrameDecision, IdleController, IdleParams};
@@ -15,7 +16,8 @@ use crate::translation_service::EngineFailure;
 
 use super::heuristics::{
     collapse_adjacent_duplicate_entries, ends_sentence, is_growth, is_jitter, is_truncation,
-    line_visible_since, same_text_ignoring_whitespace, strip_leading_context_echo,
+    line_visible_since, looks_like_dialogue, remove_custom_filter_matches,
+    same_text_ignoring_whitespace, strip_leading_context_echo,
 };
 
 /// Identifies one translation request: the session epoch plus the line's
@@ -55,6 +57,9 @@ pub struct PipelineConfig {
     pub similarity: f32,
     pub linger_ms: u64,
     pub min_text_chars: usize,
+    /// Regular expressions whose matching fragments are removed from
+    /// recognized text before line creation and translation.
+    pub filter_patterns: Vec<String>,
     pub context_lines: usize,
     pub min_context_chars: usize,
     pub target_language: String,
@@ -83,6 +88,7 @@ impl Default for PipelineConfig {
             similarity: 0.85,
             linger_ms: 2500,
             min_text_chars: 15,
+            filter_patterns: Vec::new(),
             context_lines: 3,
             min_context_chars: 20,
             target_language: "ru".to_owned(),
@@ -104,6 +110,29 @@ impl Default for PipelineConfig {
             idle: IdleParams::default(),
         }
     }
+}
+
+fn compile_custom_filters(patterns: &[String]) -> Vec<Regex> {
+    patterns
+        .iter()
+        .filter_map(|pattern| {
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                return None;
+            }
+            match overglot_settings::filters::compile(pattern) {
+                Ok(regex) => Some(regex),
+                Err(error) => {
+                    tracing::warn!(
+                        pattern,
+                        %error,
+                        "skipping an invalid custom OCR filter expression"
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,6 +267,13 @@ pub struct Diagnostics {
     pub transient_lines_dropped: u64,
     pub duplicate_lines_suppressed: u64,
     pub short_text_ignored: u64,
+    /// Fragments removed by custom filter patterns.
+    pub filter_fragments_removed: u64,
+    /// Recognitions emptied by custom filter patterns.
+    pub filtered_text_ignored: u64,
+    /// OCR text rejected as HUD, map labels or license plates rather than
+    /// spoken dialogue.
+    pub non_dialogue_ignored: u64,
     pub truncated_variants_suppressed: u64,
     pub lines_translated: u64,
     pub lines_displayed: u64,
@@ -306,6 +342,7 @@ struct PendingRequest {
 
 pub struct Pipeline {
     config: PipelineConfig,
+    filters: Vec<Regex>,
     prompt: PromptBuilder,
     gate: FrameGate,
     cache: TranslationCache,
@@ -344,9 +381,11 @@ impl Pipeline {
             config.min_context_chars,
             config.translation_style,
         );
+        let filters = compile_custom_filters(&config.filter_patterns);
         let idle = IdleController::new(config.idle.clone());
         Self {
             config,
+            filters,
             prompt,
             gate: FrameGate::new(0.002),
             idle,
@@ -581,6 +620,13 @@ impl Pipeline {
                 confidence,
                 language,
             }) => {
+                tracing::debug!(
+                    chars = text.chars().count(),
+                    confidence,
+                    ?language,
+                    text = %text,
+                    "OCR text"
+                );
                 self.handle_text(now_ms, text, confidence, language, actions);
                 actions.push(PipelineAction::Status(StatusEvent::Ocr {
                     language,
@@ -617,9 +663,28 @@ impl Pipeline {
             self.handle_no_text(now_ms, actions);
             return;
         }
+        let (text, removed) = remove_custom_filter_matches(&text, &self.filters);
+        if removed > 0 {
+            self.diagnostics.filter_fragments_removed = self
+                .diagnostics
+                .filter_fragments_removed
+                .saturating_add(removed as u64);
+        }
+        if text.is_empty() {
+            self.diagnostics.filtered_text_ignored += 1;
+            self.diagnostics.last_skip_reason = Some("filtered");
+            self.handle_no_text(now_ms, actions);
+            return;
+        }
         if text.chars().count() < self.config.min_text_chars {
             self.diagnostics.short_text_ignored += 1;
             self.diagnostics.last_skip_reason = Some("short");
+            self.handle_no_text(now_ms, actions);
+            return;
+        }
+        if !looks_like_dialogue(&text) {
+            self.diagnostics.non_dialogue_ignored += 1;
+            self.diagnostics.last_skip_reason = Some("not-dialogue");
             self.handle_no_text(now_ms, actions);
             return;
         }
@@ -1470,6 +1535,11 @@ impl Pipeline {
     }
 
     fn clear_dialogue(&mut self, actions: &mut Vec<PipelineAction>) {
+        tracing::debug!(
+            lines = self.lines.len(),
+            visible = self.visible.len(),
+            "clearing dialogue"
+        );
         self.lines.clear();
         self.visible.clear();
         self.display_queue.clear();
@@ -1559,6 +1629,7 @@ impl Pipeline {
         // so switching back to a previous profile can reuse them; the journal
         // has its own LRU bounds. The dialogue session itself still resets.
         self.config = config;
+        self.filters = compile_custom_filters(&self.config.filter_patterns);
         self.prompt = PromptBuilder::new(
             self.config.context_lines,
             self.config.min_context_chars,
@@ -1797,6 +1868,146 @@ mod tests {
         seq
     }
 
+    fn started_with_filters(patterns: &[&str]) -> Pipeline {
+        let mut config = config();
+        config.filter_patterns = patterns
+            .iter()
+            .map(|pattern| (*pattern).to_owned())
+            .collect();
+        let mut pipeline = Pipeline::new(config);
+        let _ = pipeline.start();
+        pipeline
+    }
+
+    fn handle_english(pipeline: &mut Pipeline, text: &str, now_ms: u64) -> Vec<PipelineAction> {
+        let mut actions = Vec::new();
+        pipeline.handle_text(now_ms, text.to_owned(), 0.9, Language::En, &mut actions);
+        pipeline.on_tick(now_ms, &mut actions);
+        actions
+    }
+
+    fn translated_source(actions: &[PipelineAction]) -> Option<&str> {
+        actions.iter().find_map(|action| match action {
+            PipelineAction::Translate { request, .. } => Some(request.source_text()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_custom_filter_removes_a_plate_before_translation() {
+        let mut pipeline = started_with_filters(&[r"(?i)\b[A-Z]{2}\s?\d{4}\b"]);
+        let actions = handle_english(&mut pipeline, "GET IN THE CAR LC 5241", 0);
+
+        assert_eq!(
+            pipeline.lines.back().map(|line| line.source.as_str()),
+            Some("GET IN THE CAR")
+        );
+        assert_eq!(translated_source(&actions), Some("GET IN THE CAR"));
+        assert_eq!(pipeline.diagnostics.filter_fragments_removed, 1);
+        assert_eq!(pipeline.diagnostics.filtered_text_ignored, 0);
+    }
+
+    #[test]
+    fn a_custom_filter_emptied_recognition_creates_no_line_or_request() {
+        let mut pipeline = started_with_filters(&[r"(?i)\b[A-Z]{2}\s?\d{4}\b"]);
+        let actions = handle_english(&mut pipeline, "LC 5241", 0);
+
+        assert!(pipeline.lines.is_empty());
+        assert!(pipeline.visible.is_empty());
+        assert!(pipeline.display_queue.is_empty());
+        assert_eq!(translated_source(&actions), None);
+        assert_eq!(pipeline.diagnostics.filter_fragments_removed, 1);
+        assert_eq!(pipeline.diagnostics.filtered_text_ignored, 1);
+        assert_eq!(pipeline.diagnostics.last_skip_reason, Some("filtered"));
+    }
+
+    #[test]
+    fn a_custom_filter_emptied_recognition_discards_a_provisional_line() {
+        let mut pipeline = started_with_filters(&[r"(?i)\b[A-Z]{2}\s?\d{4}\b"]);
+        let mut actions = Vec::new();
+        pipeline.handle_text(
+            0,
+            "Hello there, friend".to_owned(),
+            0.9,
+            Language::En,
+            &mut actions,
+        );
+        assert_eq!(pipeline.lines.len(), 1);
+
+        pipeline.handle_text(1, "LC 5241".to_owned(), 0.9, Language::En, &mut actions);
+
+        assert!(pipeline.lines.is_empty());
+        assert_eq!(pipeline.diagnostics.transient_lines_dropped, 1);
+        assert_eq!(pipeline.diagnostics.filtered_text_ignored, 1);
+    }
+
+    #[test]
+    fn a_custom_filter_emptied_recognition_starts_history_linger() {
+        let mut pipeline = started_with_filters(&[r"(?i)\b[A-Z]{2}\s?\d{4}\b"]);
+        pipeline.config.linger_ms = 100;
+        let mut actions = Vec::new();
+        pipeline.handle_text(
+            0,
+            "Hello there, friend".to_owned(),
+            0.9,
+            Language::En,
+            &mut actions,
+        );
+        pipeline.on_tick(0, &mut actions);
+        assert!(pipeline.source_present);
+
+        pipeline.handle_text(1, "LC 5241".to_owned(), 0.9, Language::En, &mut actions);
+
+        assert!(!pipeline.source_present);
+        assert!(pipeline.linger_deadline.is_some());
+    }
+
+    #[test]
+    fn a_custom_filter_change_applies_to_later_recognitions() {
+        let mut pipeline = started();
+        assert!(pipeline.filters.is_empty());
+
+        let mut config = config();
+        config.filter_patterns = vec![r"(?i)\b[A-Z]{2}\s?\d{4}\b".into()];
+        let _ = pipeline.handle(PipelineEvent::SettingsChanged { now_ms: 0, config });
+        let actions = handle_english(&mut pipeline, "GET IN THE CAR LC 5241", 0);
+        assert_eq!(
+            pipeline.lines.back().map(|line| line.source.as_str()),
+            Some("GET IN THE CAR")
+        );
+        assert_eq!(translated_source(&actions), Some("GET IN THE CAR"));
+    }
+
+    #[test]
+    fn an_invalid_custom_filter_does_not_disable_valid_patterns() {
+        let mut pipeline = started_with_filters(&["(unclosed", r"\bHUD\b"]);
+        let actions = handle_english(&mut pipeline, "HUD Ready?", 0);
+
+        assert_eq!(
+            pipeline.lines.back().map(|line| line.source.as_str()),
+            Some("Ready?")
+        );
+        assert_eq!(translated_source(&actions), Some("Ready?"));
+        assert_eq!(pipeline.filters.len(), 1);
+    }
+
+    #[test]
+    fn custom_filters_run_before_the_minimum_length_check() {
+        let mut config = config();
+        config.min_text_chars = 10;
+        config.filter_patterns = vec![r"(?i)\b[A-Z]{2}\s?\d{4}\b".into()];
+        let mut pipeline = Pipeline::new(config);
+        let _ = pipeline.start();
+
+        let actions = handle_english(&mut pipeline, "LC 5241 Hi", 0);
+
+        assert!(pipeline.lines.is_empty());
+        assert_eq!(translated_source(&actions), None);
+        assert_eq!(pipeline.diagnostics.filter_fragments_removed, 1);
+        assert_eq!(pipeline.diagnostics.short_text_ignored, 1);
+        assert_eq!(pipeline.diagnostics.last_skip_reason, Some("short"));
+    }
+
     #[test]
     fn a_visible_line_is_marked_displayed_and_cannot_be_reenqueued() {
         let mut pipeline = started();
@@ -1846,5 +2057,17 @@ mod tests {
         }
 
         assert!(pipeline.panel_content().is_none());
+    }
+
+    #[test]
+    fn hud_text_never_starts_a_dialogue_line() {
+        let mut pipeline = started();
+        let mut actions = Vec::new();
+
+        pipeline.handle_text(0, "LC5241".to_owned(), 0.99, Language::En, &mut actions);
+
+        assert!(pipeline.lines.is_empty());
+        assert_eq!(pipeline.diagnostics.non_dialogue_ignored, 1);
+        assert_eq!(pipeline.diagnostics.last_skip_reason, Some("not-dialogue"));
     }
 }

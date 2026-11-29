@@ -9,6 +9,138 @@ pub enum OverlayPlacement {
     #[default]
     Below,
     Above,
+    /// Centered on the captured subtitle region; the panel may cover it.
+    Overlay,
+    /// Positioned at an absolute logical output coordinate.
+    Manual,
+}
+
+impl OverlayPlacement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Below => "below",
+            Self::Above => "above",
+            Self::Overlay => "overlay",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn is_adjacent(self) -> bool {
+        matches!(self, Self::Below | Self::Above)
+    }
+}
+
+/// A manual top-left position in logical output pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// The persisted overlay position. Placement and gap are game-profile owned;
+/// the manual coordinate is kept even while another mode is selected so the
+/// user can return to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayPosition {
+    pub placement: OverlayPlacement,
+    pub gap_px: i32,
+    pub manual: Option<ManualPosition>,
+}
+
+impl Default for OverlayPosition {
+    fn default() -> Self {
+        Self {
+            placement: OverlayPlacement::Below,
+            gap_px: 24,
+            manual: None,
+        }
+    }
+}
+
+impl OverlayPosition {
+    pub fn validate(&self) -> Result<(), OverlayError> {
+        if self.gap_px < 0 {
+            return Err(OverlayError::InvalidStyle { field: "gap_px" });
+        }
+        if let Some(manual) = self.manual
+            && (manual.x < 0 || manual.y < 0 || manual.x > 100_000 || manual.y > 100_000)
+        {
+            return Err(OverlayError::InvalidStyle {
+                field: "manual_position",
+            });
+        }
+        if self.placement == OverlayPlacement::Manual && self.manual.is_none() {
+            return Err(OverlayError::InvalidStyle {
+                field: "manual_position",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for OverlayPosition {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct(
+            "OverlayPosition",
+            2 + usize::from(self.manual.is_some()) * 2,
+        )?;
+        state.serialize_field("placement", &self.placement)?;
+        state.serialize_field("gap_px", &self.gap_px)?;
+        if let Some(manual) = self.manual {
+            state.serialize_field("manual_x", &manual.x)?;
+            state.serialize_field("manual_y", &manual.y)?;
+        }
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for OverlayPosition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct RawPosition {
+            placement: OverlayPlacement,
+            gap_px: i32,
+            manual_x: Option<i32>,
+            manual_y: Option<i32>,
+        }
+
+        impl Default for RawPosition {
+            fn default() -> Self {
+                let position = OverlayPosition::default();
+                Self {
+                    placement: position.placement,
+                    gap_px: position.gap_px,
+                    manual_x: None,
+                    manual_y: None,
+                }
+            }
+        }
+
+        let raw = RawPosition::deserialize(deserializer)?;
+        let manual = match (raw.manual_x, raw.manual_y) {
+            (Some(x), Some(y)) => Some(ManualPosition { x, y }),
+            _ => None,
+        };
+        let placement = if raw.placement == OverlayPlacement::Manual && manual.is_none() {
+            OverlayPlacement::Below
+        } else {
+            raw.placement
+        };
+        Ok(Self {
+            placement,
+            gap_px: raw.gap_px,
+            manual,
+        })
+    }
 }
 
 /// How the panel advances when new subtitle lines appear.
@@ -239,8 +371,6 @@ impl OutputInfo {
 /// fields, so content changes never resize or move the surface.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OverlayStyle {
-    pub placement: OverlayPlacement,
-    pub gap_px: i32,
     pub font_size: f32,
     /// Installed font family used for overlay text. `None` selects the system
     /// sans-serif default.
@@ -264,8 +394,6 @@ pub struct OverlayStyle {
 impl Default for OverlayStyle {
     fn default() -> Self {
         Self {
-            placement: OverlayPlacement::Below,
-            gap_px: 24,
             font_size: 28.0,
             font_family: None,
             max_width_px: 900,
@@ -283,9 +411,6 @@ impl Default for OverlayStyle {
 
 impl OverlayStyle {
     pub fn validate(&self) -> Result<(), OverlayError> {
-        if self.gap_px < 0 {
-            return Err(OverlayError::InvalidStyle { field: "gap_px" });
-        }
         if !self.font_size.is_finite() || self.font_size <= 0.0 {
             return Err(OverlayError::InvalidStyle { field: "font_size" });
         }
@@ -335,6 +460,7 @@ pub struct OverlayRequest {
     output: OutputInfo,
     avoid_region: PixelRect,
     style: OverlayStyle,
+    position: OverlayPosition,
 }
 
 impl OverlayRequest {
@@ -342,8 +468,10 @@ impl OverlayRequest {
         output: OutputInfo,
         avoid_region: PixelRect,
         style: OverlayStyle,
+        position: OverlayPosition,
     ) -> Result<Self, OverlayError> {
         style.validate()?;
+        position.validate()?;
         if avoid_region.right() > output.logical_width()
             || avoid_region.bottom() > output.logical_height()
         {
@@ -353,6 +481,7 @@ impl OverlayRequest {
             output,
             avoid_region,
             style,
+            position,
         })
     }
 
@@ -366,6 +495,10 @@ impl OverlayRequest {
 
     pub fn style(&self) -> &OverlayStyle {
         &self.style
+    }
+
+    pub fn position(&self) -> OverlayPosition {
+        self.position
     }
 }
 
@@ -405,6 +538,19 @@ pub trait OverlayHandle: Send {
     fn hide(&mut self) -> Result<(), OverlayError>;
     fn destroy(&mut self);
 
+    /// Marks whether the next surface must wait for compositor capture
+    /// exclusion before drawing. Backends that cannot exclude surfaces may
+    /// return an error when `required` is true.
+    fn require_capture_exclusion(&mut self, required: bool) -> Result<(), OverlayError> {
+        let _ = required;
+        Ok(())
+    }
+
+    /// Releases a pending first draw after capture exclusion is confirmed.
+    fn confirm_capture_exclusion(&mut self) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
     /// Drains one pending asynchronous event. Content updates are accepted
     /// without waiting for rendering, so render results and failures arrive
     /// here instead of through `show`.
@@ -418,4 +564,64 @@ pub trait OverlayBackend: Send {
     fn name(&self) -> &'static str;
 
     fn create(&mut self, request: OverlayRequest) -> Result<Box<dyn OverlayHandle>, OverlayError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_position_serializes_manual_coordinates_flat() {
+        let position = OverlayPosition {
+            placement: OverlayPlacement::Manual,
+            gap_px: 40,
+            manual: Some(ManualPosition { x: 320, y: 640 }),
+        };
+        let json = serde_json::to_value(position).unwrap();
+        assert_eq!(json["placement"], "manual");
+        assert_eq!(json["gap_px"], 40);
+        assert_eq!(json["manual_x"], 320);
+        assert_eq!(json["manual_y"], 640);
+        let parsed: OverlayPosition = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, position);
+    }
+
+    #[test]
+    fn manual_without_coordinates_falls_back_to_below() {
+        let parsed: OverlayPosition =
+            serde_json::from_value(serde_json::json!({ "placement": "manual" })).unwrap();
+        assert_eq!(parsed.placement, OverlayPlacement::Below);
+        assert_eq!(parsed.manual, None);
+        assert_eq!(parsed.gap_px, 24);
+    }
+
+    #[test]
+    fn overlay_position_validation_rejects_invalid_values() {
+        let mut position = OverlayPosition::default();
+        assert_eq!(position.validate(), Ok(()));
+
+        position.gap_px = -1;
+        assert_eq!(
+            position.validate(),
+            Err(OverlayError::InvalidStyle { field: "gap_px" })
+        );
+
+        position.gap_px = 24;
+        position.manual = Some(ManualPosition { x: -1, y: 0 });
+        assert_eq!(
+            position.validate(),
+            Err(OverlayError::InvalidStyle {
+                field: "manual_position"
+            })
+        );
+
+        position.manual = None;
+        position.placement = OverlayPlacement::Manual;
+        assert_eq!(
+            position.validate(),
+            Err(OverlayError::InvalidStyle {
+                field: "manual_position"
+            })
+        );
+    }
 }

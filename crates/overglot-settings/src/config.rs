@@ -5,8 +5,9 @@ use std::{
 };
 
 use overglot_core::{
-    AdvanceMode, EngineKind, GeometryError, OverlayPlacement, OverlayStyle, PlaceholderMode,
-    Region, Rgba, SecretString, SourceLanguage, TextRevealMode, TranslationStyle,
+    AdvanceMode, EngineKind, GeometryError, ManualPosition, OverlayPlacement, OverlayPosition,
+    OverlayStyle, PlaceholderMode, Region, Rgba, SecretString, SourceLanguage, TextRevealMode,
+    TranslationStyle,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -111,6 +112,10 @@ pub struct PipelineConfig {
     /// Minimum recognized source length before a line may be displayed.
     /// Zero disables the filter.
     pub min_text_chars: usize,
+    /// Regular expressions whose matching fragments are removed from
+    /// recognized text before translation. The active profile owns the
+    /// effective list; the global value is the default for new profiles.
+    pub filter_patterns: Vec<String>,
     /// Region-change score below which a sample counts as quiet for the
     /// static-content idle ladder.
     pub idle_enter_threshold: f32,
@@ -165,6 +170,8 @@ impl Default for DialogueConfig {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OverlayConfig {
     pub backend: OverlayBackendKind,
+    #[serde(flatten)]
+    pub position: OverlayPosition,
     #[serde(flatten)]
     pub style: OverlayStyle,
 }
@@ -442,6 +449,7 @@ impl Default for PipelineConfig {
             similarity: 0.85,
             linger_ms: 2500,
             min_text_chars: 15,
+            filter_patterns: Vec::new(),
             idle_enter_threshold: 0.02,
             idle_unlock_threshold: 0.10,
             idle_text_similarity: 0.95,
@@ -458,6 +466,7 @@ impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
             backend: OverlayBackendKind::Auto,
+            position: OverlayPosition::default(),
             style: OverlayStyle::default(),
         }
     }
@@ -622,6 +631,11 @@ impl Config {
             );
             default.pipeline.min_text_chars
         };
+        let filter_patterns = crate::filters::sanitize(
+            raw.pipeline.filter_patterns,
+            "pipeline.filter_patterns",
+            &mut warnings,
+        );
         let mut idle_enter_threshold = finite_unit(raw.pipeline.idle_enter_threshold)
             .unwrap_or_else(|| {
                 warn(
@@ -779,19 +793,51 @@ impl Config {
         let placement = match raw.overlay.placement.as_str() {
             "below" => OverlayPlacement::Below,
             "above" => OverlayPlacement::Above,
+            "overlay" => OverlayPlacement::Overlay,
+            "manual" => OverlayPlacement::Manual,
             _ => {
                 warn(&mut warnings, "overlay.placement", &raw.overlay.placement);
-                default.overlay.style.placement
+                default.overlay.position.placement
             }
         };
-        let mut style = default.overlay.style.clone();
-        style.placement = placement;
-        style.gap_px = if (0..=1000).contains(&raw.overlay.gap_px) {
+        let gap_px = if (0..=1000).contains(&raw.overlay.gap_px) {
             raw.overlay.gap_px
         } else {
             warn(&mut warnings, "overlay.gap_px", raw.overlay.gap_px);
-            style.gap_px
+            default.overlay.position.gap_px
         };
+        let manual = match (raw.overlay.manual_x, raw.overlay.manual_y) {
+            (Some(x), Some(y)) if (0..=100_000).contains(&x) && (0..=100_000).contains(&y) => {
+                Some(ManualPosition { x, y })
+            }
+            (Some(x), Some(y)) => {
+                warn(&mut warnings, "overlay.manual_position", format!("{x},{y}"));
+                None
+            }
+            (Some(value), None) => {
+                warn(&mut warnings, "overlay.manual_x", value);
+                None
+            }
+            (None, Some(value)) => {
+                warn(&mut warnings, "overlay.manual_y", value);
+                None
+            }
+            (None, None) => None,
+        };
+        let placement = if placement == OverlayPlacement::Manual && manual.is_none() {
+            warnings.push(
+                "overlay.placement: `manual` needs manual_x and manual_y; using `below`".into(),
+            );
+            OverlayPlacement::Below
+        } else {
+            placement
+        };
+        let position = OverlayPosition {
+            placement,
+            gap_px,
+            manual,
+        };
+        let mut style = default.overlay.style.clone();
         style.font_size = if raw.overlay.font_size.is_finite()
             && (6.0..=200.0).contains(&raw.overlay.font_size)
         {
@@ -1091,6 +1137,7 @@ impl Config {
                 similarity,
                 linger_ms,
                 min_text_chars,
+                filter_patterns,
                 idle_enter_threshold,
                 idle_unlock_threshold,
                 idle_text_similarity,
@@ -1109,6 +1156,7 @@ impl Config {
             },
             overlay: OverlayConfig {
                 backend: overlay_backend,
+                position,
                 style,
             },
             translation: TranslationConfig {
@@ -1198,6 +1246,7 @@ impl Config {
         if self.pipeline.min_text_chars > 100 {
             return Err(invalid("pipeline.min_text_chars", "must be <= 100"));
         }
+        crate::filters::validate(&self.pipeline.filter_patterns, "pipeline.filter_patterns")?;
         if !(0.0..=1.0).contains(&self.pipeline.idle_enter_threshold)
             || !self.pipeline.idle_enter_threshold.is_finite()
         {
@@ -1267,6 +1316,10 @@ impl Config {
                 format!("{} is outside 1..=64", self.dialogue.max_pending_lines),
             ));
         }
+        self.overlay
+            .position
+            .validate()
+            .map_err(|error| invalid("overlay.position", error.to_string()))?;
         self.overlay
             .style
             .validate()
@@ -1681,6 +1734,7 @@ struct RawPipeline {
     similarity: f32,
     linger_ms: u64,
     min_text_chars: usize,
+    filter_patterns: Vec<String>,
     idle_enter_threshold: f32,
     idle_unlock_threshold: f32,
     idle_text_similarity: f32,
@@ -1700,6 +1754,7 @@ impl Default for RawPipeline {
             similarity: pipeline.similarity,
             linger_ms: pipeline.linger_ms,
             min_text_chars: pipeline.min_text_chars,
+            filter_patterns: pipeline.filter_patterns,
             idle_enter_threshold: pipeline.idle_enter_threshold,
             idle_unlock_threshold: pipeline.idle_unlock_threshold,
             idle_text_similarity: pipeline.idle_text_similarity,
@@ -1741,6 +1796,8 @@ struct RawOverlay {
     backend: String,
     placement: String,
     gap_px: i32,
+    manual_x: Option<i32>,
+    manual_y: Option<i32>,
     font_size: f32,
     font_family: Option<String>,
     max_width_px: u32,
@@ -1759,10 +1816,13 @@ struct RawOverlay {
 impl Default for RawOverlay {
     fn default() -> Self {
         let style = OverlayStyle::default();
+        let position = OverlayPosition::default();
         Self {
             backend: "auto".into(),
-            placement: "below".into(),
-            gap_px: style.gap_px,
+            placement: position.placement.as_str().into(),
+            gap_px: position.gap_px,
+            manual_x: None,
+            manual_y: None,
             font_size: style.font_size,
             font_family: style.font_family,
             max_width_px: style.max_width_px,

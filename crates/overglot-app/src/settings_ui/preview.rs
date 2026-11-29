@@ -5,7 +5,8 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use overglot_core::{
-    OutputInfo, OverlayError, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind, PixelRect,
+    OutputInfo, OverlayError, OverlayPosition, OverlayStyle, PanelContent, PanelEntry,
+    PanelEntryKind, PixelRect,
 };
 use overglot_overlay::layout::{RenderedOverlay, TextRenderer};
 use overglot_overlay::placement;
@@ -79,7 +80,13 @@ impl OverlayPreview {
         self.caption.as_deref()
     }
 
-    pub(crate) fn show_canvas(&mut self, ui: &mut Ui, style: &OverlayStyle, output: &OutputInfo) {
+    pub(crate) fn show_canvas(
+        &mut self,
+        ui: &mut Ui,
+        style: &OverlayStyle,
+        position: &OverlayPosition,
+        output: &OutputInfo,
+    ) {
         let width = ui.available_width().max(240.0);
         let height = (width * 0.58).clamp(220.0, 420.0);
         let (canvas, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
@@ -107,15 +114,16 @@ impl OverlayPreview {
                     return;
                 }
             };
-        let anchor = match placement::anchor(output, region, maximum.width, maximum.height, style) {
-            Ok(anchor) => anchor,
-            Err(error) => {
-                self.error = Some(error.to_string());
-                self.draw_error(&painter, canvas);
-                self.caption = Some(caption(output, 1.0));
-                return;
-            }
-        };
+        let anchor =
+            match placement::anchor(output, region, maximum.width, maximum.height, position) {
+                Ok(anchor) => anchor,
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    self.draw_error(&painter, canvas);
+                    self.caption = Some(caption(output, 1.0));
+                    return;
+                }
+            };
 
         self.ensure_texture(ui.ctx(), style, output);
         let Some(texture) = &self.texture else {
@@ -129,7 +137,9 @@ impl OverlayPreview {
                 return;
             }
         };
-        let panel = match placement::anchored_rect(output, region, anchor, rendered.0, rendered.1) {
+        let panel = match placement::anchored_rect(
+            output, region, anchor, rendered.0, rendered.1, position,
+        ) {
             Ok(panel) => panel,
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -139,6 +149,10 @@ impl OverlayPreview {
             }
         };
 
+        let manual_clamped = position.placement == overglot_core::OverlayPlacement::Manual
+            && position.manual.is_some_and(|manual| {
+                panel.x() != manual.x.max(0) as u32 || panel.y() != manual.y.max(0) as u32
+            });
         let focus = focus_rect(output, region, panel);
         let scale = ((canvas.width() - 28.0) / focus.width().max(1.0))
             .min((canvas.height() - 28.0) / focus.height().max(1.0))
@@ -186,7 +200,11 @@ impl OverlayPreview {
             StrokeKind::Inside,
         );
 
-        self.caption = Some(caption(output, scale));
+        let mut caption = caption(output, scale);
+        if manual_clamped {
+            caption.push_str(" · позиция ограничена");
+        }
+        self.caption = Some(caption);
         self.error = None;
     }
 
@@ -562,15 +580,18 @@ mod tests {
             overglot_core::OverlayPlacement::Below,
             overglot_core::OverlayPlacement::Above,
         ] {
-            let style = OverlayStyle {
+            let style = OverlayStyle::default();
+            let position = OverlayPosition {
                 placement: placement_side,
-                ..OverlayStyle::default()
+                gap_px: 24,
+                manual: None,
             };
             let region = mock_region(&output, &style).unwrap();
             let maximum =
                 overglot_overlay::layout::PanelLayout::new(&style, output.logical_width()).unwrap();
             let anchor =
-                placement::anchor(&output, region, maximum.width, maximum.height, &style).unwrap();
+                placement::anchor(&output, region, maximum.width, maximum.height, &position)
+                    .unwrap();
             let rendered = PixelRect::new(anchor.x, 0, maximum.width, 120).unwrap();
             let panel = placement::anchored_rect(
                 &output,
@@ -578,9 +599,57 @@ mod tests {
                 anchor,
                 rendered.width(),
                 rendered.height(),
+                &position,
             )
             .unwrap();
             assert!(!panel.intersects(&region), "{placement_side:?}");
         }
+    }
+
+    #[test]
+    fn preview_supports_overlay_and_manual_positions() {
+        let output = output();
+        let style = OverlayStyle::default();
+        let region = mock_region(&output, &style).unwrap();
+        let maximum =
+            overglot_overlay::layout::PanelLayout::new(&style, output.logical_width()).unwrap();
+        let rendered = PixelRect::new(0, 0, maximum.width, 120).unwrap();
+
+        let overlay = OverlayPosition {
+            placement: overglot_core::OverlayPlacement::Overlay,
+            gap_px: 24,
+            manual: None,
+        };
+        let anchor =
+            placement::anchor(&output, region, maximum.width, maximum.height, &overlay).unwrap();
+        let panel = placement::anchored_rect(
+            &output,
+            region,
+            anchor,
+            rendered.width(),
+            rendered.height(),
+            &overlay,
+        )
+        .unwrap();
+        assert!(panel.intersects(&region));
+
+        let manual = OverlayPosition {
+            placement: overglot_core::OverlayPlacement::Manual,
+            gap_px: 24,
+            manual: Some(overglot_core::ManualPosition { x: 100, y: 100 }),
+        };
+        let anchor =
+            placement::anchor(&output, region, maximum.width, maximum.height, &manual).unwrap();
+        let panel = placement::anchored_rect(
+            &output,
+            region,
+            anchor,
+            rendered.width(),
+            rendered.height(),
+            &manual,
+        )
+        .unwrap();
+        assert_eq!(panel.x(), 100);
+        assert_eq!(panel.y(), 100);
     }
 }

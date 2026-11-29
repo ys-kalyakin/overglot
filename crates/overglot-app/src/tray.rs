@@ -11,6 +11,7 @@ pub enum TrayAction {
     Pause,
     Resume,
     PickRegion,
+    PositionOverlay,
     SelectProfile(String),
     Quit,
 }
@@ -201,6 +202,15 @@ impl ksni::Tray for OverglotTray {
                 label: "Select subtitle region…".into(),
                 icon_name: "edit-select-all".into(),
                 activate: Box::new(|tray: &mut Self| tray.send(TrayAction::PickRegion)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
+                label: "Position overlay…".into(),
+                icon_name: "transform-move".into(),
+                activate: Box::new(|tray: &mut Self| tray.send(TrayAction::PositionOverlay)),
                 ..Default::default()
             }
             .into(),
@@ -454,5 +464,21 @@ mod tests {
             .expect("select-region item");
         (item.activate)(&mut tray);
         assert_eq!(receiver.try_recv(), Ok(TrayAction::PickRegion));
+    }
+
+    #[test]
+    fn position_overlay_action_reaches_the_runtime_channel() {
+        let (sender, receiver) = mpsc::channel();
+        let mut tray = OverglotTray::new(sender);
+        let item = tray
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(item) if item.label == "Position overlay…" => Some(item),
+                _ => None,
+            })
+            .expect("position-overlay item");
+        (item.activate)(&mut tray);
+        assert_eq!(receiver.try_recv(), Ok(TrayAction::PositionOverlay));
     }
 }

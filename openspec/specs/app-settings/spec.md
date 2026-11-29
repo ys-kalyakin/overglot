@@ -7,15 +7,19 @@ Persists user configuration and lets the user choose the monitor, subtitle regio
 ## Requirements
 
 ### Requirement: Persistent configuration
-The system SHALL persist global configuration and named game profiles in user-editable TOML files under the XDG configuration directory and SHALL apply documented defaults for missing values. The active profile SHALL be persisted in the global configuration. Invalid values SHALL be reported and replaced by defaults without preventing startup. Persisted settings SHALL include the dialogue advance mode, history slots, per-slot line capacity, placeholder mode, previous-line dimming, minimum visible time, minimum recognized-text length, maximum concurrent translation requests, translation endpoint, model, streaming enablement, settle time, and growth settle time.
+The system SHALL persist global configuration and named game profiles in user-editable TOML files under the XDG configuration directory and SHALL apply documented defaults for missing values. The active profile SHALL be persisted in the global configuration. Invalid values SHALL be reported and replaced by defaults without preventing startup. Persisted settings SHALL include the dialogue advance mode, history slots, per-slot line capacity, placeholder mode, previous-line dimming, minimum visible time, minimum recognized-text length, custom recognized-text filter patterns, maximum concurrent translation requests, translation endpoint, model, streaming enablement, settle time, and growth settle time.
 
 #### Scenario: Restart
 - **WHEN** the application restarts after a successful setup
-- **THEN** the active profile, monitor, region, languages, provider settings, overlay appearance, advance mode, dialogue history settings, and minimum text length are restored
+- **THEN** the active profile, monitor, region, languages, provider settings, overlay appearance, advance mode, dialogue history settings, minimum text length, and custom filter patterns are restored
 
 #### Scenario: Missing minimum text length
 - **WHEN** an existing configuration file has no minimum recognized-text length
 - **THEN** the system uses the default of 15 characters and reports no error
+
+#### Scenario: Missing custom filter patterns
+- **WHEN** an existing profile file has no custom filter pattern list
+- **THEN** the system uses an empty list and reports no error
 
 #### Scenario: Malformed configuration
 - **WHEN** the configuration file cannot be parsed
@@ -24,6 +28,10 @@ The system SHALL persist global configuration and named game profiles in user-ed
 #### Scenario: Invalid value
 - **WHEN** a setting is outside its supported range
 - **THEN** the system reports the invalid value and uses the default instead of failing to start
+
+#### Scenario: Invalid custom filter expression
+- **WHEN** a profile file contains an expression that does not compile
+- **THEN** the system reports the expression, drops it from the effective list, keeps the remaining expressions usable, and continues startup
 
 #### Scenario: Legacy provider section
 - **WHEN** an existing configuration uses the legacy DeepSeek provider section
@@ -238,7 +246,7 @@ The settings UI SHALL show OCR model state (missing, downloading, ready, error),
 - **THEN** the user can trigger a repair that replaces it and re-enables OCR after verification
 
 ### Requirement: Tray controls and status
-The application SHALL provide a tray entry with pause or resume, select subtitle region, a Profiles submenu, open settings, and quit actions, and SHALL expose the current status: capturing, translating, paused, or error, plus the active profile. The status SHALL reflect the actual pipeline state.
+The application SHALL provide a tray entry with pause or resume, select subtitle region, position overlay, a Profiles submenu, open settings, and quit actions, and SHALL expose the current status: capturing, translating, paused, or error, plus the active profile. The status SHALL reflect the actual pipeline state.
 
 #### Scenario: Pause and resume
 - **WHEN** the user chooses pause and later resume from the tray
@@ -247,6 +255,10 @@ The application SHALL provide a tray entry with pause or resume, select subtitle
 #### Scenario: Select subtitle region
 - **WHEN** the user chooses to select the subtitle region from the tray
 - **THEN** the on-screen picker opens on the game monitor and a confirmed region is saved to the active profile and applied
+
+#### Scenario: Position overlay
+- **WHEN** the user chooses to position the overlay from the tray
+- **THEN** the on-screen positioning session opens on the game monitor and a confirmed position is saved to the active profile and applied
 
 #### Scenario: Select profile
 - **WHEN** the user chooses a profile from the tray's Profiles submenu
@@ -334,8 +346,12 @@ The Overlay page SHALL show a live preview of the dialogue panel that matches th
 - **THEN** the preview shows the source text, dots, or nothing in the pending slot
 
 #### Scenario: Placement
-- **WHEN** the user selects above or below placement
-- **THEN** the preview places the panel on that side of the mock subtitle region
+- **WHEN** the user selects `below`, `above`, `overlay`, or `manual` placement
+- **THEN** the preview places the panel according to that mode, including an overlapping position for `overlay` and the saved coordinates for `manual`
+
+#### Scenario: Manual position changes
+- **WHEN** the active profile's manual position changes after a positioning session
+- **THEN** the preview redraws the panel at the new coordinates without reopening the window
 
 #### Scenario: Preview without capture
 - **WHEN** no capture permission, region, or running pipeline is available
@@ -352,6 +368,10 @@ The Overlay page SHALL offer the presets `Default`, `Cinema`, `Compact`, and `Hi
 - **WHEN** the user selects a preset
 - **THEN** the overlay appearance controls and the preview update immediately, and the values persist through the normal save flow
 
+#### Scenario: Presets preserve positioning
+- **WHEN** the user applies a preset while a profile has `overlay`, `manual`, or a custom gap selected
+- **THEN** the placement mode, gap, and manual coordinates are unchanged
+
 #### Scenario: Manual edit after a preset
 - **WHEN** the user changes a preset-controlled overlay value after selecting a preset
 - **THEN** the preset indicator changes to `Custom`
@@ -360,12 +380,16 @@ The Overlay page SHALL offer the presets `Default`, `Cinema`, `Compact`, and `Hi
 - **WHEN** the user resets an overlay control group or the whole Overlay section
 - **THEN** the affected values return to their defaults and the preview updates
 
+#### Scenario: Position group reset
+- **WHEN** the user resets the Position group or the whole Overlay section
+- **THEN** the placement returns to `below`, the gap returns to its default, and any saved manual position is cleared
+
 #### Scenario: Unrelated settings are unchanged
 - **WHEN** the user applies a preset or reset
 - **THEN** capture, translation, OCR, and credential settings remain unchanged
 
 ### Requirement: Overlay control presentation
-The Overlay page SHALL present appearance controls in intent-based groups with user-facing labels and short help text. Position, text size and color, panel width, padding and corners, history, dimming, and pending-placeholder controls SHALL be directly visible. Pipeline timing, concurrency, backend selection, and diagnostics SHALL be under Advanced.
+The Overlay page SHALL present appearance controls in intent-based groups with user-facing labels and short help text. Placement mode, gap, manual coordinates, the place-on-screen action, text size and color, panel width, padding and corners, history, dimming, and pending-placeholder controls SHALL be directly visible. Pipeline timing, concurrency, backend selection, and diagnostics SHALL be under Advanced.
 
 #### Scenario: Appearance groups are visible
 - **WHEN** the Overlay page is open
@@ -373,7 +397,7 @@ The Overlay page SHALL present appearance controls in intent-based groups with u
 
 #### Scenario: User-facing labels and help
 - **WHEN** the user reads the overlay controls
-- **THEN** labels describe the visible effect and history, dimming, and pending-placeholder controls include short explanatory help
+- **THEN** labels describe the visible effect, and placement, history, dimming, and pending-placeholder controls include short explanatory help
 
 #### Scenario: Technical settings stay in Advanced
 - **WHEN** the user opens Advanced
@@ -657,6 +681,37 @@ The settings UI SHALL expose a per-profile static-content idle mode toggle in th
 - **WHEN** the user edits the toggle
 - **THEN** the UI indicates that the change applies to the active profile
 
+### Requirement: Per-profile OCR filter pattern editor
+The settings UI SHALL expose a multiline custom-filter editor on the Advanced page with one regular expression per line. The editor SHALL be labeled as part of the active game profile and SHALL explain that matching fragments are removed before translation. It SHALL support up to 64 non-empty expressions of up to 512 characters each, SHALL show compile errors next to the editor, and SHALL NOT save an invalid list. A valid change SHALL apply to the running pipeline without restarting.
+
+#### Scenario: Editor location and format
+- **WHEN** the user opens the Advanced settings page
+- **THEN** a custom-filter editor is visible with one expression per line and a note that the setting belongs to the active profile
+
+#### Scenario: Empty list
+- **WHEN** the editor contains only blank lines
+- **THEN** the saved list is empty and no custom filtering is applied
+
+#### Scenario: Valid patterns are saved and applied
+- **WHEN** the user enters one valid expression per line that matches a vehicle plate and pauses
+- **THEN** the expressions are saved in the active profile and subsequent recognitions remove matching fragments without restarting
+
+#### Scenario: Invalid expression is rejected
+- **WHEN** the editor contains an expression that does not compile
+- **THEN** an inline error shows the compile failure, the window does not report `Saved`, and the previously persisted list remains in effect
+
+#### Scenario: Pattern limits
+- **WHEN** the editor contains more than 64 expressions or an expression longer than 512 characters
+- **THEN** an inline error explains the limit and the list is not saved
+
+#### Scenario: Syntax help and example
+- **WHEN** the user reads the editor help text
+- **THEN** it states that expressions use Rust regular-expression syntax, are case-sensitive unless `(?i)` is used, and includes a vehicle-plate example
+
+#### Scenario: Profile switch refreshes the editor
+- **WHEN** the active profile changes while the settings window is open
+- **THEN** the editor shows the newly active profile's expression list
+
 ### Requirement: Static-content idle tuning settings
 The settings UI SHALL expose the global idle tuning in the Advanced section: the idle enter and unlock thresholds, the text similarity threshold, the consecutive similar passes count, the minimum idle time, and the idle and deep-idle sampling intervals with the fast-detection burst length. Each value SHALL have a documented default and a supported range, SHALL be persisted with the existing debounce-and-save behavior, and SHALL apply to the running pipeline without a restart.
 
@@ -833,3 +888,73 @@ The Translation page SHALL present the target language as a labeled picker with 
 #### Scenario: Empty custom code
 - **WHEN** the user clears the custom code
 - **THEN** validation reports the empty target language next to the control and the previously saved value remains in effect
+
+### Requirement: Overlay positioning controls
+The Overlay page SHALL expose `below`, `above`, `overlay`, and `manual` placement, a gap control for `below` and `above`, the active profile's manual coordinates, and a place-on-screen action. It SHALL indicate that positioning is stored per profile, auto-save valid changes, and apply them without restarting the application.
+
+#### Scenario: Modes are available
+- **WHEN** the user opens the Position group
+- **THEN** all four placement modes are presented and the current mode is marked
+
+#### Scenario: Manual without a saved position
+- **WHEN** the active profile has no manual position
+- **THEN** the manual option is disabled or prompts the user to place the panel, and selecting it does not create an invalid profile
+
+#### Scenario: Gap applies to adjacent modes
+- **WHEN** the selected mode is `below` or `above`
+- **THEN** the gap control is available and changes the distance from the OCR region
+
+#### Scenario: Gap is not applied to overlapping modes
+- **WHEN** the selected mode is `overlay` or `manual`
+- **THEN** the gap control is disabled or hidden and the saved gap value is preserved for a later adjacent mode
+
+#### Scenario: Manual coordinates are shown
+- **WHEN** the selected mode is `manual`
+- **THEN** the page shows the saved top-left coordinates and offers the place-on-screen action
+
+#### Scenario: Mode change is saved
+- **WHEN** the user selects a different placement mode
+- **THEN** it is auto-saved to the active profile, the preview updates, and the live overlay moves without a restart
+
+#### Scenario: Per-profile indication
+- **WHEN** the user edits any positioning control
+- **THEN** the UI indicates that the change applies to the active profile
+
+#### Scenario: Profile switch
+- **WHEN** the active profile changes while the Overlay page is open
+- **THEN** the placement mode, gap, and manual coordinates reload from the new profile
+
+#### Scenario: Overlay help explains capture safety
+- **WHEN** the user selects `overlay` or a manual position that can cover the subtitle region
+- **THEN** the page explains that the panel may cover the subtitles and that capture exclusion is required
+
+### Requirement: On-screen overlay positioning
+The settings window SHALL start the positioning session on the game output, show its status, and refresh the saved position after confirmation. It SHALL use the running instance's control channel when available and start a standalone session otherwise, and SHALL NOT claim success when the output or layer-shell is unavailable.
+
+#### Scenario: Start from settings with a running instance
+- **WHEN** the user presses the place-on-screen action while the runtime is running
+- **THEN** the runtime opens the positioning session and the page shows that positioning is in progress
+
+#### Scenario: Standalone settings
+- **WHEN** the user presses the place-on-screen action in a settings window with no running instance
+- **THEN** the settings process opens the positioning session directly and saves the confirmed position to the active profile
+
+#### Scenario: Confirmed position is refreshed
+- **WHEN** the positioning session confirms a new position
+- **THEN** the page shows the saved coordinates and the preview updates without reopening the window
+
+#### Scenario: Cancelled position
+- **WHEN** the positioning session is cancelled
+- **THEN** the page reports the cancellation and keeps the previous position and mode
+
+#### Scenario: Session already open
+- **WHEN** a positioning session is already open and the user requests another one
+- **THEN** no second session is opened and the page reports that positioning is already active
+
+#### Scenario: Positioning is unavailable
+- **WHEN** layer-shell, the game output, or capture exclusion is unavailable
+- **THEN** the page shows an actionable error and the saved position is unchanged
+
+#### Scenario: No false success
+- **WHEN** the runtime cannot deliver the positioning request
+- **THEN** the page reports the connection error and does not claim that a session is open

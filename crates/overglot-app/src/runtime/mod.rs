@@ -25,7 +25,9 @@ use overglot_translation::cache::{
 };
 use tracing::{debug, error, info, warn};
 
+use crate::kwin::{CaptureExclusionState, KwinCaptureExclusion};
 use crate::ocr_service::OcrService;
+use crate::overlay_positioner::{ActivePositioner, SharedPositionUiState, new_position_state};
 use crate::pipeline::idle::IdleParams;
 use crate::pipeline::state::{EngineSlot, Pipeline, PipelineConfig, PipelineEvent};
 use crate::region_picker::{ActivePicker, SharedPickerUiState, new_picker_state};
@@ -58,8 +60,15 @@ pub struct Runtime {
     tray: Option<TrayHandle>,
     overlay_backend: Box<dyn OverlayBackend>,
     overlay: Option<Box<dyn OverlayHandle>>,
+    overlay_overlap: bool,
+    overlay_capture_excluded: bool,
+    pending_capture_gate: Option<(u64, Instant)>,
     picker: Option<Box<dyn ActivePicker>>,
     picker_state: SharedPickerUiState,
+    positioner: Option<Box<dyn ActivePositioner>>,
+    positioner_state: SharedPositionUiState,
+    capture_exclusion: Option<KwinCaptureExclusion>,
+    capture_exclusion_state: CaptureExclusionState,
     latest_panel: Option<PanelContent>,
     capture_backend: Option<Box<dyn CaptureBackend>>,
     capture: Option<Box<dyn FrameSource>>,
@@ -82,6 +91,12 @@ pub struct Runtime {
     capture_frames_seen: u64,
     #[cfg(test)]
     capture_starter: Option<capture::TestCaptureStarter>,
+    #[cfg(test)]
+    forwarded_frames: u64,
+    #[cfg(test)]
+    capture_exclusion_override: Option<Result<(), String>>,
+    #[cfg(test)]
+    capture_exclusion_ready_override: bool,
     /// Earliest time the capture poll may forward the next frame to the
     /// pipeline; the static-content idle mode stretches this interval.
     next_sample_due_ms: u64,
@@ -135,6 +150,15 @@ impl Runtime {
         if let Some(token) = &controller.config().capture.restore_token {
             redactions.add_secret(token);
         }
+        let capture_exclusion_state = KwinCaptureExclusion::probe();
+        if capture_exclusion_state.is_ready() {
+            info!("KWin capture exclusion is available for overlapping overlay placement");
+        } else {
+            warn!(
+                reason = capture_exclusion_state.message(),
+                "KWin capture exclusion is unavailable; overlapping overlay placement will be refused"
+            );
+        }
         Self {
             commands,
             command_rx,
@@ -151,8 +175,15 @@ impl Runtime {
             tray: None,
             overlay_backend: Box::new(LayerShellOverlayBackend::new()),
             overlay: None,
+            overlay_overlap: false,
+            overlay_capture_excluded: false,
+            pending_capture_gate: None,
             picker: None,
             picker_state: new_picker_state(),
+            positioner: None,
+            positioner_state: new_position_state(),
+            capture_exclusion: None,
+            capture_exclusion_state,
             latest_panel: None,
             capture_backend: None,
             capture: None,
@@ -172,6 +203,12 @@ impl Runtime {
             capture_frames_seen: 0,
             #[cfg(test)]
             capture_starter: None,
+            #[cfg(test)]
+            forwarded_frames: 0,
+            #[cfg(test)]
+            capture_exclusion_override: None,
+            #[cfg(test)]
+            capture_exclusion_ready_override: false,
             next_sample_due_ms: 0,
             calibration_error: None,
             ocr: None,
@@ -221,8 +258,10 @@ impl Runtime {
             }
             self.poll_services();
             self.poll_capture();
+            self.poll_capture_gate();
             self.check_capture_liveness();
             self.poll_picker();
+            self.poll_positioner();
             self.tick();
             self.periodic_setup();
             self.publish_status();
@@ -267,6 +306,9 @@ impl Runtime {
             TrayAction::Pause => self.pause(),
             TrayAction::Resume => self.resume(),
             TrayAction::PickRegion => self.start_picker(),
+            TrayAction::PositionOverlay => {
+                let _ = self.start_positioner();
+            }
             TrayAction::SelectProfile(name) => {
                 if let Err(error) = self.apply_profile(&name) {
                     self.set_error(format!("could not switch profile: {error}"));
@@ -286,6 +328,9 @@ impl Runtime {
             ControlCommand::Pause => self.pause(),
             ControlCommand::Resume => self.resume(),
             ControlCommand::PickRegion => self.start_picker(),
+            ControlCommand::PositionOverlay => {
+                let _ = self.start_positioner();
+            }
             ControlCommand::Quit => self.quit = true,
             ControlCommand::Status => {}
             ControlCommand::Profile(name) => {
@@ -303,6 +348,10 @@ impl Runtime {
                 Err(error) => ControlReply::Error(error),
             },
             ControlCommand::Capture => ControlReply::Capture(self.request_capture()),
+            ControlCommand::PositionOverlay => match self.start_positioner() {
+                Ok(()) => ControlReply::Ok,
+                Err(error) => ControlReply::Error(error),
+            },
             other => {
                 self.handle_control(other);
                 ControlReply::Ok
@@ -478,6 +527,7 @@ impl Runtime {
             similarity: config.pipeline.similarity,
             linger_ms: config.pipeline.linger_ms,
             min_text_chars: config.pipeline.min_text_chars,
+            filter_patterns: config.pipeline.filter_patterns.clone(),
             context_lines: config.translation.openai.context_lines,
             min_context_chars: config.translation.openai.min_context_chars,
             target_language: config.general.target_language.clone(),
@@ -531,6 +581,16 @@ impl Runtime {
     }
 
     fn on_settings_changed(&mut self) {
+        if let Some(mut positioner) = self.positioner.take() {
+            positioner.cancel();
+            self.with_position_state(|state| {
+                crate::overlay_positioner::mark_position_finished(
+                    state,
+                    false,
+                    "Overlay positioning cancelled by a settings change",
+                );
+            });
+        }
         let old = self.controller.config().clone();
         self.controller.reload();
         let new = self.controller.config().clone();
@@ -620,6 +680,7 @@ impl Runtime {
         self.recalibrate();
         self.refresh_tray_profiles();
         self.ensure_ready();
+        self.stop_capture_exclusion_if_unneeded();
     }
 
     fn refresh_tray_profiles(&self) {
@@ -692,6 +753,7 @@ impl Runtime {
                 queue = diagnostics.display_queue_depth,
                 drops = diagnostics.display_drops,
                 short = diagnostics.short_text_ignored,
+                non_dialogue = diagnostics.non_dialogue_ignored,
                 duplicates = diagnostics.duplicate_lines_suppressed,
                 transient = diagnostics.transient_lines_dropped,
                 truncated = diagnostics.truncated_variants_suppressed,
@@ -778,6 +840,10 @@ impl Runtime {
             let _ = child.wait();
         }
         self.picker = None;
+        if let Some(mut positioner) = self.positioner.take() {
+            positioner.cancel();
+        }
+        self.capture_exclusion = None;
         if self.pipeline_active {
             self.handle_pipeline(PipelineEvent::Shutdown {
                 now_ms: self.now_ms(),
@@ -882,6 +948,23 @@ mod tests {
             .update(|config| config.pipeline.min_text_chars = 7)
             .unwrap();
         assert_eq!(runtime.pipeline_config().min_text_chars, 7);
+    }
+
+    #[test]
+    fn pipeline_config_reads_the_active_profile_filter_patterns() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert!(runtime.pipeline_config().filter_patterns.is_empty());
+
+        runtime
+            .controller
+            .update(|config| {
+                config.pipeline.filter_patterns = vec![r"(?i)\b[A-Z]{2}\s?\d{4}\b".into()]
+            })
+            .unwrap();
+        assert_eq!(
+            runtime.pipeline_config().filter_patterns,
+            vec![r"(?i)\b[A-Z]{2}\s?\d{4}\b"]
+        );
     }
 
     #[test]

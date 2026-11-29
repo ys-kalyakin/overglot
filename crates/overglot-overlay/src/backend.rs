@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver as EventReceiver, Sender as EventSender, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -78,15 +78,18 @@ impl OverlayBackend for LayerShellOverlayBackend {
             .map_err(|error| OverlayError::Unavailable(error.to_string()))?;
 
         match setup_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok((commands, latest, wake, epoch))) => Ok(Box::new(LayerShellHandle {
-                commands: Some(commands),
-                join: Some(join),
-                latest,
-                wake,
-                events,
-                events_rx,
-                epoch,
-            })),
+            Ok(Ok((commands, latest, wake, epoch, capture_gate))) => {
+                Ok(Box::new(LayerShellHandle {
+                    commands: Some(commands),
+                    join: Some(join),
+                    latest,
+                    wake,
+                    events,
+                    events_rx,
+                    epoch,
+                    capture_gate,
+                }))
+            }
             Ok(Err(error)) => {
                 let _ = join.join();
                 Err(error)
@@ -108,6 +111,7 @@ type SetupSender = SyncSender<
             Arc<Mutex<LatestShow>>,
             Ping,
             Arc<AtomicU64>,
+            Arc<CaptureGate>,
         ),
         OverlayError,
     >,
@@ -118,6 +122,30 @@ enum Command {
         reply: SyncSender<Result<(), OverlayError>>,
     },
     Shutdown,
+}
+
+/// A two-step gate for surfaces that must be excluded from capture before
+/// their first buffer is attached. The runtime requires exclusion, then
+/// confirms it after KWin reports the surface as excluded.
+#[derive(Default)]
+struct CaptureGate {
+    required: AtomicBool,
+    confirmed: AtomicBool,
+}
+
+impl CaptureGate {
+    fn require(&self, required: bool) {
+        self.required.store(required, Ordering::SeqCst);
+        self.confirmed.store(!required, Ordering::SeqCst);
+    }
+
+    fn confirm(&self) {
+        self.confirmed.store(true, Ordering::SeqCst);
+    }
+
+    fn blocked(&self) -> bool {
+        self.required.load(Ordering::SeqCst) && !self.confirmed.load(Ordering::SeqCst)
+    }
 }
 
 /// The only content waiting to be rendered. Submitting a newer panel replaces
@@ -139,6 +167,10 @@ impl LatestShow {
 
     fn take(&mut self) -> Option<PanelContent> {
         self.pending.take()
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Drops a pending panel and returns 1 when one was present.
@@ -170,6 +202,7 @@ struct LayerShellHandle {
     events: EventSender<OverlayEvent>,
     events_rx: EventReceiver<OverlayEvent>,
     epoch: Arc<AtomicU64>,
+    capture_gate: Arc<CaptureGate>,
 }
 
 impl LayerShellHandle {
@@ -253,6 +286,20 @@ impl OverlayHandle for LayerShellHandle {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+
+    fn require_capture_exclusion(&mut self, required: bool) -> Result<(), OverlayError> {
+        self.ensure_open()?;
+        self.capture_gate.require(required);
+        self.wake.ping();
+        Ok(())
+    }
+
+    fn confirm_capture_exclusion(&mut self) -> Result<(), OverlayError> {
+        self.ensure_open()?;
+        self.capture_gate.confirm();
+        self.wake.ping();
+        Ok(())
     }
 
     fn poll_event(&mut self) -> Option<OverlayEvent> {
@@ -471,9 +518,11 @@ struct PanelGeometry {
     scaled_style: OverlayStyle,
     physical_width: u32,
     logical_width: u32,
+    max_logical_height: u32,
     anchor: PanelAnchor,
     output: overglot_core::OutputInfo,
     avoid_region: PixelRect,
+    position: overglot_core::OverlayPosition,
 }
 
 impl PanelGeometry {
@@ -488,21 +537,24 @@ impl PanelGeometry {
         let maximum = PanelLayout::new(&scaled_style, output_width)?;
         let logical_width = maximum.width.div_ceil(scale).max(1);
         let max_logical_height = maximum.height.div_ceil(scale).max(1);
+        let position = request.position();
         let anchor = anchor(
             request.output(),
             request.avoid_region(),
             logical_width,
             max_logical_height,
-            request.style(),
+            &position,
         )?;
         Ok(Self {
             scale,
             scaled_style,
             physical_width: maximum.width,
             logical_width,
+            max_logical_height: max_logical_height.max(1),
             anchor,
             output: request.output().clone(),
             avoid_region: request.avoid_region(),
+            position,
         })
     }
 
@@ -523,7 +575,12 @@ impl PanelGeometry {
             self.anchor,
             self.logical_width,
             logical_height,
+            &self.position,
         )
+    }
+
+    fn maximum_placed(&self) -> Result<PixelRect, OverlayError> {
+        self.placed(self.max_logical_height)
     }
 }
 
@@ -536,9 +593,9 @@ struct CurrentPanel {
 
 fn run_thread(request: OverlayRequest, setup_tx: SetupSender, events: EventSender<OverlayEvent>) {
     match setup(request, events) {
-        Ok((command_tx, latest, wake, epoch, mut event_loop, mut state)) => {
+        Ok((command_tx, latest, wake, epoch, capture_gate, mut event_loop, mut state)) => {
             if setup_tx
-                .send(Ok((command_tx, latest, wake, epoch)))
+                .send(Ok((command_tx, latest, wake, epoch, capture_gate)))
                 .is_err()
             {
                 return;
@@ -557,6 +614,7 @@ type SetupResult = Result<
         Arc<Mutex<LatestShow>>,
         Ping,
         Arc<AtomicU64>,
+        Arc<CaptureGate>,
         EventLoop<'static, State>,
         State,
     ),
@@ -583,6 +641,7 @@ fn setup(request: OverlayRequest, events: EventSender<OverlayEvent>) -> SetupRes
         .map_err(|error| OverlayError::Unavailable(format!("overlay wake source: {error}")))?;
     let latest = Arc::new(Mutex::new(LatestShow::default()));
     let epoch = Arc::new(AtomicU64::new(0));
+    let capture_gate = Arc::new(CaptureGate::default());
 
     let event_loop = EventLoop::<State>::try_new()
         .map_err(|error| OverlayError::Unavailable(format!("event loop: {error}")))?;
@@ -599,6 +658,7 @@ fn setup(request: OverlayRequest, events: EventSender<OverlayEvent>) -> SetupRes
         output: None,
         output_name: request.output().name().to_owned(),
         layer: None,
+        gate_buffer: None,
         geometry,
         renderer: TextRenderer::new(),
         scratch: PanelScratch::default(),
@@ -610,6 +670,7 @@ fn setup(request: OverlayRequest, events: EventSender<OverlayEvent>) -> SetupRes
         configured: false,
         hidden: false,
         closed: false,
+        capture_gate: Arc::clone(&capture_gate),
         latest: Arc::clone(&latest),
         events,
         epoch: Arc::clone(&epoch),
@@ -651,7 +712,15 @@ fn setup(request: OverlayRequest, events: EventSender<OverlayEvent>) -> SetupRes
         .insert_source(wake_source, |(), _, state| state.on_wake())
         .map_err(|error| OverlayError::Unavailable(format!("overlay wake source: {error}")))?;
 
-    Ok((command_tx, latest, wake, epoch, event_loop, state))
+    Ok((
+        command_tx,
+        latest,
+        wake,
+        epoch,
+        capture_gate,
+        event_loop,
+        state,
+    ))
 }
 
 fn completion_event(result: Result<(), OverlayError>, duration_ms: u64) -> OverlayEvent {
@@ -673,6 +742,7 @@ struct State {
     output: Option<wl_output::WlOutput>,
     output_name: String,
     layer: Option<LayerSurface>,
+    gate_buffer: Option<Buffer>,
     geometry: PanelGeometry,
     renderer: TextRenderer,
     scratch: PanelScratch,
@@ -684,6 +754,7 @@ struct State {
     configured: bool,
     hidden: bool,
     closed: bool,
+    capture_gate: Arc<CaptureGate>,
     latest: Arc<Mutex<LatestShow>>,
     events: EventSender<OverlayEvent>,
     epoch: Arc<AtomicU64>,
@@ -704,6 +775,20 @@ impl State {
     }
 
     fn on_wake(&mut self) {
+        if self.capture_gate.blocked() {
+            let has_pending = {
+                let latest = self
+                    .latest
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                latest.has_pending()
+            };
+            if has_pending && let Err(error) = self.prepare_gated_surface() {
+                let _ = self.events.send(OverlayEvent::Failed(error));
+            }
+            return;
+        }
+
         let panel = {
             let mut latest = self
                 .latest
@@ -719,6 +804,86 @@ impl State {
         let duration_ms = started.elapsed().as_millis() as u64;
         let event = completion_event(result, duration_ms);
         let _ = self.events.send(event);
+    }
+
+    fn prepare_gated_surface(&mut self) -> Result<(), OverlayError> {
+        if self.layer.is_some() {
+            return Ok(());
+        }
+        let placed = self.geometry.maximum_placed()?;
+        self.prepare_surface(self.geometry.max_logical_height, placed)
+    }
+
+    /// Attaches a fully transparent buffer after the layer-shell configure
+    /// event. KWin does not announce the window until it has a mapped buffer;
+    /// the script marks it excluded before the real panel is drawn.
+    fn attach_gate_buffer(&mut self) -> Result<(), OverlayError> {
+        let Some(layer) = &self.layer else {
+            return Ok(());
+        };
+        if self.gate_buffer.is_some() {
+            return Ok(());
+        }
+        let scale = self.geometry.scale;
+        let width = self.geometry.logical_width.saturating_mul(scale).max(1);
+        let height = self
+            .geometry
+            .max_logical_height
+            .saturating_mul(scale)
+            .max(1);
+        let stride = width as i32 * 4;
+        let (buffer, canvas) = self
+            .pool
+            .create_buffer(
+                width as i32,
+                height as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            )
+            .map_err(|error| OverlayError::Render(error.to_string()))?;
+        canvas.fill(0);
+        let surface = layer.wl_surface();
+        surface.set_buffer_scale(scale as i32);
+        buffer
+            .attach_to(surface)
+            .map_err(|error| OverlayError::Render(error.to_string()))?;
+        surface.damage_buffer(0, 0, width as i32, height as i32);
+        layer.commit();
+        self.gate_buffer = Some(buffer);
+        self.configured = false;
+        Ok(())
+    }
+
+    fn prepare_surface(
+        &mut self,
+        logical_height: u32,
+        placed: PixelRect,
+    ) -> Result<(), OverlayError> {
+        if self.layer.is_some() {
+            return Ok(());
+        }
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some("overglot"),
+            self.output.as_ref(),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_exclusive_zone(-1);
+        layer.set_size(self.geometry.logical_width, logical_height);
+        layer.set_margin(placed.y() as i32, 0, 0, placed.x() as i32);
+        let empty = Region::new(&self.compositor)
+            .map_err(|error| OverlayError::Render(error.to_string()))?;
+        layer.set_input_region(Some(empty.wl_region()));
+        layer.commit();
+        drop(empty);
+        self.layer = Some(layer);
+        self.configured = false;
+        self.hidden = false;
+        Ok(())
     }
 
     fn show(&mut self, panel: &PanelContent) -> Result<(), OverlayError> {
@@ -757,26 +922,7 @@ impl State {
         self.hidden = false;
 
         if self.layer.is_none() {
-            let surface = self.compositor.create_surface(&self.qh);
-            let layer = self.layer_shell.create_layer_surface(
-                &self.qh,
-                surface,
-                Layer::Overlay,
-                Some("overglot"),
-                self.output.as_ref(),
-            );
-            layer.set_anchor(Anchor::TOP | Anchor::LEFT);
-            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-            layer.set_exclusive_zone(-1);
-            layer.set_size(self.geometry.logical_width, logical_height);
-            layer.set_margin(placed.y() as i32, 0, 0, placed.x() as i32);
-            let empty = Region::new(&self.compositor)
-                .map_err(|error| OverlayError::Render(error.to_string()))?;
-            layer.set_input_region(Some(empty.wl_region()));
-            layer.commit();
-            drop(empty);
-            self.layer = Some(layer);
-            self.configured = false;
+            self.prepare_surface(logical_height, placed)?;
             return Ok(());
         }
 
@@ -815,6 +961,9 @@ impl State {
     }
 
     fn draw(&mut self, epoch: RenderEpoch) -> Result<(), OverlayError> {
+        if self.capture_gate.blocked() {
+            return Ok(());
+        }
         let Some(prepared) = &self.prepared else {
             return Ok(());
         };
@@ -1012,6 +1161,12 @@ impl LayerShellHandler for State {
         _serial: u32,
     ) {
         self.configured = true;
+        if !self.hidden && self.capture_gate.blocked() {
+            if let Err(error) = self.attach_gate_buffer() {
+                tracing::warn!(%error, "overlay capture gate buffer failed");
+            }
+            return;
+        }
         let result = if self.hidden {
             self.draw_hidden()
         } else {
@@ -1116,8 +1271,6 @@ mod tests {
         assert_eq!(scaled.padding, style.padding * 2.0);
         assert_eq!(scaled.corner_radius, style.corner_radius * 2.0);
         assert_eq!(scaled.max_width_px, style.max_width_px * 2);
-        assert_eq!(scaled.placement, style.placement);
-        assert_eq!(scaled.gap_px, style.gap_px);
         assert_eq!(scaled.font_family, style.font_family);
     }
 
@@ -1128,6 +1281,7 @@ mod tests {
             output,
             PixelRect::new(100, 100, 800, 100).unwrap(),
             OverlayStyle::default(),
+            overglot_core::OverlayPosition::default(),
         )
         .unwrap();
         let geometry = PanelGeometry::new(&request).unwrap();
@@ -1152,6 +1306,7 @@ mod tests {
             output,
             PixelRect::new(100, 900, 800, 100).unwrap(),
             OverlayStyle::default(),
+            overglot_core::OverlayPosition::default(),
         )
         .unwrap();
         let geometry = PanelGeometry::new(&request).unwrap();
@@ -1175,6 +1330,7 @@ mod tests {
             output,
             PixelRect::new(100, 100, 800, 100).unwrap(),
             OverlayStyle::default(),
+            overglot_core::OverlayPosition::default(),
         )
         .unwrap();
         let geometry = PanelGeometry::new(&request).unwrap();
@@ -1184,6 +1340,59 @@ mod tests {
                 .unwrap()
                 .width
         );
+    }
+
+    #[test]
+    fn panel_geometry_overlay_centers_on_the_region() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let request = OverlayRequest::new(
+            output,
+            PixelRect::new(100, 400, 800, 100).unwrap(),
+            OverlayStyle::default(),
+            overglot_core::OverlayPosition {
+                placement: overglot_core::OverlayPlacement::Overlay,
+                gap_px: 24,
+                manual: None,
+            },
+        )
+        .unwrap();
+        let geometry = PanelGeometry::new(&request).unwrap();
+        let one = geometry
+            .placed(geometry.logical_height_for_slots(1).unwrap())
+            .unwrap();
+        let two = geometry
+            .placed(geometry.logical_height_for_slots(2).unwrap())
+            .unwrap();
+        assert_eq!(one.center_y(), two.center_y());
+        assert!(two.height() > one.height());
+        assert_eq!(one.x(), two.x());
+    }
+
+    #[test]
+    fn panel_geometry_manual_grows_down_from_the_top_left() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let request = OverlayRequest::new(
+            output,
+            PixelRect::new(100, 100, 800, 100).unwrap(),
+            OverlayStyle::default(),
+            overglot_core::OverlayPosition {
+                placement: overglot_core::OverlayPlacement::Manual,
+                gap_px: 24,
+                manual: Some(overglot_core::ManualPosition { x: 300, y: 400 }),
+            },
+        )
+        .unwrap();
+        let geometry = PanelGeometry::new(&request).unwrap();
+        let one = geometry
+            .placed(geometry.logical_height_for_slots(1).unwrap())
+            .unwrap();
+        let two = geometry
+            .placed(geometry.logical_height_for_slots(2).unwrap())
+            .unwrap();
+        assert_eq!(one.x(), 300);
+        assert_eq!(one.y(), 400);
+        assert_eq!(two.y(), 400);
+        assert!(two.height() > one.height());
     }
 
     fn test_panel(text: &str) -> PanelContent {
@@ -1199,6 +1408,19 @@ mod tests {
         let taken = latest.take().expect("the newest panel");
         assert_eq!(taken.current().unwrap().text(), "two");
         assert!(latest.take().is_none());
+    }
+
+    #[test]
+    fn capture_gate_blocks_until_confirmed() {
+        let gate = CaptureGate::default();
+        assert!(!gate.blocked());
+        gate.require(true);
+        assert!(gate.blocked());
+        gate.confirm();
+        assert!(!gate.blocked());
+        gate.require(false);
+        assert!(!gate.blocked());
+        assert!(gate.confirmed.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1224,6 +1446,7 @@ mod tests {
             events,
             events_rx,
             epoch: Arc::new(AtomicU64::new(0)),
+            capture_gate: Arc::new(CaptureGate::default()),
         };
 
         handle.show(&test_panel("one")).unwrap();
@@ -1251,6 +1474,7 @@ mod tests {
             events,
             events_rx,
             epoch: Arc::new(AtomicU64::new(0)),
+            capture_gate: Arc::new(CaptureGate::default()),
         };
 
         let error = handle.show(&test_panel("one")).unwrap_err();
@@ -1275,6 +1499,7 @@ mod tests {
             events,
             events_rx,
             epoch: Arc::new(AtomicU64::new(0)),
+            capture_gate: Arc::new(CaptureGate::default()),
         };
 
         let error = handle.show(&test_panel("one")).unwrap_err();
@@ -1314,6 +1539,7 @@ mod tests {
                 events,
                 events_rx,
                 epoch: Arc::clone(&epoch),
+                capture_gate: Arc::new(CaptureGate::default()),
             };
             Self {
                 handle,
@@ -1395,6 +1621,7 @@ mod tests {
             events,
             events_rx,
             epoch: Arc::new(AtomicU64::new(0)),
+            capture_gate: Arc::new(CaptureGate::default()),
         };
 
         assert_eq!(

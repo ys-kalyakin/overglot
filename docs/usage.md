@@ -59,8 +59,10 @@ profile reuses them and asks only for its own region and language pair.
 ## Game profiles
 
 A profile stores the subtitle region, source and target languages, game
-information, and dialogue advance mode for one game. The provider, credential,
-OCR models, capture monitor, pipeline timing, and overlay appearance are global.
+information, dialogue advance mode, translation style, and overlay positioning
+(mode, gap, and optional manual coordinates) for one game. The provider,
+credential, OCR models, capture monitor, pipeline timing, and overlay appearance
+are global.
 
 - Switch from the tray's **Profiles** submenu, the **Profiles** page in
   settings, `overglot profile NAME`, or a launcher wrapper.
@@ -80,10 +82,13 @@ OCR models, capture monitor, pipeline timing, and overlay appearance are global.
 
 ## Playing
 
-- The overlay is a click-through dialogue panel placed next to the OCR region,
-  above the game. It never overlaps the captured region. Its width and anchor
-  stay fixed while its height grows with the populated history slots and their
-  rendered lines, up to `history_slots + 1`. Empty history slots, unused
+- The overlay is a click-through dialogue panel above the game. It can sit
+  below or above the OCR region, be centered over it (**Поверх**), or use a
+  saved **Вручную** top-left position. Adjacent panels never overlap the
+  captured region; an overlapping panel is excluded from KWin ScreenCast before
+  its first visible draw so OCR never reads the translation. Its width and
+  anchor stay fixed while its height grows with the populated history slots and
+  their rendered lines, up to `history_slots + 1`. Empty history slots, unused
   per-slot line capacity, and trailing gaps are not shown.
 - The newest line is in the bottom slot; older lines dim above it. A line whose
   translation is still pending shows its source text (or an ellipsis, depending
@@ -97,8 +102,13 @@ OCR models, capture monitor, pipeline timing, and overlay appearance are global.
 - Recognized text shorter than `pipeline.min_text_chars` (default 15) is treated
   as noise and never reaches translation or the panel. Lower it to 0 on the
   Advanced page when a game has legitimate short interjections.
-- Pause/resume, profile selection, settings, region selection, and quit are
-  available from the tray icon.
+- Text that looks like HUD furniture rather than dialogue — short all-caps
+  codes, license plates, counters, and minimap labels — is rejected before
+  translation even when it passes the length threshold. This keeps numbers in
+  the subtitle region from being turned into invented lines.
+- Pause/resume, profile selection, settings, region selection, overlay
+  positioning, and quit are available from the tray icon. **Position overlay…**
+  opens the same drag session as the Overlay page.
 - `overglot settings` opens the same settings window; if the app is already
   running, the request is forwarded to that instance.
 - `overglot capture` asks the running instance to start or reconnect capture.
@@ -110,9 +120,10 @@ OCR models, capture monitor, pipeline timing, and overlay appearance are global.
   through the running instance. Selecting a profile sets it active in the
   global config and applies its region, languages, game information, and
   advance mode immediately.
-- The overlay appearance (placement, gap, font size, width, history slots,
-  lines per slot, dimming, placeholder, colors, padding, corner radius) applies
-  without restarting. Tune it on the Overlay page: the live preview updates
+- The overlay appearance (font size, width, history slots, lines per slot,
+  dimming, placeholder, colors, padding, corner radius) applies without
+  restarting. Positioning (placement, gap, manual coordinates) is stored in the
+  active profile. Tune both on the Overlay page: the live preview updates
   immediately, presets and per-group resets are available, and the real overlay
   follows after the 500 ms auto-save. Appearance changes recreate the overlay
   once; line updates resize the existing surface only when the populated slot
@@ -252,6 +263,21 @@ The pipeline also ignores recognized source text shorter than
 translation. Lower the value to 0 from the settings window when a game has
 legitimate short interjections; raising it filters more OCR garbage.
 
+For game-specific debris that looks like real text — vehicle plates, HUD labels,
+or repeated world text — add custom regular expressions in **Дополнительно →
+Фильтры OCR**. The list belongs to the active profile, uses Rust `regex` syntax,
+and accepts one expression per line (up to 64 expressions, 512 characters
+each). Matching is case-sensitive unless the expression starts with `(?i)`.
+Every matched fragment is removed from the recognized text before the
+minimum-length check, dialogue heuristics, and translation; the rest of the
+text continues normally. If nothing remains, the recognition counts as absent
+source and no line, translation request, or overlay slot is created.
+
+Example: `(?i)\b[A-Z]{2}\s?\d{4}\b` removes plates such as `LC 5241` from
+`GET IN THE CAR LC 5241` and leaves `GET IN THE CAR` to translate. A pattern
+that is too broad can delete part of a real line; prefer word boundaries and
+match the whole junk token. Empty lines are ignored.
+
 English blocks also pass a conservative lexical check against an embedded
 English word list before anything is translated: word-shaped texture
 hallucinations (for example `IFONFSFNTINFI` or `AMRUL ANCE`) are dropped
@@ -264,11 +290,15 @@ for the exact thresholds and provenance.
 
 If garbage still appears, tighten the subtitle region so it contains only the
 dialogue box, and check the diagnostics counters `transient_lines_dropped`,
-`duplicate_lines_suppressed`, `short_text_ignored`, and
-`truncated_variants_suppressed`. Raising `ocr.confidence` can remove weak
-fragments, but may also drop valid short interjections. Text that looks like
-real words but is not a subtitle (for example a HUD label) cannot be
-distinguished by the filter; move the region away from it.
+`duplicate_lines_suppressed`, `short_text_ignored`,
+`truncated_variants_suppressed`, `filter_fragments_removed`, and
+`filtered_text_ignored`. A recognition emptied by a custom filter reports the
+skip reason `filtered`. Raising `ocr.confidence` can remove weak fragments, but
+may also drop valid short interjections. Text that looks like real words but is
+not a subtitle (for example a HUD label or plate) should be handled with a
+custom filter or by moving the region away from it. To see exactly what a
+custom filter removed, run `RUST_LOG=debug overglot` and look for
+`custom OCR filter removed a fragment` lines with the pattern and matched text.
 
 
 
@@ -291,11 +321,14 @@ distinguished by the filter; move the region away from it.
   output. Capture stays available for diagnostics; the overlay is deliberately
   hidden rather than drawn misaligned.
 - If the configured gap/region leaves no valid position above or below the
-  subtitle area for the maximum panel height, placement fails and the overlay
-  stays hidden. On the Overlay page, reduce the font size or width, reduce the
-  number of previous lines, move the region, or change the placement. History
-  slots still determine the maximum height the panel can reach; the live
-  preview reports the same placement error.
+  subtitle area for the maximum panel height, adjacent placement fails and the
+  overlay stays hidden. On the Overlay page, reduce the font size or width,
+  reduce the number of previous lines, move the region, or choose **Поверх** or
+  **Вручную**. History slots still determine the maximum height the panel can
+  reach; the live preview reports the same placement error.
+- **Поверх** and overlapping **Вручную** positions require KWin scripting and
+  `Window.excludeFromCapture`. If they are unavailable, the app reports that
+  overlap needs capture exclusion and keeps **Снизу**/**Сверху** working.
 - On a single-monitor 100% setup the default region and style work. Fractional
   150/200% alignment is covered by unit tests but the manual KDE check is
   pending; treat it as unverified.

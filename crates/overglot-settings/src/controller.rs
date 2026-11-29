@@ -118,6 +118,13 @@ impl SettingsController {
         edit(&mut candidate);
         candidate.validate()?;
 
+        let position = if candidate.overlay.position == self.global.overlay.position
+            && self.profile.position.is_none()
+        {
+            None
+        } else {
+            Some(candidate.overlay.position)
+        };
         let profile_candidate = Profile {
             name: self.profile.name.clone(),
             general: candidate.general.clone(),
@@ -126,6 +133,8 @@ impl SettingsController {
             advance_mode: candidate.dialogue.advance_mode,
             text_reveal: candidate.dialogue.text_reveal,
             static_content_idle: candidate.dialogue.static_content_idle,
+            filter_patterns: candidate.pipeline.filter_patterns.clone(),
+            position,
         };
         profile_candidate.validate()?;
 
@@ -138,6 +147,8 @@ impl SettingsController {
         global_candidate.dialogue.advance_mode = self.global.dialogue.advance_mode;
         global_candidate.dialogue.text_reveal = self.global.dialogue.text_reveal;
         global_candidate.dialogue.static_content_idle = self.global.dialogue.static_content_idle;
+        global_candidate.pipeline.filter_patterns = self.global.pipeline.filter_patterns.clone();
+        global_candidate.overlay.position = self.global.overlay.position;
         global_candidate.validate()?;
 
         self.profiles
@@ -162,6 +173,14 @@ impl SettingsController {
     /// Marks the active profile's language pair as reviewed.
     pub fn confirm_languages(&mut self) -> Result<(), ConfigError> {
         self.update(|config| config.setup.languages_confirmed = true)
+    }
+
+    /// Saves a positioning result into the active profile.
+    pub fn set_overlay_position(
+        &mut self,
+        position: overglot_core::OverlayPosition,
+    ) -> Result<(), ConfigError> {
+        self.update(|config| config.overlay.position = position)
     }
 
     pub fn set_restore_token(&mut self, token: Option<SecretString>) -> Result<(), ConfigError> {
@@ -503,6 +522,11 @@ impl SettingsDraft {
         self.draft.region = region;
         self.draft.setup.region_confirmed = true;
     }
+
+    /// Copies a position saved by the runtime positioner into the draft.
+    pub fn apply_saved_position(&mut self, position: overglot_core::OverlayPosition) {
+        self.draft.overlay.position = position;
+    }
 }
 
 #[cfg(test)]
@@ -695,6 +719,118 @@ mod tests {
     }
 
     #[test]
+    fn overlay_position_is_saved_in_the_active_profile_not_the_global_default() {
+        use overglot_core::{ManualPosition, OverlayPlacement, OverlayPosition};
+
+        let (_dir, mut controller) = controller();
+        let position = OverlayPosition {
+            placement: OverlayPlacement::Manual,
+            gap_px: 40,
+            manual: Some(ManualPosition { x: 320, y: 640 }),
+        };
+        controller.set_overlay_position(position).unwrap();
+
+        let store = ProfileStore::new(controller.profiles_dir());
+        let (profile, warnings) = store.load(DEFAULT_PROFILE_SLUG).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(profile.position, Some(position));
+
+        let global = Config::load(controller.path()).config;
+        assert_eq!(global.overlay.position, OverlayPosition::default());
+
+        let reloaded = SettingsController::load(controller.path());
+        assert_eq!(reloaded.config().overlay.position, position);
+    }
+
+    #[test]
+    fn an_unchanged_overlay_position_stays_absent_from_an_older_profile() {
+        let (_dir, mut controller) = controller();
+        let mut older = controller.profile.clone();
+        older.position = None;
+        controller
+            .profiles
+            .save(DEFAULT_PROFILE_SLUG, &older)
+            .unwrap();
+        controller.reload();
+        controller
+            .update(|config| config.overlay.style.font_size = 30.0)
+            .unwrap();
+        let store = ProfileStore::new(controller.profiles_dir());
+        let (profile, _) = store.load(DEFAULT_PROFILE_SLUG).unwrap();
+        assert_eq!(profile.position, None);
+    }
+
+    #[test]
+    fn selecting_a_profile_restores_its_overlay_position() {
+        use overglot_core::{ManualPosition, OverlayPlacement, OverlayPosition};
+
+        let (_dir, mut controller) = controller();
+        let first = OverlayPosition {
+            placement: OverlayPlacement::Overlay,
+            gap_px: 24,
+            manual: None,
+        };
+        controller.set_overlay_position(first).unwrap();
+        let slug = controller.create_profile("Second").unwrap();
+        let second = OverlayPosition {
+            placement: OverlayPlacement::Manual,
+            gap_px: 40,
+            manual: Some(ManualPosition { x: 320, y: 640 }),
+        };
+        controller.set_overlay_position(second).unwrap();
+
+        controller.select_profile(DEFAULT_PROFILE_SLUG).unwrap();
+        assert_eq!(controller.config().overlay.position, first);
+        controller.select_profile(&slug).unwrap();
+        assert_eq!(controller.config().overlay.position, second);
+    }
+
+    #[test]
+    fn duplicate_profile_copies_the_overlay_position() {
+        use overglot_core::{ManualPosition, OverlayPlacement, OverlayPosition};
+
+        let (_dir, mut controller) = controller();
+        let position = OverlayPosition {
+            placement: OverlayPlacement::Manual,
+            gap_px: 40,
+            manual: Some(ManualPosition { x: 320, y: 640 }),
+        };
+        controller.set_overlay_position(position).unwrap();
+        let slug = controller
+            .duplicate_profile(DEFAULT_PROFILE_SLUG, "Position copy")
+            .unwrap();
+        let (profile, _) = controller.profiles.load(&slug).unwrap();
+        assert_eq!(profile.position, Some(position));
+    }
+
+    #[test]
+    fn new_profile_uses_the_global_position_defaults_without_manual_coordinates() {
+        use overglot_core::{ManualPosition, OverlayPlacement, OverlayPosition};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overglot").join("config.toml");
+        let mut global = Config::default();
+        global.overlay.position = OverlayPosition {
+            placement: OverlayPlacement::Above,
+            gap_px: 40,
+            manual: Some(ManualPosition { x: 100, y: 200 }),
+        };
+        global.save(&path).unwrap();
+
+        let mut controller = SettingsController::load(&path);
+        let slug = controller.create_profile("New game").unwrap();
+        let (profile, _) = controller.profiles.load(&slug).unwrap();
+        assert_eq!(
+            profile.position,
+            Some(OverlayPosition {
+                placement: OverlayPlacement::Above,
+                gap_px: 40,
+                manual: None,
+            })
+        );
+    }
+
+    #[test]
     fn new_profile_uses_the_global_idle_mode_default() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("overglot").join("config.toml");
@@ -796,6 +932,22 @@ mod draft_tests {
         assert!(draft.config().setup.region_confirmed);
         assert_eq!(draft.config().general.target_language, "en");
         assert!(draft.is_dirty(), "the unrelated edit must remain pending");
+    }
+
+    #[test]
+    fn applying_a_saved_position_updates_the_draft_without_dirtying_it() {
+        use overglot_core::{ManualPosition, OverlayPlacement, OverlayPosition};
+
+        let (_dir, controller) = controller();
+        let mut draft = SettingsDraft::new(controller.config());
+        let position = OverlayPosition {
+            placement: OverlayPlacement::Manual,
+            gap_px: 40,
+            manual: Some(ManualPosition { x: 320, y: 640 }),
+        };
+        draft.apply_saved_position(position);
+        assert_eq!(draft.config().overlay.position, position);
+        assert!(!draft.is_dirty());
     }
 
     #[test]

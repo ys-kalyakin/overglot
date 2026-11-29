@@ -16,10 +16,12 @@ use overglot_core::{
     Translator,
 };
 use overglot_overlay::picker::{PickerError, PickerOutcome};
+use overglot_overlay::positioner::{PositionOutcome, PositionerError};
 use overglot_settings::SettingsController;
 use std::sync::atomic::Ordering;
 
 use super::Runtime;
+use crate::overlay_positioner::ActivePositioner;
 use crate::region_picker::ActivePicker;
 use crate::translation_service::TranslationService;
 
@@ -145,6 +147,30 @@ pub(super) fn fake_picker(
     result: Option<Result<PickerOutcome, PickerError>>,
 ) -> Box<dyn ActivePicker> {
     Box::new(FakePicker {
+        result,
+        cancelled: false,
+    })
+}
+
+pub(super) struct FakePositioner {
+    result: Option<Result<PositionOutcome, PositionerError>>,
+    cancelled: bool,
+}
+
+impl ActivePositioner for FakePositioner {
+    fn try_result(&mut self) -> Option<Result<PositionOutcome, PositionerError>> {
+        self.result.take()
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+}
+
+pub(super) fn fake_positioner(
+    result: Option<Result<PositionOutcome, PositionerError>>,
+) -> Box<dyn ActivePositioner> {
+    Box::new(FakePositioner {
         result,
         cancelled: false,
     })

@@ -25,6 +25,7 @@ pub enum ControlCommand {
     Pause,
     Resume,
     PickRegion,
+    PositionOverlay,
     Quit,
     Status,
     /// Select a game profile by display name or slug. The runtime replies with
@@ -41,6 +42,7 @@ impl ControlCommand {
             Self::Pause => "pause".to_owned(),
             Self::Resume => "resume".to_owned(),
             Self::PickRegion => "pick-region".to_owned(),
+            Self::PositionOverlay => "position-overlay".to_owned(),
             Self::Quit => "quit".to_owned(),
             Self::Status => "status".to_owned(),
             Self::Profile(name) => format!("profile {name}"),
@@ -63,6 +65,7 @@ impl ControlCommand {
             "pause" => Ok(Self::Pause),
             "resume" => Ok(Self::Resume),
             "pick-region" => Ok(Self::PickRegion),
+            "position-overlay" => Ok(Self::PositionOverlay),
             "quit" => Ok(Self::Quit),
             "status" => Ok(Self::Status),
             other => Err(ControlError::Protocol(format!(
@@ -305,6 +308,7 @@ mod tests {
             ControlCommand::Pause,
             ControlCommand::Resume,
             ControlCommand::PickRegion,
+            ControlCommand::PositionOverlay,
             ControlCommand::Quit,
             ControlCommand::Status,
             ControlCommand::Profile("Elden Ring".into()),

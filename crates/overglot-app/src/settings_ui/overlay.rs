@@ -63,7 +63,9 @@ impl SettingsApp {
     fn preview_card(&mut self, ui: &mut egui::Ui) {
         let mut show_history = self.preview.state().show_history;
         let mut show_pending = self.preview.state().show_pending;
-        let mut placement = self.draft.config().overlay.style.placement;
+        let current = self.draft.config().overlay.position;
+        let has_manual = current.manual.is_some();
+        let mut placement = current.placement;
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::section_title(
@@ -86,15 +88,22 @@ impl SettingsApp {
                 &[
                     (OverlayPlacement::Below, "Снизу"),
                     (OverlayPlacement::Above, "Сверху"),
+                    (OverlayPlacement::Overlay, "Поверх"),
+                    (OverlayPlacement::Manual, "Вручную"),
                 ],
             ) {
-                self.draft
-                    .edit(|config| config.overlay.style.placement = placement);
+                if placement == OverlayPlacement::Manual && !has_manual {
+                    self.positioner_message = Some("Сначала разместите панель на экране".into());
+                } else {
+                    self.draft
+                        .edit(|config| config.overlay.position.placement = placement);
+                }
             }
             ui.add_space(8.0);
             let style = self.draft.config().overlay.style.clone();
+            let position = self.draft.config().overlay.position;
             let output = self.preview_output();
-            self.preview.show_canvas(ui, &style, &output);
+            self.preview.show_canvas(ui, &style, &position, &output);
             if let Some(caption) = self.preview.caption() {
                 theme::help_text(ui, caption);
             }
@@ -149,30 +158,68 @@ impl SettingsApp {
         });
 
         self.inline_error(ui, "overlay.style");
+        self.inline_error(ui, "overlay.position");
         ui.add_space(12.0);
         theme::card(ui, |ui| {
-            theme::section_title(ui, "Положение", None);
-            let mut placement = self.draft.config().overlay.style.placement;
+            theme::section_title(
+                ui,
+                "Положение",
+                Some("Позиция хранится в активном игровом профиле."),
+            );
+            let current = self.draft.config().overlay.position;
+            let has_manual = current.manual.is_some();
+            let mut placement = current.placement;
             if theme::segmented(
                 ui,
                 &mut placement,
                 &[
                     (OverlayPlacement::Below, "Под субтитрами"),
                     (OverlayPlacement::Above, "Над субтитрами"),
+                    (OverlayPlacement::Overlay, "Поверх субтитров"),
+                    (OverlayPlacement::Manual, "Вручную"),
                 ],
             ) {
-                self.draft
-                    .edit(|config| config.overlay.style.placement = placement);
+                if placement == OverlayPlacement::Manual && !has_manual {
+                    self.positioner_message = Some("Сначала разместите панель на экране".into());
+                } else {
+                    self.draft
+                        .edit(|config| config.overlay.position.placement = placement);
+                }
             }
+            let position = self.draft.config().overlay.position;
             self.draft.edit_if_changed(|config| {
-                theme::slider_row(
-                    ui,
-                    "Отступ от субтитров",
-                    &mut config.overlay.style.gap_px,
-                    0..=200,
-                    " px",
-                )
+                let mut changed = false;
+                ui.add_enabled_ui(position.placement.is_adjacent(), |ui| {
+                    changed |= theme::slider_row(
+                        ui,
+                        "Отступ от субтитров",
+                        &mut config.overlay.position.gap_px,
+                        0..=200,
+                        " px",
+                    );
+                });
+                changed
             });
+            if position.placement == OverlayPlacement::Manual {
+                if let Some(manual) = position.manual {
+                    theme::help_text(ui, &format!("Вручную: X {}, Y {}", manual.x, manual.y));
+                }
+            } else if position.placement == OverlayPlacement::Overlay {
+                theme::help_text(
+                    ui,
+                    "Панель по центру субтитров. Для перекрытия нужен KWin capture exclusion.",
+                );
+            }
+            if ui.button("Разместить на экране…").clicked() {
+                self.begin_position_selection();
+            }
+            if let Some(message) = &self.positioner_message {
+                theme::help_text(ui, message);
+            }
+            theme::help_text(
+                ui,
+                "Перетащите панель на игровом экране; Enter или двойной клик сохраняет, Esc отменяет.",
+            );
         });
 
         ui.add_space(12.0);
@@ -386,9 +433,8 @@ impl SettingsApp {
                     ("Ожидание", OverlayGroup::Pending),
                 ] {
                     if ui.button(label).clicked() {
-                        self.draft.edit(|config| {
-                            presets::reset_style_group(&mut config.overlay.style, group)
-                        });
+                        self.draft
+                            .edit(|config| presets::reset_group(config, group));
                     }
                 }
                 if ui.button("Поведение").clicked() {

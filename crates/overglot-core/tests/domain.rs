@@ -4,9 +4,9 @@ use overglot_core::{
     CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, ColorError, ContextLine, EngineKind,
     Frame, FrameError, FrameSource, GeometryError, Language, OcrEngine, OcrError, OcrOutcome,
     OutputInfo, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayPlacement,
-    OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind, PixelRect, Region,
-    Rgba, SourceLanguage, Stage, StatusEvent, TranslationContext, TranslationError,
-    TranslationRequest, TranslationStyle, Translator,
+    OverlayPosition, OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind,
+    PixelRect, Region, Rgba, SourceLanguage, Stage, StatusEvent, TranslationContext,
+    TranslationError, TranslationRequest, TranslationStyle, Translator,
 };
 
 #[test]
@@ -226,20 +226,22 @@ fn output_and_overlay_request_validate_geometry() {
     assert!(OutputInfo::new("x", 2560, 1440, 0.0).is_err());
 
     let style = OverlayStyle::default();
-    assert_eq!(style.placement, OverlayPlacement::Below);
+    let position = OverlayPosition::default();
+    assert_eq!(position.placement, OverlayPlacement::Below);
     assert!(style.font_size > 0.0);
     assert!(style.slot_lines >= 1);
     assert_eq!(style.history_slots, 2);
     assert_eq!(style.placeholder, overglot_core::PlaceholderMode::Source);
 
     let avoid = PixelRect::new(384, 1123, 1792, 230).unwrap();
-    let request = OverlayRequest::new(output.clone(), avoid, style.clone()).unwrap();
+    let request = OverlayRequest::new(output.clone(), avoid, style.clone(), position).unwrap();
     assert_eq!(request.output(), &output);
     assert_eq!(request.avoid_region(), avoid);
+    assert_eq!(request.position(), position);
 
     let outside = PixelRect::new(2500, 1400, 200, 200).unwrap();
     assert_eq!(
-        OverlayRequest::new(output, outside, style),
+        OverlayRequest::new(output, outside, style, position),
         Err(OverlayError::InvalidRegion)
     );
 }
@@ -412,6 +414,7 @@ fn overlay_backend_and_handle_are_trait_objects() {
         output,
         PixelRect::new(384, 1123, 1792, 230).unwrap(),
         OverlayStyle::default(),
+        OverlayPosition::default(),
     )
     .unwrap();
     let mut handle = backend.create(request).unwrap();

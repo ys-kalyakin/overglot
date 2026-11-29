@@ -9,7 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use overglot_core::{AdvanceMode, Region, TextRevealMode};
+use overglot_core::{
+    AdvanceMode, ManualPosition, OverlayPlacement, OverlayPosition, Region, TextRevealMode,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
@@ -31,6 +33,12 @@ pub struct Profile {
     /// Whether the pipeline may enter the static-content idle lock for this
     /// game. Off when a profile file does not set it.
     pub static_content_idle: bool,
+    /// Regular expressions whose matching fragments are removed from
+    /// recognized text before translation.
+    pub filter_patterns: Vec<String>,
+    /// Positioning override. `None` means the profile has no `[overlay]`
+    /// block and follows the global placement/gap defaults.
+    pub position: Option<OverlayPosition>,
 }
 
 impl Default for Profile {
@@ -43,6 +51,8 @@ impl Default for Profile {
             advance_mode: AdvanceMode::Auto,
             text_reveal: TextRevealMode::Typewriter,
             static_content_idle: false,
+            filter_patterns: Vec::new(),
+            position: None,
         }
     }
 }
@@ -52,6 +62,12 @@ impl Profile {
     /// copied only when migrating the default profile; new profiles start
     /// unconfirmed.
     pub fn from_config(config: &Config, name: impl Into<String>, copy_setup: bool) -> Self {
+        let global = config.overlay.position;
+        let placement = if global.placement == OverlayPlacement::Manual {
+            OverlayPlacement::Below
+        } else {
+            global.placement
+        };
         Self {
             name: name.into(),
             general: config.general.clone(),
@@ -64,6 +80,12 @@ impl Profile {
             advance_mode: config.dialogue.advance_mode,
             text_reveal: config.dialogue.text_reveal,
             static_content_idle: config.dialogue.static_content_idle,
+            filter_patterns: config.pipeline.filter_patterns.clone(),
+            position: Some(OverlayPosition {
+                placement,
+                gap_px: global.gap_px,
+                manual: None,
+            }),
         }
     }
 
@@ -74,6 +96,10 @@ impl Profile {
         config.dialogue.advance_mode = self.advance_mode;
         config.dialogue.text_reveal = self.text_reveal;
         config.dialogue.static_content_idle = self.static_content_idle;
+        config.pipeline.filter_patterns = self.filter_patterns.clone();
+        if let Some(position) = self.position {
+            config.overlay.position = position;
+        }
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -95,6 +121,12 @@ impl Profile {
         }
         if self.general.target_language.trim().is_empty() {
             return Err(invalid("profile.target_language", "must not be empty"));
+        }
+        crate::filters::validate(&self.filter_patterns, "profile.pipeline.filter_patterns")?;
+        if let Some(position) = self.position {
+            position
+                .validate()
+                .map_err(|error| invalid("profile.overlay", error.to_string()))?;
         }
         Ok(())
     }
@@ -162,6 +194,67 @@ impl Profile {
                 default.text_reveal
             }
         };
+        let position = raw.overlay.map(|overlay| {
+            let placement = match overlay.placement.as_str() {
+                "below" => OverlayPlacement::Below,
+                "above" => OverlayPlacement::Above,
+                "overlay" => OverlayPlacement::Overlay,
+                "manual" => OverlayPlacement::Manual,
+                other => {
+                    warn(&mut warnings, "profile.overlay.placement", other);
+                    OverlayPlacement::Below
+                }
+            };
+            let gap_px = if (0..=1000).contains(&overlay.gap_px) {
+                overlay.gap_px
+            } else {
+                warn(&mut warnings, "profile.overlay.gap_px", overlay.gap_px);
+                24
+            };
+            let manual = match (overlay.manual_x, overlay.manual_y) {
+                (Some(x), Some(y)) if (0..=100_000).contains(&x) && (0..=100_000).contains(&y) => {
+                    Some(ManualPosition { x, y })
+                }
+                (Some(x), Some(y)) => {
+                    warn(
+                        &mut warnings,
+                        "profile.overlay.manual_position",
+                        format!("{x},{y}"),
+                    );
+                    None
+                }
+                (Some(value), None) => {
+                    warn(&mut warnings, "profile.overlay.manual_x", value);
+                    None
+                }
+                (None, Some(value)) => {
+                    warn(&mut warnings, "profile.overlay.manual_y", value);
+                    None
+                }
+                (None, None) => None,
+            };
+            let placement = if placement == OverlayPlacement::Manual && manual.is_none() {
+                warnings.push(
+                    "profile.overlay.placement: `manual` needs manual_x and manual_y; using `below`"
+                        .into(),
+                );
+                OverlayPlacement::Below
+            } else {
+                placement
+            };
+            OverlayPosition {
+                placement,
+                gap_px,
+                manual,
+            }
+        });
+        let filter_patterns = raw.pipeline.map_or_else(Vec::new, |pipeline| {
+            crate::filters::sanitize(
+                pipeline.filter_patterns,
+                "profile.pipeline.filter_patterns",
+                &mut warnings,
+            )
+        });
 
         Ok((
             Self {
@@ -180,6 +273,8 @@ impl Profile {
                 advance_mode,
                 text_reveal,
                 static_content_idle: raw.dialogue.static_content_idle,
+                filter_patterns,
+                position,
             },
             warnings,
         ))
@@ -197,6 +292,10 @@ impl Profile {
                 text_reveal: self.text_reveal,
                 static_content_idle: self.static_content_idle,
             },
+            pipeline: (!self.filter_patterns.is_empty()).then(|| ProfilePipelineDoc {
+                filter_patterns: &self.filter_patterns,
+            }),
+            overlay: self.position.map(ProfileOverlayDoc::from),
             setup: self.setup.clone(),
         };
         toml::to_string_pretty(&doc).map_err(|error| ConfigError::Serialize(error.to_string()))
@@ -532,7 +631,37 @@ struct ProfileDoc<'a> {
     general: &'a GeneralConfig,
     region: Region,
     dialogue: ProfileDialogue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pipeline: Option<ProfilePipelineDoc<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlay: Option<ProfileOverlayDoc>,
     setup: SetupConfig,
+}
+
+#[derive(Serialize)]
+struct ProfilePipelineDoc<'a> {
+    filter_patterns: &'a [String],
+}
+
+#[derive(Serialize)]
+struct ProfileOverlayDoc {
+    placement: OverlayPlacement,
+    gap_px: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manual_x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manual_y: Option<i32>,
+}
+
+impl From<OverlayPosition> for ProfileOverlayDoc {
+    fn from(position: OverlayPosition) -> Self {
+        Self {
+            placement: position.placement,
+            gap_px: position.gap_px,
+            manual_x: position.manual.map(|manual| manual.x),
+            manual_y: position.manual.map(|manual| manual.y),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -550,6 +679,8 @@ struct RawProfile {
     general: RawProfileGeneral,
     region: RawProfileRegion,
     dialogue: RawProfileDialogue,
+    pipeline: Option<RawProfilePipeline>,
+    overlay: Option<RawProfileOverlay>,
     setup: RawProfileSetup,
 }
 
@@ -561,7 +692,44 @@ impl Default for RawProfile {
             general: RawProfileGeneral::default(),
             region: RawProfileRegion::default(),
             dialogue: RawProfileDialogue::default(),
+            pipeline: None,
+            overlay: None,
             setup: RawProfileSetup::default(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawProfilePipeline {
+    filter_patterns: Vec<String>,
+}
+
+impl Default for RawProfilePipeline {
+    fn default() -> Self {
+        Self {
+            filter_patterns: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawProfileOverlay {
+    placement: String,
+    gap_px: i32,
+    manual_x: Option<i32>,
+    manual_y: Option<i32>,
+}
+
+impl Default for RawProfileOverlay {
+    fn default() -> Self {
+        let position = OverlayPosition::default();
+        Self {
+            placement: position.placement.as_str().to_owned(),
+            gap_px: position.gap_px,
+            manual_x: None,
+            manual_y: None,
         }
     }
 }
@@ -634,7 +802,9 @@ struct RawProfileSetup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use overglot_core::{SourceLanguage, TextRevealMode};
+    use overglot_core::{
+        ManualPosition, OverlayPlacement, OverlayPosition, SourceLanguage, TextRevealMode,
+    };
 
     #[test]
     fn slugify_is_stable_and_safe() {
@@ -656,14 +826,48 @@ mod tests {
         profile.advance_mode = AdvanceMode::Manual;
         profile.text_reveal = TextRevealMode::Instant;
         profile.static_content_idle = true;
+        profile.filter_patterns = vec![r"(?i)\b[A-Z]{2}\s?\d{4}\b".into()];
+        profile.position = Some(OverlayPosition {
+            placement: OverlayPlacement::Manual,
+            gap_px: 24,
+            manual: Some(ManualPosition { x: 320, y: 640 }),
+        });
         profile.setup.region_confirmed = true;
         let text = profile.to_toml_string().unwrap();
         assert!(text.contains("translation_style = \"neutral\""), "{text}");
         assert!(text.contains("text_reveal = \"instant\""), "{text}");
         assert!(text.contains("static_content_idle = true"), "{text}");
+        assert!(text.contains("[pipeline]"), "{text}");
+        assert!(text.contains("filter_patterns"), "{text}");
+        assert!(text.contains("[overlay]"), "{text}");
+        assert!(text.contains("manual_x = 320"), "{text}");
         let (parsed, warnings) = Profile::parse_str(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(parsed, profile);
+    }
+
+    #[test]
+    fn missing_filter_patterns_default_to_empty() {
+        let text = r#"
+version = 1
+name = "Legacy"
+"#;
+        let (profile, warnings) = Profile::parse_str(text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(profile.filter_patterns.is_empty());
+
+        let (profile, warnings) = Profile::parse_str(
+            r#"
+version = 1
+name = "Elden Ring"
+[pipeline]
+filter_patterns = ["  (?i)LC\\s?\\d{4}  ", "", "(unclosed", "\\bHUD\\b"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(profile.filter_patterns, vec![r"(?i)LC\s?\d{4}", r"\bHUD\b"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("is invalid"), "{warnings:?}");
     }
 
     #[test]
@@ -690,6 +894,46 @@ languages_confirmed = true
         assert_eq!(profile.advance_mode, AdvanceMode::Manual);
         assert_eq!(profile.text_reveal, TextRevealMode::Typewriter);
         assert!(!profile.static_content_idle);
+        assert_eq!(profile.position, None);
+    }
+
+    #[test]
+    fn manual_position_without_coordinates_falls_back_to_below() {
+        let text = r#"
+version = 1
+name = "Legacy"
+[overlay]
+placement = "manual"
+"#;
+        let (profile, warnings) = Profile::parse_str(text).unwrap();
+        assert_eq!(
+            profile.position.map(|position| position.placement),
+            Some(OverlayPlacement::Below)
+        );
+        assert!(
+            warnings.iter().any(|warning| warning.contains("manual")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_profile_manual_coordinates_are_dropped() {
+        let text = r#"
+version = 1
+name = "Legacy"
+[overlay]
+placement = "manual"
+manual_x = -1
+manual_y = 20
+"#;
+        let (profile, warnings) = Profile::parse_str(text).unwrap();
+        let position = profile.position.expect("position block");
+        assert_eq!(position.placement, OverlayPlacement::Below);
+        assert_eq!(position.manual, None);
+        assert!(
+            warnings.iter().any(|warning| warning.contains("manual")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

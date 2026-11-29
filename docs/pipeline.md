@@ -64,6 +64,23 @@ change, source end, and shutdown. A new line or a different current line does
 not bump it. Late results are matched against `seq`/`revision`, not against the
 global generation alone.
 
+Before the line-level actions below, the pipeline applies the active profile's
+custom OCR filters. `pipeline.filter_patterns` is a list of Rust regular
+expressions (up to 64, each up to 512 characters); the global `[pipeline]` value
+is only the default for new profiles. The text is trimmed, every expression is
+matched against the original text, and the union of all non-empty matches is
+removed. Remaining whitespace is collapsed. The order of expressions does not
+change the result. If the filtered text is empty, the recognition is treated as
+absent source: it creates no line or slot, requests no translation, reports the
+skip reason `filtered`, and starts the normal history linger. Expressions that
+do not compile are skipped with a warning, so the remaining expressions keep
+working. Matching is case-sensitive unless the expression uses `(?i)`.
+
+Removed fragments are logged at debug level as
+`custom OCR filter removed a fragment` with the pattern and matched text. The
+diagnostics counters are `filter_fragments_removed` (removed fragments) and
+`filtered_text_ignored` (recognitions emptied by the filters).
+
 Actions on OCR text:
 
 1. **Minimum length**: text shorter than `pipeline.min_text_chars` (default 15,
@@ -298,12 +315,13 @@ not block others.
   `last_fuzzy_similarity`, `late_results`, `no_text`,
   `context_echo_dropped`;
 - `lines_recognized`, `transient_lines_dropped`, `duplicate_lines_suppressed`,
-  `short_text_ignored`, `truncated_variants_suppressed`, `lines_translated`,
+  `short_text_ignored`, `truncated_variants_suppressed`,
+  `filter_fragments_removed`, `filtered_text_ignored`, `lines_translated`,
   `lines_displayed`;
 - `display_queue_depth`, `display_wait_ms`, `display_drops`;
 - `translation_in_flight`, `translation_queued`, `requests_cancelled`;
 - `last_skip_reason` (`paused`, `unchanged`, `ocr-busy`, `provisional`,
-  `duplicate`, `short`, `truncated`, `idle-lock`);
+  `duplicate`, `short`, `truncated`, `filtered`, `idle-lock`);
 - `idle_lock_enters`, `idle_lock_exits`, `idle_time_ms`, `idle_lock_active`,
   `cadence_transitions`, `fast_bursts`.
 
@@ -349,6 +367,9 @@ settings changes also reset the ladder.
 - transient provisional lines discarded on `NoText` or replacement;
 - minimum recognized-text filtering, threshold 0, growth reaching the
   threshold, and existing lines protected from short fragments;
+- custom filter fragment removal, order-independent unions, empty results,
+  invalid expressions, live filter changes, Japanese text, and the new
+  diagnostics counters;
 - typewriter growth before confirmation;
 - short-but-different lines vs OCR jitter vs growth;
 - truncated OCR suffix suppression and repeated truncated variants;

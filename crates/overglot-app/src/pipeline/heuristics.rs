@@ -1,7 +1,11 @@
 //! Pure text heuristics used by the pipeline state machine: growth and jitter
-//! detection, duplicate collapse, truncation, and similarity helpers.
+//! detection, duplicate collapse, truncation, similarity, and custom filter
+//! removal helpers.
+
+use std::ops::Range;
 
 use overglot_core::{PanelEntry, PlaceholderMode};
+use regex::Regex;
 
 use super::state::Line;
 
@@ -139,6 +143,50 @@ fn echo_key(text: &str) -> String {
     collapse_whitespace(trimmed)
 }
 
+/// Removes the union of all custom filter matches from `text` and returns the
+/// remaining text with normalized whitespace plus the number of removed
+/// fragments. Every expression is matched against the original text, so the
+/// order of the filter list does not matter. Empty matches are ignored.
+pub(super) fn remove_custom_filter_matches(text: &str, filters: &[Regex]) -> (String, usize) {
+    if filters.is_empty() {
+        return (text.to_owned(), 0);
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for filter in filters {
+        for matched in filter.find_iter(text) {
+            if matched.start() == matched.end() {
+                continue;
+            }
+            tracing::debug!(
+                pattern = filter.as_str(),
+                matched = matched.as_str(),
+                "custom OCR filter removed a fragment"
+            );
+            ranges.push(matched.start()..matched.end());
+        }
+    }
+    if ranges.is_empty() {
+        return (text.to_owned(), 0);
+    }
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    let mut remaining = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for range in &merged {
+        remaining.push_str(&text[cursor..range.start]);
+        cursor = range.end;
+    }
+    remaining.push_str(&text[cursor..]);
+    let normalized = remaining.split_whitespace().collect::<Vec<_>>().join(" ");
+    (normalized, merged.len())
+}
+
 pub(super) fn is_truncation(previous: &str, current: &str) -> bool {
     let previous = collapse_whitespace(previous);
     let current = collapse_whitespace(current);
@@ -210,6 +258,47 @@ pub(super) fn text_similarity(left: &str, right: &str) -> f32 {
     1.0 - previous[right.len()] as f32 / max as f32
 }
 
+/// Rejects OCR text that cannot be a subtitle: HUD counters, minimap labels
+/// and license plates that enter the configured region between dialogue
+/// lines. Translating such strings makes the model invent dialogue (and the
+/// cached invention reappears every time the same plate is OCR'd again).
+pub(super) fn looks_like_dialogue(text: &str) -> bool {
+    let letters = text
+        .chars()
+        .filter(|character| character.is_alphabetic())
+        .count();
+    if letters == 0 {
+        return false;
+    }
+    // Non-ASCII scripts (CJK, Cyrillic) do not use letter case the way the
+    // HUD heuristics below assume, and short CJK subtitles have no spaces.
+    let ascii_only = text
+        .chars()
+        .all(|character| character.is_ascii() || character.is_whitespace());
+    if !ascii_only {
+        return true;
+    }
+    let has_lowercase = text.chars().any(|character| character.is_ascii_lowercase());
+    if has_lowercase {
+        return true;
+    }
+    let has_whitespace = text.chars().any(char::is_whitespace);
+    let has_digit = text.chars().any(|character| character.is_ascii_digit());
+    let has_hud_separator = text
+        .chars()
+        .any(|character| !character.is_ascii_alphanumeric() && !character.is_whitespace());
+    // All-caps strings without spaces are HUD labels or plates: LC5241,
+    // S50007/805, S-M. Single letters (N, S, M) are minimap labels.
+    if !has_whitespace && (has_digit || has_hud_separator || letters <= 2) {
+        return false;
+    }
+    // A plate split by OCR whitespace ("LC 5241") still has too few letters.
+    if has_digit && letters <= 4 {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +346,98 @@ mod tests {
         let collapsed = collapse_adjacent_duplicate_entries(entries, PlaceholderMode::Dots);
         assert_eq!(collapsed.len(), 1);
         assert_eq!(collapsed[0].kind(), overglot_core::PanelEntryKind::Current);
+    }
+
+    #[test]
+    fn hud_and_license_plate_text_is_not_dialogue() {
+        for text in [
+            "LC5241",
+            "LC0374",
+            "S-M",
+            "N",
+            "S50007/805",
+            "296-30",
+            "01:03",
+            "1234",
+            "LC 5241",
+        ] {
+            assert!(!looks_like_dialogue(text), "{text} must be rejected");
+        }
+    }
+
+    fn custom_filters(patterns: &[&str]) -> Vec<Regex> {
+        patterns
+            .iter()
+            .map(|pattern| Regex::new(pattern).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn custom_filter_removes_a_plate_inside_dialogue() {
+        let filters = custom_filters(&[r"(?i)\b[A-Z]{2}\s?\d{4}\b"]);
+        let (text, removed) = remove_custom_filter_matches("GET IN THE CAR LC 5241", &filters);
+
+        assert_eq!(text, "GET IN THE CAR");
+        assert_eq!(removed, 1);
+    }
+
+    #[test]
+    fn custom_filter_union_is_independent_of_pattern_order() {
+        let left = custom_filters(&[r"(?i)\b[A-Z]{2}\s?\d{4}\b", r"\bHUD\b"]);
+        let right = custom_filters(&[r"\bHUD\b", r"(?i)\b[A-Z]{2}\s?\d{4}\b"]);
+
+        let (left_text, left_removed) =
+            remove_custom_filter_matches("GET IN THE CAR LC 5241 HUD", &left);
+        let (right_text, right_removed) =
+            remove_custom_filter_matches("GET IN THE CAR LC 5241 HUD", &right);
+
+        assert_eq!(left_text, "GET IN THE CAR");
+        assert_eq!(right_text, left_text);
+        assert_eq!(left_removed, 2);
+        assert_eq!(right_removed, left_removed);
+    }
+
+    #[test]
+    fn custom_filter_without_matches_leaves_text_unchanged() {
+        let filters = custom_filters(&[r"\bHUD\b"]);
+        let (text, removed) = remove_custom_filter_matches("Ready?", &filters);
+
+        assert_eq!(text, "Ready?");
+        assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn custom_filter_handles_japanese_text() {
+        let filters = custom_filters(&[r"(?i)LC\s?\d{4}"]);
+        let (text, removed) = remove_custom_filter_matches("こんにちはLC 5241元気ですか", &filters);
+
+        assert_eq!(text, "こんにちは元気ですか");
+        assert_eq!(removed, 1);
+    }
+
+    #[test]
+    fn custom_filter_ignores_empty_matches() {
+        let filters = custom_filters(&["^"]);
+        let (text, removed) = remove_custom_filter_matches("Ready?", &filters);
+
+        assert_eq!(text, "Ready?");
+        assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn real_subtitles_are_dialogue() {
+        for text in [
+            "Ready?",
+            "Ну, что, парень, ты готов к этой игре?",
+            "Collect six hookers and take them to the picket line.",
+            "GET OUT OF HERE!",
+            "STOP",
+            "FBI",
+            "Agent 47 is here.",
+            "彼はここにいる",
+            "Я здесь.",
+        ] {
+            assert!(looks_like_dialogue(text), "{text} must be accepted");
+        }
     }
 }

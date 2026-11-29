@@ -8,6 +8,7 @@ mod config;
 pub mod control;
 mod controller;
 pub mod credentials;
+pub mod filters;
 pub mod paths;
 mod profile;
 pub mod setup;

@@ -27,3 +27,4 @@ overglot-translation = { path = "crates/overglot-translation" }
 overglot-bergamot = { path = "crates/overglot-bergamot" }
 overglot-overlay = { path = "crates/overglot-overlay" }
 overglot-settings = { path = "crates/overglot-settings" }
+regex = "1"
