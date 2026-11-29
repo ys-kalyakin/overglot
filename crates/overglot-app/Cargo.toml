@@ -21,6 +21,7 @@ overglot-ocr.workspace = true
 overglot-translation.workspace = true
 overglot-overlay.workspace = true
 overglot-settings.workspace = true
+overglot-i18n.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 ksni = { version = "0.3.7", features = ["blocking"] }
 regex.workspace = true

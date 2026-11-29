@@ -34,8 +34,9 @@ complete.
 
 The settings window has a left navigation rail:
 
-- **Overview** — runtime status, active profile, setup progress, current
-  monitor/region and languages, quick actions, and configuration warnings.
+- **Overview** — runtime status, active profile, setup progress, the global
+  interface-language selector, current monitor/region and languages, quick
+  actions, and configuration warnings.
 - **Profiles** — active profile, the full profile list, create, duplicate,
   rename, delete, select, and the stable slug used by launch options.
 - **Overlay** — live appearance preview, presets, position, text, panel,
@@ -62,6 +63,33 @@ trackpad, or Page Up / Page Down. No column is reserved for a bar, so
 right-aligned numeric readouts stay fully visible. The pages keep the enlarged
 base type scale at every supported window size.
 
+## Interface language
+
+The **Язык интерфейса / Interface language** selector is on the Overview page,
+below the setup card:
+
+- **Системный / System** (default) follows `LC_ALL`, then `LC_MESSAGES`, then
+  `LANG`. Russian and English locales are recognized; an unset, `C`/`POSIX`, or
+  unsupported locale falls back to Russian.
+- **Русский / Russian** and **Английский / English** select a catalog
+  explicitly.
+
+The setting is global, not part of a game profile, and does not affect the
+source/target translation languages, translation style, or cache. A change
+updates the open settings window immediately; the running tray receives it
+through the normal settings-changed path without a restart. The title bar,
+navigation, pages, tray menu and tooltip, setup checklist, download feedback,
+status labels, and user-facing errors switch together.
+
+Technical logs, raw provider/OCR/Bergamot error details, and command-line
+output stay in their existing technical form. A localized label may precede a
+raw detail, but the detail itself is preserved for bug reports.
+
+The setting is stored as `[ui].language` in the global config (see
+[Config file](#config-file)). To roll back to an older build, stop Overglot,
+remove the `[ui]` table from `config.toml`, and restart; profiles and caches are
+not affected.
+
 ## Config file
 
 The global config lives at `$XDG_CONFIG_HOME/overglot/config.toml`, or
@@ -71,7 +99,22 @@ portal restore token. Game profiles live next to it in
 `$XDG_CONFIG_HOME/overglot/profiles/<slug>.toml`; that directory is mode
 `0700` and each profile file is `0600`.
 
-The global file has `version = 2` and `active_profile = "<slug>"`. It keeps
+The global file has `version = 2` and `active_profile = "<slug>"`. The
+machine-wide interface language lives in `[ui]` and is never written to a game
+profile:
+
+```toml
+[ui]
+language = "system" # system | ru | en
+```
+
+`system` follows `LC_ALL`, then `LC_MESSAGES`, then `LANG` and falls back to
+Russian when the locale is unset, unsupported, or `C`/`POSIX`. The stored value
+stays `system`, so a later desktop-locale change applies on the next start.
+The section is additive: older configurations load it as `system`, and no
+configuration version bump or profile migration is required.
+
+The global file also keeps
 `[general]`, `[region]`, `[dialogue].advance_mode`,
 `[dialogue].text_reveal`, and the `[overlay]` placement/gap as defaults for
 newly created profiles; `[setup]` is retained for the default-profile

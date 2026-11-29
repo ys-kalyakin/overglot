@@ -14,6 +14,7 @@ use overglot_core::{
     CaptureBackend, CaptureInfo, FrameSource, OverlayBackend, OverlayHandle, PanelContent,
     RedactionRegistry,
 };
+use overglot_i18n::{Language, resolve};
 use overglot_ocr::models::{ModelManager, ModelManifest, default_models_root};
 use overglot_overlay::backend::LayerShellOverlayBackend;
 use overglot_settings::{
@@ -50,6 +51,7 @@ pub struct Runtime {
     commands: Sender<RuntimeCommand>,
     command_rx: Receiver<RuntimeCommand>,
     controller: SettingsController,
+    language: Language,
     redactions: RedactionRegistry,
     manager: Option<ModelManager>,
     bergamot_models: overglot_bergamot::BergamotModels,
@@ -136,6 +138,7 @@ impl Runtime {
         let models_ready = manager
             .as_ref()
             .is_some_and(|manager| manager.verify().is_ok());
+        let language = resolve(controller.config().ui.language);
         let capture_granted = Arc::new(AtomicBool::new(
             controller.config().capture.restore_token.is_some(),
         ));
@@ -163,6 +166,7 @@ impl Runtime {
             commands,
             command_rx,
             controller,
+            language,
             redactions,
             manager,
             bergamot_models: overglot_bergamot::BergamotModels::with_default_registry(
@@ -594,6 +598,10 @@ impl Runtime {
         let old = self.controller.config().clone();
         self.controller.reload();
         let new = self.controller.config().clone();
+        self.language = resolve(new.ui.language);
+        if let Some(tray) = &self.tray {
+            tray.set_language(self.language);
+        }
         if let Some(credential) = resolve_credential(new.translation.openai.api_key.as_ref()) {
             self.redactions.add_secret(credential.secret());
         }
@@ -772,7 +780,7 @@ impl Runtime {
                 "pipeline diagnostics"
             );
         }
-        let text = self.status.label();
+        let text = self.status.code();
         *self
             .status_text
             .lock()
@@ -789,6 +797,7 @@ impl Runtime {
         let (tray_tx, tray_rx) = mpsc::channel();
         match TrayHandle::spawn(tray_tx) {
             Ok(tray) => {
+                tray.set_language(self.language);
                 self.tray = Some(tray);
                 self.refresh_tray_profiles();
                 let commands = self.commands.clone();
@@ -882,11 +891,13 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use overglot_core::{Region, TextRevealMode, TranslationStyle};
+    use overglot_i18n::Language;
     use overglot_settings::{
         CaptureReply, ControlCommand, ControlReply, DEFAULT_PROFILE_SLUG, SettingsController,
     };
 
     use crate::runtime::test_support::{set_capture, test_runtime};
+    use crate::tray::TrayStatus;
 
     #[test]
     fn applying_a_profile_switches_the_active_profile_and_reports_errors() {
@@ -973,16 +984,52 @@ mod tests {
     fn resume_clears_a_paused_status_when_the_pipeline_is_not_running() {
         let (mut runtime, _shown, _hides) = test_runtime();
         runtime.pause();
-        assert_eq!(runtime.status.label(), "Paused");
+        assert_eq!(runtime.status.label(runtime.language), "Пауза");
 
         runtime.resume();
 
         assert!(!runtime.paused.load(std::sync::atomic::Ordering::SeqCst));
         assert_ne!(
-            runtime.status.label(),
-            "Paused",
-            "the settings UI derives the paused button from this status"
+            runtime.status.code(),
+            "paused",
+            "the settings UI derives the paused button from this code"
         );
+    }
+
+    #[test]
+    fn settings_changed_resolves_the_interface_language() {
+        use overglot_settings::UiLanguage;
+
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert_eq!(runtime.language, Language::Russian);
+
+        let path = runtime.controller.path().to_path_buf();
+        let mut external = SettingsController::load(&path);
+        external
+            .update(|config| config.ui.language = UiLanguage::English)
+            .unwrap();
+
+        runtime.on_settings_changed();
+        assert_eq!(runtime.language, Language::English);
+    }
+
+    #[test]
+    fn language_changes_keep_the_stable_status_code() {
+        use overglot_settings::UiLanguage;
+
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.status = TrayStatus::Capturing;
+        let code = runtime.status.code();
+
+        runtime
+            .controller
+            .update(|config| config.ui.language = UiLanguage::English)
+            .unwrap();
+        runtime.on_settings_changed();
+
+        assert_eq!(runtime.language, Language::English);
+        assert_eq!(runtime.status.code(), code);
+        assert_eq!(runtime.status.label(runtime.language), "Capturing");
     }
 
     #[test]

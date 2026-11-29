@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use overglot_bergamot::{BergamotModelError, BergamotModels, PackageStatus};
+use overglot_i18n::{Key, Language};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BergamotUiState {
@@ -54,14 +55,20 @@ impl BergamotUiState {
         }
     }
 
-    pub fn label(&self) -> String {
+    pub fn label(&self, language: Language) -> String {
         match self {
-            Self::Unknown => "Проверка моделей Bergamot…".into(),
-            Self::Unavailable { pair } => format!("Для пары {pair} пакет модели не опубликован"),
-            Self::Missing { pair } => format!("Пакет модели для пары {pair} не установлен"),
-            Self::Partial { pair } => format!("Пакет {pair} загружен не полностью"),
-            Self::Corrupt { pair, file } => format!("Файл пакета {pair} повреждён: {file}"),
-            Self::Ready { pair } => format!("Модель Bergamot для {pair} готова"),
+            Self::Unknown => Key::BergamotUnknown.text(language).to_owned(),
+            Self::Unavailable { pair } => {
+                Key::BergamotModelUnavailable.format(language, &[("pair", pair)])
+            }
+            Self::Missing { pair } => Key::BergamotModelMissing.format(language, &[("pair", pair)]),
+            Self::Partial { pair } => Key::BergamotModelPartial.format(language, &[("pair", pair)]),
+            Self::Corrupt { pair, file } => {
+                Key::BergamotModelCorrupt.format(language, &[("pair", pair), ("file", file)])
+            }
+            Self::Ready { pair } => {
+                Key::BergamotModelReadyForPair.format(language, &[("pair", pair)])
+            }
             Self::Downloading {
                 pair,
                 file,
@@ -72,10 +79,20 @@ impl BergamotUiState {
                     .filter(|total| *total > 0)
                     .map(|total| format!(" ({}%)", done.saturating_mul(100) / total))
                     .unwrap_or_default();
-                format!("Загрузка {pair}: {file}{percent}")
+                let file = if file == "preparing" {
+                    Key::BergamotPreparing.text(language)
+                } else {
+                    file
+                };
+                Key::BergamotModelDownloading.format(
+                    language,
+                    &[("pair", pair), ("file", file), ("percent", &percent)],
+                )
             }
-            Self::Removing { pair } => format!("Удаление пакета {pair}…"),
-            Self::Error(error) => format!("Ошибка моделей Bergamot: {error}"),
+            Self::Removing { pair } => {
+                Key::BergamotModelRemoving.format(language, &[("pair", pair)])
+            }
+            Self::Error(error) => Key::BergamotModelError.format(language, &[("error", error)]),
         }
     }
 
@@ -253,12 +270,14 @@ impl BergamotPlanRow {
         self.status == PackageStatus::Ready
     }
 
-    pub fn status_label(&self) -> String {
+    pub fn status_label(&self, language: Language) -> String {
         match &self.status {
-            PackageStatus::Ready => "готов".into(),
-            PackageStatus::Missing => "не установлен".into(),
-            PackageStatus::Partial => "установлен не полностью".into(),
-            PackageStatus::Corrupt { file } => format!("повреждён: {file}"),
+            PackageStatus::Ready => Key::BergamotPackageReady.text(language).to_owned(),
+            PackageStatus::Missing => Key::BergamotPackageMissing.text(language).to_owned(),
+            PackageStatus::Partial => Key::BergamotPackagePartial.text(language).to_owned(),
+            PackageStatus::Corrupt { file } => {
+                Key::BergamotPackageCorrupt.format(language, &[("file", file)])
+            }
         }
     }
 }
@@ -296,20 +315,22 @@ pub enum EngineUiState {
 }
 
 impl EngineUiState {
-    pub fn label(&self) -> String {
+    pub fn label(&self, language: Language) -> String {
         match self {
-            Self::Unknown => "Проверка движка Bergamot…".into(),
-            Self::Missing => "Движок Bergamot не установлен: доступен для скачивания".into(),
-            Self::Manual => "Движок Bergamot не установлен: готового артефакта нет".into(),
-            Self::Installed { path } => format!("Движок Bergamot установлен: {path}"),
+            Self::Unknown => Key::BergamotEngineUnknown.text(language).to_owned(),
+            Self::Missing => Key::BergamotEngineMissing.text(language).to_owned(),
+            Self::Manual => Key::BergamotEngineManual.text(language).to_owned(),
+            Self::Installed { path } => {
+                Key::BergamotEngineInstalledAt.format(language, &[("path", path)])
+            }
             Self::Downloading { done, total } => {
                 let percent = total
                     .filter(|total| *total > 0)
                     .map(|total| format!(" ({}%)", done.saturating_mul(100) / total))
                     .unwrap_or_default();
-                format!("Загрузка движка Bergamot…{percent}")
+                Key::BergamotEngineDownloading.format(language, &[("percent", &percent)])
             }
-            Self::Error(error) => format!("Ошибка движка Bergamot: {error}"),
+            Self::Error(error) => Key::BergamotEngineError.format(language, &[("error", error)]),
         }
     }
 
@@ -492,7 +513,16 @@ mod tests {
                 pair: "ja-ru".into()
             }
         );
-        assert!(ui.state().label().contains("не опубликован"));
+        assert!(
+            ui.state()
+                .label(Language::Russian)
+                .contains("не опубликован")
+        );
+        assert!(
+            ui.state()
+                .label(Language::English)
+                .contains("No model package")
+        );
     }
 
     #[test]
@@ -538,8 +568,17 @@ mod tests {
                 pair: "ja-ru".into()
             }
         );
-        assert!(ui.state().label().contains("ja-ru"));
-        assert!(ui.state().label().contains("не установлен"));
+        assert!(ui.state().label(Language::Russian).contains("ja-ru"));
+        assert!(
+            ui.state()
+                .label(Language::Russian)
+                .contains("не установлен")
+        );
+        assert!(
+            ui.state()
+                .label(Language::English)
+                .contains("not installed")
+        );
 
         ui.refresh("ja-ru", &PackageStatus::Ready);
         assert_eq!(

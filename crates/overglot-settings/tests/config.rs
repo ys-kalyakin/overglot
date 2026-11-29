@@ -5,7 +5,7 @@ use overglot_core::{
     TranslationStyle,
 };
 use overglot_settings::{
-    CaptureBackendKind, Config, OcrEngineKind, OverlayBackendKind, ProviderPreset,
+    CaptureBackendKind, Config, OcrEngineKind, OverlayBackendKind, ProviderPreset, UiLanguage,
 };
 
 #[test]
@@ -63,6 +63,51 @@ fn defaults_match_the_design() {
     assert!(config.translation.openai.api_key_required);
     assert_eq!(config.translation.openai.extra_body, None);
     assert_eq!(config.translation.openai.api_key, None);
+    assert_eq!(config.ui.language, UiLanguage::System);
+}
+
+#[test]
+fn interface_language_is_optional_and_uses_system_by_default() {
+    let (config, warnings) = Config::parse_str("[capture]\nfps = 6\n").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.ui.language, UiLanguage::System);
+
+    for (token, expected) in [
+        ("system", UiLanguage::System),
+        ("ru", UiLanguage::Russian),
+        ("en", UiLanguage::English),
+    ] {
+        let (config, warnings) =
+            Config::parse_str(&format!("[ui]\nlanguage = \"{token}\"\n")).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(config.ui.language, expected);
+    }
+}
+
+#[test]
+fn interface_language_round_trips_through_toml() {
+    for language in UiLanguage::ALL {
+        let mut config = Config::default();
+        config.ui.language = language;
+        let text = config.to_toml_string().unwrap();
+        assert!(text.contains("[ui]"), "{text}");
+        assert!(text.contains(&format!("language = \"{}\"", language.as_str())));
+        let (parsed, warnings) = Config::parse_str(&text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(parsed.ui.language, language);
+    }
+}
+
+#[test]
+fn invalid_interface_language_warns_and_falls_back_to_system() {
+    let (config, warnings) = Config::parse_str("[ui]\nlanguage = \"de\"\n").unwrap();
+    assert_eq!(config.ui.language, UiLanguage::System);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("ui.language")),
+        "{warnings:?}"
+    );
 }
 
 #[test]

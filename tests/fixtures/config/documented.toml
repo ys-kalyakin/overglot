@@ -1,6 +1,9 @@
 version = 2
 active_profile = "default"
 
+[ui]
+language = "system"
+
 [general]
 source_language = "auto"
 target_language = "ru"

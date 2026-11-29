@@ -81,6 +81,7 @@ pub fn request(
     style: OverlayStyle,
     position: OverlayPosition,
     panel: PanelContent,
+    language: overglot_i18n::Language,
 ) -> Result<PositionRequest, PositionerError> {
-    PositionRequest::new(output, region, style, position, panel)
+    Ok(PositionRequest::new(output, region, style, position, panel)?.with_language(language))
 }

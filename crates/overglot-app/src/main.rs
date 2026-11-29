@@ -20,6 +20,7 @@ use overglot_app::{
     region_picker::{new_picker_state, picker_request},
     runtime::{Runtime, control_socket_path},
     settings_ui::{CommandSink, SettingsHandles, run_settings},
+    tray::TrayStatus,
 };
 use overglot_capture::{crop::crop_region, mapping::calibrate, portal::PortalBackend};
 use overglot_core::{CaptureBackend, CaptureRequest, Frame, RedactionRegistry};
@@ -457,8 +458,10 @@ fn spawn_status_poller(
             loop {
                 let (is_paused, status) = match ControlClient::send(&socket, ControlCommand::Status)
                 {
-                    Ok(ControlReply::Status(status)) => (status == "Paused", status),
-                    Ok(_) | Err(_) => (false, "overglot не запущен".into()),
+                    Ok(ControlReply::Status(status)) => {
+                        (TrayStatus::from_code(&status).is_paused(), status)
+                    }
+                    Ok(_) | Err(_) => (false, TrayStatus::RuntimeUnavailable.code()),
                 };
                 paused.store(is_paused, Ordering::SeqCst);
                 *runtime_status
@@ -584,6 +587,7 @@ fn pick_region_command() -> Result<(), Box<dyn Error>> {
         None,
         None,
         config.region,
+        overglot_i18n::resolve(config.ui.language),
     )?;
     match PickerSession::start(request)?.wait()? {
         PickerOutcome::Confirmed(region) => {

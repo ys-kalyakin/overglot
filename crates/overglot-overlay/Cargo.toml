@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 overglot-core.workspace = true
+overglot-i18n.workspace = true
 bytemuck = "1"
 cosmic-text = "0.19"
 tiny-skia = "0.12"

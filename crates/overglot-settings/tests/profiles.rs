@@ -3,6 +3,7 @@ use std::fs;
 use overglot_core::{AdvanceMode, Region, SourceLanguage, TranslationStyle};
 use overglot_settings::{
     ConfigError, DEFAULT_PROFILE_SLUG, Profile, ProfileStore, SettingsController, SettingsDraft,
+    UiLanguage,
 };
 
 fn controller() -> (tempfile::TempDir, SettingsController) {
@@ -94,6 +95,32 @@ fn update_splits_profile_and_global_fields() {
     assert!(global_text.contains("target_language = \"ru\""));
     assert!(global_text.contains("translation_style = \"neutral\""));
     assert!(!global_text.contains("game-specific"));
+}
+
+#[test]
+fn interface_language_is_global_and_never_written_to_a_profile() {
+    let (_dir, mut controller) = controller();
+    controller
+        .update(|config| config.ui.language = UiLanguage::English)
+        .unwrap();
+
+    let profile_text = fs::read_to_string(controller.profiles_dir().join("default.toml")).unwrap();
+    let global_text = fs::read_to_string(controller.path()).unwrap();
+    assert!(
+        global_text.contains("[ui]") && global_text.contains("language = \"en\""),
+        "{global_text}"
+    );
+    assert!(!profile_text.contains("[ui]"), "{profile_text}");
+    assert_eq!(controller.config().ui.language, UiLanguage::English);
+
+    let reloaded = SettingsController::load(controller.path());
+    assert_eq!(reloaded.config().ui.language, UiLanguage::English);
+
+    controller.create_profile("Second").unwrap();
+    assert_eq!(controller.config().ui.language, UiLanguage::English);
+    let second = fs::read_to_string(controller.profiles_dir().join("second.toml")).unwrap();
+    assert!(!second.contains("[ui]"), "{second}");
+    assert_eq!(controller.config().ui.language, UiLanguage::English);
 }
 
 #[test]

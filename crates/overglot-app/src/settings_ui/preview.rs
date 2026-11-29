@@ -8,6 +8,7 @@ use overglot_core::{
     OutputInfo, OverlayError, OverlayPosition, OverlayStyle, PanelContent, PanelEntry,
     PanelEntryKind, PixelRect,
 };
+use overglot_i18n::{Key, Language};
 use overglot_overlay::layout::{RenderedOverlay, TextRenderer};
 use overglot_overlay::placement;
 
@@ -86,6 +87,7 @@ impl OverlayPreview {
         style: &OverlayStyle,
         position: &OverlayPosition,
         output: &OutputInfo,
+        language: Language,
     ) {
         let width = ui.available_width().max(240.0);
         let height = (width * 0.58).clamp(220.0, 420.0);
@@ -101,7 +103,7 @@ impl OverlayPreview {
             Ok(region) => region,
             Err(error) => {
                 self.error = Some(error.to_string());
-                self.draw_error(&painter, canvas);
+                self.draw_error(&painter, canvas, language);
                 return;
             }
         };
@@ -110,7 +112,7 @@ impl OverlayPreview {
                 Ok(layout) => layout,
                 Err(error) => {
                     self.error = Some(error.to_string());
-                    self.draw_error(&painter, canvas);
+                    self.draw_error(&painter, canvas, language);
                     return;
                 }
             };
@@ -119,21 +121,21 @@ impl OverlayPreview {
                 Ok(anchor) => anchor,
                 Err(error) => {
                     self.error = Some(error.to_string());
-                    self.draw_error(&painter, canvas);
-                    self.caption = Some(caption(output, 1.0));
+                    self.draw_error(&painter, canvas, language);
+                    self.caption = Some(caption(output, 1.0, language));
                     return;
                 }
             };
 
         self.ensure_texture(ui.ctx(), style, output);
         let Some(texture) = &self.texture else {
-            self.draw_error(&painter, canvas);
+            self.draw_error(&painter, canvas, language);
             return;
         };
         let rendered = match self.rendered_size() {
             Some(size) => size,
             None => {
-                self.draw_error(&painter, canvas);
+                self.draw_error(&painter, canvas, language);
                 return;
             }
         };
@@ -143,8 +145,8 @@ impl OverlayPreview {
             Ok(panel) => panel,
             Err(error) => {
                 self.error = Some(error.to_string());
-                self.draw_error(&painter, canvas);
-                self.caption = Some(caption(output, 1.0));
+                self.draw_error(&painter, canvas, language);
+                self.caption = Some(caption(output, 1.0, language));
                 return;
             }
         };
@@ -181,7 +183,7 @@ impl OverlayPreview {
         painter.text(
             region_screen.left_top() + vec2(2.0, -3.0),
             Align2::LEFT_BOTTOM,
-            "Регион субтитров",
+            Key::OverlayPreviewRegion.text(language),
             FontId::proportional(11.0),
             theme::ACCENT,
         );
@@ -200,9 +202,9 @@ impl OverlayPreview {
             StrokeKind::Inside,
         );
 
-        let mut caption = caption(output, scale);
+        let mut caption = caption(output, scale, language);
         if manual_clamped {
-            caption.push_str(" · позиция ограничена");
+            caption.push_str(Key::OverlayPreviewClamped.text(language));
         }
         self.caption = Some(caption);
         self.error = None;
@@ -246,8 +248,11 @@ impl OverlayPreview {
         );
     }
 
-    fn draw_error(&self, painter: &egui::Painter, canvas: Rect) {
-        let text = self.error.as_deref().unwrap_or("Предпросмотр недоступен");
+    fn draw_error(&self, painter: &egui::Painter, canvas: Rect, language: Language) {
+        let text = self
+            .error
+            .as_deref()
+            .unwrap_or(Key::OverlayPreviewUnavailable.text(language));
         painter.text(
             canvas.center(),
             Align2::CENTER_CENTER,
@@ -292,12 +297,13 @@ impl OverlayPreview {
     }
 }
 
-fn caption(output: &OutputInfo, scale: f32) -> String {
-    format!(
-        "Фрагмент {}x{} · {:.0}%",
-        output.logical_width(),
-        output.logical_height(),
-        scale * 100.0
+fn caption(output: &OutputInfo, scale: f32, language: Language) -> String {
+    let width = output.logical_width().to_string();
+    let height = output.logical_height().to_string();
+    let scale = format!("{:.0}", scale * 100.0);
+    Key::OverlayPreviewFragment.format(
+        language,
+        &[("width", &width), ("height", &height), ("scale", &scale)],
     )
 }
 

@@ -7,12 +7,10 @@ use overglot_core::{
     AdvanceMode, OutputInfo, OverlayPlacement, OverlayPosition, PlaceholderMode, Rgba,
     TextRevealMode,
 };
+use overglot_i18n::{Key, Language};
 
 use super::presets::{self, OverlayGroup, OverlayPreset};
 use super::{SettingsApp, theme};
-
-const HISTORY_SLOTS_LABEL: &str = "Предыдущих реплик";
-const HISTORY_LINES_LABEL: &str = "Строк в реплике";
 
 impl SettingsApp {
     pub(super) fn overlay_page(&mut self, ui: &mut egui::Ui) {
@@ -71,14 +69,26 @@ impl SettingsApp {
             ui.horizontal(|ui| {
                 theme::section_title(
                     ui,
-                    "Предпросмотр",
-                    Some("Панель рисуется тем же кодом, что и настоящий оверлей."),
+                    Key::OverlayPreviewTitle.text(self.language),
+                    Some(Key::OverlayPreviewHelp.text(self.language)),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.checkbox(&mut show_pending, "Ожидание").changed() {
+                    if ui
+                        .checkbox(
+                            &mut show_pending,
+                            Key::OverlayPreviewPending.text(self.language),
+                        )
+                        .changed()
+                    {
                         self.preview.state_mut().show_pending = show_pending;
                     }
-                    if ui.checkbox(&mut show_history, "История").changed() {
+                    if ui
+                        .checkbox(
+                            &mut show_history,
+                            Key::OverlayPreviewHistory.text(self.language),
+                        )
+                        .changed()
+                    {
                         self.preview.state_mut().show_history = show_history;
                     }
                 });
@@ -87,14 +97,27 @@ impl SettingsApp {
                 ui,
                 &mut placement,
                 &[
-                    (OverlayPlacement::Below, "Снизу"),
-                    (OverlayPlacement::Above, "Сверху"),
-                    (OverlayPlacement::Overlay, "Поверх"),
-                    (OverlayPlacement::Manual, "Вручную"),
+                    (
+                        OverlayPlacement::Below,
+                        Key::PlacementBelow.text(self.language),
+                    ),
+                    (
+                        OverlayPlacement::Above,
+                        Key::PlacementAbove.text(self.language),
+                    ),
+                    (
+                        OverlayPlacement::Overlay,
+                        Key::PlacementOverlay.text(self.language),
+                    ),
+                    (
+                        OverlayPlacement::Manual,
+                        Key::PlacementManual.text(self.language),
+                    ),
                 ],
             ) {
                 if placement == OverlayPlacement::Manual && !has_manual {
-                    self.positioner_message = Some("Сначала разместите панель на экране".into());
+                    self.positioner_message =
+                        Some(Key::OverlayPreviewPlaceFirst.text(self.language).to_owned());
                 } else {
                     self.draft
                         .edit(|config| config.overlay.position.placement = placement);
@@ -104,17 +127,15 @@ impl SettingsApp {
             let style = self.draft.config().overlay.style.clone();
             let position = self.draft.config().overlay.position;
             let output = self.preview_output();
-            self.preview.show_canvas(ui, &style, &position, &output);
+            self.preview
+                .show_canvas(ui, &style, &position, &output, self.language);
             if let Some(caption) = self.preview.caption() {
                 theme::help_text(ui, caption);
             }
             if let Some(error) = self.preview.last_error() {
                 ui.label(RichText::new(error).small().color(theme::ERROR));
             }
-            theme::help_text(
-                ui,
-                "Превью использует стилизованную сцену и не требует разрешения на захват.",
-            );
+            theme::help_text(ui, Key::OverlayPreviewNoPermission.text(self.language));
         });
     }
 
@@ -123,18 +144,20 @@ impl SettingsApp {
         theme::card(ui, |ui| {
             theme::section_title(
                 ui,
-                "Пресеты",
-                Some("Меняют только внешний вид, не положение."),
+                Key::OverlayPresetsTitle.text(self.language),
+                Some(Key::OverlayPresetsHelp.text(self.language)),
             );
             ui.horizontal_wrapped(|ui| {
                 for preset in OverlayPreset::ALL {
                     let selected = current == Some(preset);
                     let response = ui.add(
-                        Button::new(RichText::new(preset.label()).color(if selected {
-                            theme::ACCENT_INK
-                        } else {
-                            theme::MUTED
-                        }))
+                        Button::new(RichText::new(preset.label(self.language)).color(
+                            if selected {
+                                theme::ACCENT_INK
+                            } else {
+                                theme::MUTED
+                            },
+                        ))
                         .fill(if selected {
                             theme::ACCENT
                         } else {
@@ -153,7 +176,7 @@ impl SettingsApp {
                     }
                 }
                 if current.is_none() {
-                    theme::status_chip(ui, "Custom", theme::WARNING);
+                    theme::status_chip(ui, Key::OverlayCustom.text(self.language), theme::WARNING);
                 }
             });
         });
@@ -164,17 +187,20 @@ impl SettingsApp {
         theme::card(ui, |ui| {
             theme::section_title(
                 ui,
-                "Положение",
-                Some(
-                    "Позиция хранится в активном игровом профиле; глобальные [overlay] — значения по умолчанию.",
-                ),
+                Key::OverlayPositionTitle.text(self.language),
+                Some(Key::OverlayPositionHelp.text(self.language)),
             );
             let profile_name = self.controller.active_profile_name().to_owned();
             let profile_position = self.controller.active_profile_overlay_position();
             let global_position = self.controller.global_overlay_position();
             theme::help_text(
                 ui,
-                &position_source_label(&profile_name, profile_position, global_position),
+                &position_source_label(
+                    self.language,
+                    &profile_name,
+                    profile_position,
+                    global_position,
+                ),
             );
             let current = self.draft.config().overlay.position;
             let has_manual = current.manual.is_some();
@@ -183,14 +209,27 @@ impl SettingsApp {
                 ui,
                 &mut placement,
                 &[
-                    (OverlayPlacement::Below, "Под субтитрами"),
-                    (OverlayPlacement::Above, "Над субтитрами"),
-                    (OverlayPlacement::Overlay, "Поверх субтитров"),
-                    (OverlayPlacement::Manual, "Вручную"),
+                    (
+                        OverlayPlacement::Below,
+                        Key::PlacementBelow.text(self.language),
+                    ),
+                    (
+                        OverlayPlacement::Above,
+                        Key::PlacementAbove.text(self.language),
+                    ),
+                    (
+                        OverlayPlacement::Overlay,
+                        Key::PlacementOverlayFull.text(self.language),
+                    ),
+                    (
+                        OverlayPlacement::Manual,
+                        Key::PlacementManual.text(self.language),
+                    ),
                 ],
             ) {
                 if placement == OverlayPlacement::Manual && !has_manual {
-                    self.positioner_message = Some("Сначала разместите панель на экране".into());
+                    self.positioner_message =
+                        Some(Key::OverlayPreviewPlaceFirst.text(self.language).to_owned());
                 } else {
                     self.draft
                         .edit(|config| config.overlay.position.placement = placement);
@@ -202,7 +241,7 @@ impl SettingsApp {
                 ui.add_enabled_ui(position.placement.is_adjacent(), |ui| {
                     changed |= theme::slider_row(
                         ui,
-                        "Отступ от субтитров",
+                        Key::OverlayGap.text(self.language),
                         &mut config.overlay.position.gap_px,
                         0..=200,
                         " px",
@@ -212,49 +251,57 @@ impl SettingsApp {
             });
             if position.placement == OverlayPlacement::Manual {
                 if let Some(manual) = position.manual {
-                    theme::help_text(ui, &format!("Вручную: X {}, Y {}", manual.x, manual.y));
+                    theme::help_text(
+                        ui,
+                        &Key::OverlayManualCoords.format(
+                            self.language,
+                            &[("x", &manual.x.to_string()), ("y", &manual.y.to_string())],
+                        ),
+                    );
                 }
             } else if position.placement == OverlayPlacement::Overlay {
-                theme::help_text(
-                    ui,
-                    "Панель по центру субтитров. Для перекрытия нужен KWin capture exclusion.",
-                );
+                theme::help_text(ui, Key::OverlayOverlayHelp.text(self.language));
             }
             if profile_position.is_some() {
-                if ui.button("Использовать глобальные настройки").clicked()
+                if ui
+                    .button(Key::OverlayUseGlobal.text(self.language))
+                    .clicked()
                 {
                     match self.controller.clear_overlay_position_override() {
                         Ok(()) => {
                             let merged = self.controller.config().overlay.position;
                             self.draft.apply_saved_position(merged);
                             self.positioner_message =
-                                Some("Используются глобальные настройки положения".into());
-                            self.status = Some("Профильная позиция сброшена".into());
+                                Some(Key::OverlayGlobalApplied.text(self.language).to_owned());
+                            self.status =
+                                Some(Key::OverlayProfileReset.text(self.language).to_owned());
                             let _ = self.send(super::UiCommand::SettingsChanged);
                         }
                         Err(error) => {
-                            self.positioner_message =
-                                Some(format!("Не удалось сбросить позицию профиля: {error}"));
+                            self.positioner_message = Some(
+                                Key::OverlayResetFailed
+                                    .format(self.language, &[("error", &error.to_string())]),
+                            );
                         }
                     }
                 }
-                theme::help_text(ui, "Сброс удалит сохранённые в профиле ручные координаты.");
+                theme::help_text(ui, Key::OverlayResetHelp.text(self.language));
             }
-            if ui.button("Разместить на экране…").clicked() {
+            if ui
+                .button(Key::OverlayPlaceOnScreen.text(self.language))
+                .clicked()
+            {
                 self.begin_position_selection();
             }
             if let Some(message) = &self.positioner_message {
                 theme::help_text(ui, message);
             }
-            theme::help_text(
-                ui,
-                "Перетащите панель на игровом экране; Enter или двойной клик сохраняет, Esc отменяет.",
-            );
+            theme::help_text(ui, Key::OverlayDragHelp.text(self.language));
         });
 
         ui.add_space(12.0);
         theme::card(ui, |ui| {
-            theme::section_title(ui, "Текст", None);
+            theme::section_title(ui, Key::OverlayTextTitle.text(self.language), None);
             self.font_family_picker(ui);
             ui.add_space(4.0);
             self.draft.edit_if_changed(|config| {
@@ -280,43 +327,47 @@ impl SettingsApp {
                 }
                 changed |= theme::slider_row(
                     ui,
-                    "Размер текста",
+                    Key::OverlayTextSize.text(self.language),
                     &mut config.overlay.style.font_size,
                     6.0..=72.0,
                     " px",
                 );
-                changed |= color_edit(ui, "Цвет текста", &mut config.overlay.style.text_color);
+                changed |= color_edit(
+                    ui,
+                    Key::OverlayTextColor.text(self.language),
+                    &mut config.overlay.style.text_color,
+                );
                 changed
             });
         });
 
         ui.add_space(12.0);
         theme::card(ui, |ui| {
-            theme::section_title(ui, "Панель", None);
+            theme::section_title(ui, Key::OverlayPanelTitle.text(self.language), None);
             self.draft.edit_if_changed(|config| {
                 let mut changed = false;
                 changed |= theme::slider_row(
                     ui,
-                    "Ширина панели",
+                    Key::OverlayPanelWidth.text(self.language),
                     &mut config.overlay.style.max_width_px,
                     100..=2000,
                     " px",
                 );
                 changed |= theme::slider_row(
                     ui,
-                    "Внутренние поля",
+                    Key::OverlayPanelPadding.text(self.language),
                     &mut config.overlay.style.padding,
                     0.0..=64.0,
                     " px",
                 );
                 changed |= theme::slider_row(
                     ui,
-                    "Скругление углов",
+                    Key::OverlayPanelCorners.text(self.language),
                     &mut config.overlay.style.corner_radius,
                     0.0..=64.0,
                     " px",
                 );
-                changed |= background_edit(ui, &mut config.overlay.style.background);
+                changed |= background_edit(ui, &mut config.overlay.style.background, self.language);
                 changed
             });
         });
@@ -325,14 +376,14 @@ impl SettingsApp {
         theme::card(ui, |ui| {
             theme::section_title(
                 ui,
-                "История",
-                Some(
-                    "Сколько прошлых реплик остаётся на экране и сколько строк помещается в каждой.",
-                ),
+                Key::OverlayHistoryTitle.text(self.language),
+                Some(Key::OverlayHistoryHelp.text(self.language)),
             );
             self.draft.edit_if_changed(|config| {
                 let mut changed = false;
-                ui.label(RichText::new(HISTORY_SLOTS_LABEL).color(theme::MUTED));
+                ui.label(
+                    RichText::new(Key::OverlayHistorySlots.text(self.language)).color(theme::MUTED),
+                );
                 let mut slots = config.overlay.style.history_slots;
                 if theme::segmented(
                     ui,
@@ -343,22 +394,26 @@ impl SettingsApp {
                     changed = true;
                 }
                 ui.add_space(10.0);
-                ui.label(RichText::new(HISTORY_LINES_LABEL).color(theme::MUTED));
+                ui.label(
+                    RichText::new(Key::OverlayHistoryLines.text(self.language)).color(theme::MUTED),
+                );
                 let mut lines = config.overlay.style.slot_lines;
                 if theme::segmented(ui, &mut lines, &[(1, "1"), (2, "2"), (3, "3"), (4, "4")]) {
                     config.overlay.style.slot_lines = lines;
                     changed = true;
                 }
                 let mut percent = config.overlay.style.previous_alpha * 100.0;
-                if theme::slider_row(ui, "Прозрачность истории", &mut percent, 0.0..=100.0, " %")
-                {
+                if theme::slider_row(
+                    ui,
+                    Key::OverlayHistoryOpacity.text(self.language),
+                    &mut percent,
+                    0.0..=100.0,
+                    " %",
+                ) {
                     config.overlay.style.previous_alpha = (percent / 100.0).clamp(0.0, 1.0);
                     changed = true;
                 }
-                theme::help_text(
-                    ui,
-                    "«Предыдущих реплик» — сколько прошлых реплик остаётся на экране. «Строк в реплике» — сколько строк текста помещается в одной реплике. Оба значения задают высоту панели.",
-                );
+                theme::help_text(ui, Key::OverlayHistoryExplanation.text(self.language));
                 changed
             });
         });
@@ -367,8 +422,8 @@ impl SettingsApp {
         theme::card(ui, |ui| {
             theme::section_title(
                 ui,
-                "Пока идёт перевод",
-                Some("Что показывать в зарезервированном слоте до ответа провайдера."),
+                Key::OverlayPendingTitle.text(self.language),
+                Some(Key::OverlayPendingHelp.text(self.language)),
             );
             self.draft.edit_if_changed(|config| {
                 let mut placeholder = config.overlay.style.placeholder;
@@ -376,9 +431,12 @@ impl SettingsApp {
                     ui,
                     &mut placeholder,
                     &[
-                        (PlaceholderMode::Source, "Исходный текст"),
-                        (PlaceholderMode::Dots, "Точки"),
-                        (PlaceholderMode::None, "Ничего"),
+                        (
+                            PlaceholderMode::Source,
+                            Key::PendingSource.text(self.language),
+                        ),
+                        (PlaceholderMode::Dots, Key::PendingDots.text(self.language)),
+                        (PlaceholderMode::None, Key::PendingNone.text(self.language)),
                     ],
                 ) {
                     config.overlay.style.placeholder = placeholder;
@@ -393,10 +451,8 @@ impl SettingsApp {
         theme::card(ui, |ui| {
             theme::section_title(
                 ui,
-                "Поведение",
-                Some(
-                    "Режим диалога и появление текста сохраняются в активном профиле. Минимальное время показа задаётся глобально.",
-                ),
+                Key::OverlayBehaviorTitle.text(self.language),
+                Some(Key::OverlayBehaviorHelp.text(self.language)),
             );
             self.draft.edit_if_changed(|config| {
                 let mut changed = false;
@@ -405,74 +461,95 @@ impl SettingsApp {
                     ui,
                     &mut mode,
                     &[
-                        (AdvanceMode::Auto, "Авто"),
-                        (AdvanceMode::Manual, "Вручную"),
+                        (AdvanceMode::Auto, Key::AdvanceAuto.text(self.language)),
+                        (AdvanceMode::Manual, Key::AdvanceManual.text(self.language)),
                     ],
                 ) {
                     config.dialogue.advance_mode = mode;
                     changed = true;
                 }
-                theme::help_text(
-                    ui,
-                    "Авто — игра листает реплики сама, вручную — ждёт игрока.",
-                );
+                theme::help_text(ui, Key::OverlayAdvanceHelp.text(self.language));
 
                 ui.add_space(8.0);
-                ui.label(RichText::new("Появление текста").color(theme::MUTED));
+                ui.label(RichText::new(Key::OverlayReveal.text(self.language)).color(theme::MUTED));
                 let mut reveal = config.dialogue.text_reveal;
                 if theme::segmented(
                     ui,
                     &mut reveal,
                     &[
-                        (TextRevealMode::Instant, "Сразу"),
-                        (TextRevealMode::Typewriter, "Печатается"),
+                        (
+                            TextRevealMode::Instant,
+                            Key::RevealInstant.text(self.language),
+                        ),
+                        (
+                            TextRevealMode::Typewriter,
+                            Key::RevealTypewriter.text(self.language),
+                        ),
                     ],
                 ) {
                     config.dialogue.text_reveal = reveal;
                     changed = true;
                 }
-                theme::help_text(
-                    ui,
-                    "«Сразу» отключает ожидание стабилизации и дописывание для этого профиля. «Печатается» использует задержки из расширенных настроек; если OCR поймал фрагмент, возможен повторный перевод.",
-                );
+                theme::help_text(ui, Key::OverlayRevealHelp.text(self.language));
 
                 let auto = min_visible_enabled(config.dialogue.advance_mode);
                 ui.add_enabled_ui(auto, |ui| {
                     changed |= theme::slider_row(
                         ui,
-                        "Минимальное время показа",
+                        Key::OverlayMinVisible.text(self.language),
                         &mut config.dialogue.min_visible_ms,
                         0..=10_000,
                         " мс",
                     );
                 });
-                theme::help_text(ui, "В ручном режиме минимальное время не применяется.");
+                theme::help_text(ui, Key::OverlayMinVisibleHelp.text(self.language));
                 changed
             });
         });
 
         ui.add_space(12.0);
         theme::card(ui, |ui| {
-            theme::section_title(ui, "Сброс", None);
+            theme::section_title(ui, Key::OverlayResetTitle.text(self.language), None);
             ui.horizontal_wrapped(|ui| {
                 for (label, group) in [
-                    ("Положение", OverlayGroup::Position),
-                    ("Текст", OverlayGroup::Text),
-                    ("Панель", OverlayGroup::Panel),
-                    ("История", OverlayGroup::History),
-                    ("Ожидание", OverlayGroup::Pending),
+                    (
+                        Key::OverlayPositionTitle.text(self.language),
+                        OverlayGroup::Position,
+                    ),
+                    (
+                        Key::OverlayResetText.text(self.language),
+                        OverlayGroup::Text,
+                    ),
+                    (
+                        Key::OverlayResetPanel.text(self.language),
+                        OverlayGroup::Panel,
+                    ),
+                    (
+                        Key::OverlayResetHistory.text(self.language),
+                        OverlayGroup::History,
+                    ),
+                    (
+                        Key::OverlayResetPending.text(self.language),
+                        OverlayGroup::Pending,
+                    ),
                 ] {
                     if ui.button(label).clicked() {
                         self.draft
                             .edit(|config| presets::reset_group(config, group));
                     }
                 }
-                if ui.button("Поведение").clicked() {
+                if ui
+                    .button(Key::OverlayResetBehavior.text(self.language))
+                    .clicked()
+                {
                     self.draft.edit(presets::reset_behavior);
                 }
             });
             ui.add_space(6.0);
-            if ui.button("Сбросить весь оверлей").clicked() {
+            if ui
+                .button(Key::OverlayResetAll.text(self.language))
+                .clicked()
+            {
                 self.draft.edit(presets::reset_overlay_section);
             }
         });
@@ -485,15 +562,19 @@ impl SettingsApp {
         let mut changed = false;
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Шрифт").color(theme::MUTED));
+            ui.label(RichText::new(Key::OverlayFont.text(self.language)).color(theme::MUTED));
             egui::ComboBox::from_id_salt("overlay_font_family")
-                .selected_text(selected.as_deref().unwrap_or("Системный"))
+                .selected_text(
+                    selected
+                        .as_deref()
+                        .unwrap_or(Key::OverlaySystemFont.text(self.language)),
+                )
                 .width(260.0)
                 .height(320.0)
                 .show_ui(ui, |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut filter)
-                            .hint_text("Поиск шрифта")
+                            .hint_text(Key::OverlayFontSearch.text(self.language))
                             .desired_width(240.0),
                     );
                     ui.add_space(4.0);
@@ -501,12 +582,19 @@ impl SettingsApp {
                         && !installed.iter().any(|name| name == saved)
                     {
                         ui.label(
-                            RichText::new(format!("{saved} (не установлен)")).color(theme::WARNING),
+                            RichText::new(
+                                Key::OverlayFontNotInstalled
+                                    .format(self.language, &[("font", saved)]),
+                            )
+                            .color(theme::WARNING),
                         );
                         ui.separator();
                     }
                     if ui
-                        .selectable_label(selected.is_none(), "Системный")
+                        .selectable_label(
+                            selected.is_none(),
+                            Key::OverlaySystemFont.text(self.language),
+                        )
                         .clicked()
                     {
                         selected = None;
@@ -534,10 +622,7 @@ impl SettingsApp {
         {
             theme::help_text(
                 ui,
-                &format!(
-                    "Шрифт «{saved}» не установлен; используется системный fallback. \
-                     Выберите установленный шрифт или «Системный»."
-                ),
+                &Key::OverlayFontFallback.format(self.language, &[("font", saved)]),
             );
         }
     }
@@ -569,11 +654,11 @@ fn color_edit(ui: &mut egui::Ui, label: &str, color: &mut Rgba) -> bool {
     changed
 }
 
-fn background_edit(ui: &mut egui::Ui, background: &mut Rgba) -> bool {
+fn background_edit(ui: &mut egui::Ui, background: &mut Rgba, language: Language) -> bool {
     let mut changed = false;
     let mut rgb = [background.0[0], background.0[1], background.0[2]];
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Фон").color(theme::MUTED));
+        ui.label(RichText::new(Key::OverlayBackground.text(language)).color(theme::MUTED));
         if ui.color_edit_button_srgb(&mut rgb).changed() {
             background.0[0] = rgb[0];
             background.0[1] = rgb[1];
@@ -582,8 +667,13 @@ fn background_edit(ui: &mut egui::Ui, background: &mut Rgba) -> bool {
         }
     });
     let mut opacity = alpha_to_percent(background.0[3]);
-    if theme::slider_row(ui, "Непрозрачность фона", &mut opacity, 0.0..=100.0, " %")
-    {
+    if theme::slider_row(
+        ui,
+        Key::OverlayBackgroundOpacity.text(language),
+        &mut opacity,
+        0.0..=100.0,
+        " %",
+    ) {
         background.0[3] = percent_to_alpha(opacity);
         changed = true;
     }
@@ -602,38 +692,52 @@ pub(crate) fn min_visible_enabled(mode: AdvanceMode) -> bool {
     mode == AdvanceMode::Auto
 }
 
-fn placement_label(placement: OverlayPlacement) -> &'static str {
+fn placement_label(placement: OverlayPlacement, language: Language) -> &'static str {
     match placement {
-        OverlayPlacement::Below => "Снизу",
-        OverlayPlacement::Above => "Сверху",
-        OverlayPlacement::Overlay => "Поверх субтитров",
-        OverlayPlacement::Manual => "Вручную",
+        OverlayPlacement::Below => Key::PlacementBelow.text(language),
+        OverlayPlacement::Above => Key::PlacementAbove.text(language),
+        OverlayPlacement::Overlay => Key::PlacementOverlayFull.text(language),
+        OverlayPlacement::Manual => Key::PlacementManual.text(language),
     }
 }
 
-fn describe_position(position: OverlayPosition) -> String {
-    let mut text = placement_label(position.placement).to_owned();
+fn describe_position(position: OverlayPosition, language: Language) -> String {
+    let mut text = placement_label(position.placement, language).to_owned();
     if position.placement.is_adjacent() {
-        text.push_str(&format!(", отступ {} px", position.gap_px));
+        text.push_str(
+            &Key::PositionGapSuffix.format(language, &[("gap", &position.gap_px.to_string())]),
+        );
     }
     if let Some(manual) = position.manual {
+        let values = [("x", manual.x.to_string()), ("y", manual.y.to_string())];
+        let values = [("x", values[0].1.as_str()), ("y", values[1].1.as_str())];
         if position.placement == OverlayPlacement::Manual {
-            text.push_str(&format!(" (X {}, Y {})", manual.x, manual.y));
+            text.push_str(&Key::PositionManualSuffix.format(language, &values));
         } else {
-            text.push_str(&format!("; ручные: X {}, Y {}", manual.x, manual.y));
+            text.push_str(&Key::PositionManualExtra.format(language, &values));
         }
     }
     text
 }
 
 pub(crate) fn position_source_label(
+    language: Language,
     profile_name: &str,
     profile: Option<OverlayPosition>,
     global: OverlayPosition,
 ) -> String {
     match profile {
-        Some(position) => format!("Профиль «{profile_name}»: {}", describe_position(position)),
-        None => format!("Глобальные настройки: {}", describe_position(global)),
+        Some(position) => Key::PositionProfileSource.format(
+            language,
+            &[
+                ("profile", profile_name),
+                ("position", &describe_position(position, language)),
+            ],
+        ),
+        None => Key::PositionGlobalSource.format(
+            language,
+            &[("position", &describe_position(global, language))],
+        ),
     }
 }
 
@@ -662,8 +766,18 @@ mod tests {
 
     #[test]
     fn history_controls_have_user_facing_labels() {
-        assert_eq!(HISTORY_SLOTS_LABEL, "Предыдущих реплик");
-        assert_eq!(HISTORY_LINES_LABEL, "Строк в реплике");
+        assert_eq!(
+            Key::OverlayHistorySlots.text(Language::Russian),
+            "Предыдущих реплик"
+        );
+        assert_eq!(
+            Key::OverlayHistoryLines.text(Language::Russian),
+            "Строк в реплике"
+        );
+        assert_eq!(
+            Key::OverlayHistorySlots.text(Language::English),
+            "Previous lines"
+        );
     }
 
     #[test]
@@ -704,6 +818,7 @@ mod tests {
             manual: Some(overglot_core::ManualPosition { x: 320, y: 640 }),
         };
         let label = position_source_label(
+            Language::Russian,
             "Default",
             Some(profile),
             overglot_core::OverlayPosition::default(),
@@ -713,6 +828,15 @@ mod tests {
         assert!(label.contains("Вручную"), "{label}");
         assert!(label.contains("X 320"), "{label}");
         assert!(label.contains("Y 640"), "{label}");
+
+        let english = position_source_label(
+            Language::English,
+            "Default",
+            Some(profile),
+            overglot_core::OverlayPosition::default(),
+        );
+        assert!(english.contains("Profile “Default”"), "{english}");
+        assert!(english.contains("Manual"), "{english}");
     }
 
     #[test]
@@ -722,10 +846,14 @@ mod tests {
             gap_px: 40,
             manual: None,
         };
-        let label = position_source_label("Default", None, global);
+        let label = position_source_label(Language::Russian, "Default", None, global);
 
         assert!(label.contains("Глобальные настройки"), "{label}");
         assert!(label.contains("Сверху"), "{label}");
         assert!(label.contains("40"), "{label}");
+
+        let english = position_source_label(Language::English, "Default", None, global);
+        assert!(english.contains("Global settings"), "{english}");
+        assert!(english.contains("Above"), "{english}");
     }
 }

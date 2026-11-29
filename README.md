@@ -142,6 +142,10 @@ is versioned, validated, and written atomically with owner-only permissions.
 version = 2
 active_profile = "default"
 
+[ui]
+language = "system"        # system | ru | en; system follows LC_ALL,
+                           # LC_MESSAGES, then LANG, falling back to Russian
+
 # general, region, dialogue.advance_mode, and dialogue.text_reveal are
 # defaults for new profiles. setup is retained for the default-profile
 # migration. The active profile's values live in profiles/<slug>.toml and
@@ -255,6 +259,26 @@ surface from ScreenCast before drawing it. KWin scripting and
 overlapping `manual` positions are refused and the app keeps `below`/`above`
 working. The exclusion is active only while the panel can cover the subtitle
 region, so adjacent panels remain visible to other recordings.
+
+### Interface language
+
+The settings window and tray use Russian or English. Select the language on
+the settings Overview page:
+
+- **System** (default) follows `LC_ALL`, then `LC_MESSAGES`, then `LANG`, and
+  falls back to Russian when the locale is unset, unsupported, or `C`/`POSIX`.
+  The config keeps `system`, so a later desktop-locale change applies on the
+  next start.
+- **Russian** and **English** select a complete catalog explicitly.
+
+The setting is global and lives in `[ui].language` in the global config, not in
+a game profile. It changes only interface text, not the translation source,
+target language, style, or cache. A change applies to the open settings window
+immediately and reaches the running tray without a restart. This applies to
+the settings pages, tray menu and tooltip, setup checklist, progress messages,
+status labels, and user-facing errors. Logs and raw diagnostic details remain
+technical. To roll back to an older build, stop Overglot, remove the `[ui]`
+table, and restart.
 
 ### Game profiles
 

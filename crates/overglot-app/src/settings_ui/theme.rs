@@ -6,6 +6,7 @@ use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Response, RichText,
     Sense, Stroke, TextStyle, Ui, Vec2,
 };
+use overglot_i18n::{Key, Language};
 
 pub const BG: Color32 = Color32::from_rgb(0x0F, 0x13, 0x1A);
 pub const SIDEBAR: Color32 = Color32::from_rgb(0x14, 0x19, 0x24);
@@ -144,7 +145,7 @@ pub fn card_frame() -> Frame {
 
 /// Paints the active/inactive profile marker instead of relying on a font
 /// glyph that the bundled fonts may not contain.
-pub fn profile_marker(ui: &mut Ui, active: bool) {
+pub fn profile_marker(ui: &mut Ui, active: bool, language: Language) {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
     let painter = ui.painter();
     let center = rect.center();
@@ -153,11 +154,12 @@ pub fn profile_marker(ui: &mut Ui, active: bool) {
     } else {
         painter.circle_stroke(center, 4.5, Stroke::new(1.0, MUTED));
     }
-    let _ = response.on_hover_text(if active {
-        "Активный профиль"
+    let label = if active {
+        Key::ProfilesActiveMarker.text(language)
     } else {
-        "Неактивный профиль"
-    });
+        Key::ProfilesInactiveMarker.text(language)
+    };
+    let _ = response.on_hover_text(label);
 }
 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -413,8 +415,8 @@ mod tests {
         let ctx = egui::Context::default();
         configure(&ctx);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            profile_marker(ui, true);
-            profile_marker(ui, false);
+            profile_marker(ui, true, Language::English);
+            profile_marker(ui, false, Language::English);
         });
         output.textures_delta.clear();
         let circles = output

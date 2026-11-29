@@ -3326,6 +3326,7 @@ dependencies = [
  "overglot-bergamot",
  "overglot-capture",
  "overglot-core",
+ "overglot-i18n",
  "overglot-ocr",
  "overglot-overlay",
  "overglot-settings",
@@ -3386,6 +3387,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "overglot-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "overglot-ocr"
 version = "0.1.0"
 dependencies = [
@@ -3411,6 +3420,7 @@ dependencies = [
  "bytemuck",
  "cosmic-text",
  "overglot-core",
+ "overglot-i18n",
  "smithay-client-toolkit 0.21.1",
  "thiserror 2.0.21",
  "tiny-skia 0.12.0",
@@ -3423,6 +3433,7 @@ name = "overglot-settings"
 version = "0.1.0"
 dependencies = [
  "overglot-core",
+ "overglot-i18n",
  "regex",
  "serde",
  "serde_json",

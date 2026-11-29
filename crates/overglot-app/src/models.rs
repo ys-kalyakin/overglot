@@ -1,3 +1,4 @@
+use overglot_i18n::{Key, Language};
 use overglot_ocr::models::{ModelError, ModelStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,22 +20,27 @@ pub enum ModelUiState {
 }
 
 impl ModelUiState {
-    pub fn label(&self) -> String {
+    pub fn label(&self, language: Language) -> String {
         match self {
-            Self::Unknown => "Проверка моделей…".into(),
-            Self::Missing => "Модели не установлены".into(),
-            Self::Partial => "Модели загружены не полностью".into(),
-            Self::Corrupt { file } => format!("Файл модели повреждён: {file}"),
-            Self::Ready => "OCR-модели готовы".into(),
+            Self::Unknown => Key::ModelUnknown.text(language).to_owned(),
+            Self::Missing => Key::ModelMissing.text(language).to_owned(),
+            Self::Partial => Key::ModelPartial.text(language).to_owned(),
+            Self::Corrupt { file } => Key::ModelCorrupt.format(language, &[("file", file)]),
+            Self::Ready => Key::ModelReady.text(language).to_owned(),
             Self::Downloading { file, done, total } => {
                 let percent = total
                     .filter(|total| *total > 0)
                     .map(|total| format!(" ({}%)", done.saturating_mul(100) / total))
                     .unwrap_or_default();
-                format!("Загрузка {file}{percent}")
+                let file = if file == "preparing" {
+                    Key::ModelPreparing.text(language)
+                } else {
+                    file
+                };
+                Key::ModelDownloading.format(language, &[("file", file), ("percent", &percent)])
             }
-            Self::Removing => "Удаление моделей…".into(),
-            Self::Error(error) => format!("Ошибка модели: {error}"),
+            Self::Removing => Key::ModelRemoving.text(language).to_owned(),
+            Self::Error(error) => Key::ModelError.format(language, &[("error", error)]),
         }
     }
 
@@ -216,6 +222,29 @@ mod tests {
         assert_eq!(ui.state(), &ModelUiState::Ready);
         assert!(!ui.is_busy());
         assert!(ui.can_remove());
+    }
+
+    #[test]
+    fn model_labels_are_localized() {
+        assert_eq!(
+            ModelUiState::Ready.label(Language::Russian),
+            "OCR-модели готовы"
+        );
+        assert_eq!(
+            ModelUiState::Ready.label(Language::English),
+            "OCR models are ready"
+        );
+        assert_eq!(
+            ModelUiState::Error("boom".into()).label(Language::English),
+            "Model error: boom"
+        );
+        assert_eq!(
+            ModelUiState::Corrupt {
+                file: "det.onnx".into()
+            }
+            .label(Language::Russian),
+            "Файл модели повреждён: det.onnx"
+        );
     }
 
     #[test]

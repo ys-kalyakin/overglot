@@ -9,6 +9,7 @@ use overglot_core::{
     OverlayStyle, PlaceholderMode, Region, Rgba, SecretString, SourceLanguage, TextRevealMode,
     TranslationStyle,
 };
+use overglot_i18n::UiLanguage;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -54,6 +55,9 @@ pub struct Config {
     /// Stable slug of the active game profile. The global document stores it;
     /// the merged runtime view carries the effective value.
     pub active_profile: String,
+    /// Machine-wide interface preferences. Profiles never override this
+    /// section.
+    pub ui: UiConfig,
     pub general: GeneralConfig,
     pub capture: CaptureConfig,
     pub region: Region,
@@ -63,6 +67,19 @@ pub struct Config {
     pub dialogue: DialogueConfig,
     pub overlay: OverlayConfig,
     pub translation: TranslationConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct UiConfig {
+    pub language: UiLanguage,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            language: UiLanguage::System,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -395,6 +412,7 @@ impl Default for Config {
         Self {
             version: CONFIG_VERSION,
             active_profile: "default".to_owned(),
+            ui: UiConfig::default(),
             general: GeneralConfig::default(),
             capture: CaptureConfig::default(),
             region: Region::default(),
@@ -538,6 +556,10 @@ impl Config {
                 &raw.general.translation_style,
             );
             default.general.translation_style
+        });
+        let ui_language = raw.ui.language.parse().unwrap_or_else(|_| {
+            warn(&mut warnings, "ui.language", &raw.ui.language);
+            default.ui.language
         });
 
         let backend = match raw.capture.backend.as_str() {
@@ -1108,6 +1130,9 @@ impl Config {
         let config = Self {
             version: raw.version,
             active_profile: non_empty(&raw.active_profile).unwrap_or_else(|| "default".to_owned()),
+            ui: UiConfig {
+                language: ui_language,
+            },
             general: GeneralConfig {
                 source_language,
                 target_language,
@@ -1610,6 +1635,7 @@ pub(crate) fn save_toml_atomic(path: &Path, text: &str) -> Result<(), ConfigErro
 struct RawConfig {
     version: u32,
     active_profile: String,
+    ui: RawUi,
     general: RawGeneral,
     capture: RawCapture,
     region: RawRegion,
@@ -1626,6 +1652,7 @@ impl Default for RawConfig {
         Self {
             version: CONFIG_VERSION,
             active_profile: "default".to_owned(),
+            ui: RawUi::default(),
             general: RawGeneral::default(),
             capture: RawCapture::default(),
             region: RawRegion::default(),
@@ -1635,6 +1662,20 @@ impl Default for RawConfig {
             dialogue: RawDialogue::default(),
             overlay: RawOverlay::default(),
             translation: RawTranslation::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawUi {
+    language: String,
+}
+
+impl Default for RawUi {
+    fn default() -> Self {
+        Self {
+            language: "system".into(),
         }
     }
 }

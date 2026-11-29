@@ -3,6 +3,7 @@ use std::sync::mpsc::Sender;
 use crate::pipeline::state::PipelineState;
 use ksni::blocking::Handle;
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
+use overglot_i18n::{Key, Language};
 use overglot_settings::ProfileSummary;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,19 +25,59 @@ pub enum TrayStatus {
     Translating,
     Showing,
     Paused,
+    /// The settings window could not reach a running instance.
+    RuntimeUnavailable,
     Error(String),
+    /// A status payload this build does not recognize. The raw value is shown
+    /// verbatim so a mixed-version control connection is visible, not blank.
+    Unknown(String),
 }
 
 impl TrayStatus {
-    pub fn label(&self) -> String {
+    /// Stable, language-independent control-socket code.
+    pub fn code(&self) -> String {
         match self {
-            Self::Idle => "Idle".into(),
-            Self::StartingCapture => "Starting capture".into(),
-            Self::Capturing => "Capturing".into(),
-            Self::Translating => "Translating".into(),
-            Self::Showing => "Showing translation".into(),
-            Self::Paused => "Paused".into(),
-            Self::Error(message) => format!("Error: {message}"),
+            Self::Idle => "idle".into(),
+            Self::StartingCapture => "starting-capture".into(),
+            Self::Capturing => "capturing".into(),
+            Self::Translating => "translating".into(),
+            Self::Showing => "showing".into(),
+            Self::Paused => "paused".into(),
+            Self::RuntimeUnavailable => "runtime-unavailable".into(),
+            Self::Error(message) => {
+                format!("error:{}", message.replace(['\r', '\n'], " "))
+            }
+            Self::Unknown(raw) => raw.clone(),
+        }
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "idle" => Self::Idle,
+            "starting-capture" => Self::StartingCapture,
+            "capturing" => Self::Capturing,
+            "translating" => Self::Translating,
+            "showing" => Self::Showing,
+            "paused" => Self::Paused,
+            "runtime-unavailable" => Self::RuntimeUnavailable,
+            _ => match code.strip_prefix("error:") {
+                Some(message) => Self::Error(message.to_owned()),
+                None => Self::Unknown(code.to_owned()),
+            },
+        }
+    }
+
+    pub fn label(&self, language: Language) -> String {
+        match self {
+            Self::Idle => Key::StatusIdle.text(language).to_owned(),
+            Self::StartingCapture => Key::StatusStartingCapture.text(language).to_owned(),
+            Self::Capturing => Key::StatusCapturing.text(language).to_owned(),
+            Self::Translating => Key::StatusTranslating.text(language).to_owned(),
+            Self::Showing => Key::StatusShowing.text(language).to_owned(),
+            Self::Paused => Key::StatusPaused.text(language).to_owned(),
+            Self::RuntimeUnavailable => Key::RuntimeNotRunning.text(language).to_owned(),
+            Self::Error(message) => Key::StatusError.format(language, &[("detail", message)]),
+            Self::Unknown(raw) => raw.clone(),
         }
     }
 
@@ -66,6 +107,7 @@ impl From<&PipelineState> for TrayStatus {
 /// so menu callbacks never block the D-Bus thread.
 pub struct OverglotTray {
     status: TrayStatus,
+    language: Language,
     profiles: Vec<ProfileSummary>,
     active_profile: String,
     actions: Sender<TrayAction>,
@@ -75,6 +117,7 @@ impl OverglotTray {
     pub fn new(actions: Sender<TrayAction>) -> Self {
         Self {
             status: TrayStatus::Idle,
+            language: Language::Russian,
             profiles: Vec::new(),
             active_profile: String::new(),
             actions,
@@ -119,10 +162,14 @@ impl ksni::Tray for OverglotTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
+        let status = self.status.label(self.language);
         let description = if self.active_profile.is_empty() {
-            self.status.label()
+            status
         } else {
-            format!("Profile: {}\n{}", self.active_profile, self.status.label())
+            Key::TrayProfile.format(
+                self.language,
+                &[("profile", &self.active_profile), ("status", &status)],
+            )
         };
         ksni::ToolTip {
             title: "overglot".into(),
@@ -138,7 +185,10 @@ impl ksni::Tray for OverglotTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items = vec![
             StandardItem {
-                label: format!("Status: {}", self.status.label()),
+                label: Key::TrayStatus.format(
+                    self.language,
+                    &[("status", &self.status.label(self.language))],
+                ),
                 enabled: false,
                 ..Default::default()
             }
@@ -148,7 +198,7 @@ impl ksni::Tray for OverglotTray {
         if self.status.is_paused() {
             items.push(
                 StandardItem {
-                    label: "Resume".into(),
+                    label: Key::CommonResume.text(self.language).into(),
                     icon_name: "media-playback-start".into(),
                     activate: Box::new(|tray: &mut Self| tray.send(TrayAction::Resume)),
                     ..Default::default()
@@ -158,7 +208,7 @@ impl ksni::Tray for OverglotTray {
         } else {
             items.push(
                 StandardItem {
-                    label: "Pause".into(),
+                    label: Key::CommonPause.text(self.language).into(),
                     icon_name: "media-playback-pause".into(),
                     activate: Box::new(|tray: &mut Self| tray.send(TrayAction::Pause)),
                     ..Default::default()
@@ -190,7 +240,7 @@ impl ksni::Tray for OverglotTray {
                 .collect();
             items.push(
                 SubMenu {
-                    label: "Profiles".into(),
+                    label: Key::TrayProfiles.text(self.language).into(),
                     submenu,
                     ..Default::default()
                 }
@@ -199,7 +249,7 @@ impl ksni::Tray for OverglotTray {
         }
         items.push(
             StandardItem {
-                label: "Select subtitle region…".into(),
+                label: Key::TraySelectRegion.text(self.language).into(),
                 icon_name: "edit-select-all".into(),
                 activate: Box::new(|tray: &mut Self| tray.send(TrayAction::PickRegion)),
                 ..Default::default()
@@ -208,7 +258,7 @@ impl ksni::Tray for OverglotTray {
         );
         items.push(
             StandardItem {
-                label: "Position overlay…".into(),
+                label: Key::TrayPositionOverlay.text(self.language).into(),
                 icon_name: "transform-move".into(),
                 activate: Box::new(|tray: &mut Self| tray.send(TrayAction::PositionOverlay)),
                 ..Default::default()
@@ -217,7 +267,7 @@ impl ksni::Tray for OverglotTray {
         );
         items.push(
             StandardItem {
-                label: "Settings…".into(),
+                label: Key::TraySettings.text(self.language).into(),
                 icon_name: "preferences-system".into(),
                 activate: Box::new(|tray: &mut Self| tray.send(TrayAction::OpenSettings)),
                 ..Default::default()
@@ -227,7 +277,7 @@ impl ksni::Tray for OverglotTray {
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
-                label: "Quit".into(),
+                label: Key::TrayQuit.text(self.language).into(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|tray: &mut Self| tray.send(TrayAction::Quit)),
                 ..Default::default()
@@ -255,6 +305,10 @@ impl TrayHandle {
         let _ = self.handle.update(|tray| tray.status = status);
     }
 
+    pub fn set_language(&self, language: Language) {
+        let _ = self.handle.update(|tray| tray.language = language);
+    }
+
     pub fn set_profiles(&self, profiles: Vec<ProfileSummary>, active_profile: String) {
         let _ = self.handle.update(|tray| {
             tray.profiles = profiles;
@@ -273,8 +327,16 @@ mod tests {
 
     use ksni::Tray;
     use overglot_core::Stage;
+    use overglot_i18n::Language;
 
     use super::*;
+
+    fn english_tray() -> (OverglotTray, mpsc::Receiver<TrayAction>) {
+        let (sender, receiver) = mpsc::channel();
+        let mut tray = OverglotTray::new(sender);
+        tray.language = Language::English;
+        (tray, receiver)
+    }
 
     fn menu_labels(tray: &OverglotTray) -> Vec<String> {
         tray.menu()
@@ -307,8 +369,7 @@ mod tests {
 
     #[test]
     fn profiles_are_listed_in_a_submenu_with_the_active_one_marked() {
-        let (sender, receiver) = mpsc::channel();
-        let mut tray = OverglotTray::new(sender);
+        let (mut tray, receiver) = english_tray();
         tray.profiles = vec![
             ProfileSummary {
                 slug: "default".into(),
@@ -375,8 +436,7 @@ mod tests {
 
     #[test]
     fn transient_pipeline_states_do_not_change_the_title() {
-        let (sender, _receiver) = mpsc::channel();
-        let mut tray = OverglotTray::new(sender);
+        let (mut tray, _receiver) = english_tray();
         tray.active_profile = "Persona 5 Royal".into();
         for status in [
             TrayStatus::Capturing,
@@ -394,8 +454,7 @@ mod tests {
 
     #[test]
     fn error_status_requests_attention() {
-        let (sender, _receiver) = mpsc::channel();
-        let mut tray = OverglotTray::new(sender);
+        let (mut tray, _receiver) = english_tray();
         tray.status = TrayStatus::Error("capture lost".into());
         assert_eq!(tray.status(), ksni::Status::NeedsAttention);
         assert!(tray.title().contains("capture lost"));
@@ -403,8 +462,7 @@ mod tests {
 
     #[test]
     fn idle_and_paused_items_stay_visible() {
-        let (sender, _receiver) = mpsc::channel();
-        let mut tray = OverglotTray::new(sender);
+        let (mut tray, _receiver) = english_tray();
         assert_eq!(tray.status(), ksni::Status::Active);
 
         tray.status = TrayStatus::Paused;
@@ -412,9 +470,8 @@ mod tests {
     }
 
     #[test]
-    fn pause_and_resume_labels_follow_the_status() {
-        let (sender, _receiver) = mpsc::channel();
-        let mut tray = OverglotTray::new(sender);
+    fn pause_and_resume_labels_follow_the_status_and_language() {
+        let (mut tray, _receiver) = english_tray();
         let labels = menu_labels(&tray);
         assert!(labels.iter().any(|label| label == "Pause"));
         assert!(!labels.iter().any(|label| label == "Resume"));
@@ -424,12 +481,66 @@ mod tests {
         assert!(labels.iter().any(|label| label == "Resume"));
         assert!(!labels.iter().any(|label| label == "Pause"));
         assert!(labels.iter().any(|label| label == "Quit"));
+
+        tray.language = Language::Russian;
+        let labels = menu_labels(&tray);
+        assert!(
+            labels.iter().any(|label| label == "Продолжить"),
+            "{labels:?}"
+        );
+        assert!(labels.iter().any(|label| label == "Выход"), "{labels:?}");
+        assert!(!labels.iter().any(|label| label == "Pause"), "{labels:?}");
+    }
+
+    #[test]
+    fn status_codes_round_trip_and_unknown_codes_stay_raw() {
+        for status in [
+            TrayStatus::Idle,
+            TrayStatus::StartingCapture,
+            TrayStatus::Capturing,
+            TrayStatus::Translating,
+            TrayStatus::Showing,
+            TrayStatus::Paused,
+            TrayStatus::RuntimeUnavailable,
+            TrayStatus::Error("capture lost".into()),
+        ] {
+            assert_eq!(TrayStatus::from_code(&status.code()), status);
+        }
+        assert_eq!(
+            TrayStatus::from_code("Idle"),
+            TrayStatus::Unknown("Idle".into())
+        );
+        assert_eq!(
+            TrayStatus::Unknown("Idle".into()).label(Language::English),
+            "Idle"
+        );
+    }
+
+    #[test]
+    fn status_labels_are_localized() {
+        assert_eq!(TrayStatus::Idle.label(Language::Russian), "Ожидание");
+        assert_eq!(TrayStatus::Idle.label(Language::English), "Idle");
+        assert_eq!(
+            TrayStatus::Error("boom".into()).label(Language::Russian),
+            "Ошибка: boom"
+        );
+        assert_eq!(
+            TrayStatus::Error("boom".into()).label(Language::English),
+            "Error: boom"
+        );
+    }
+
+    #[test]
+    fn error_codes_are_single_line_for_the_control_socket() {
+        assert_eq!(
+            TrayStatus::Error("line one\nline two".into()).code(),
+            "error:line one line two"
+        );
     }
 
     #[test]
     fn menu_actions_reach_the_runtime_channel() {
-        let (sender, receiver) = mpsc::channel();
-        let mut tray = OverglotTray::new(sender);
+        let (mut tray, receiver) = english_tray();
         let item = tray
             .menu()
             .into_iter()
@@ -444,16 +555,14 @@ mod tests {
 
     #[test]
     fn activate_opens_settings() {
-        let (sender, receiver) = mpsc::channel();
-        let mut tray = OverglotTray::new(sender);
+        let (mut tray, receiver) = english_tray();
         tray.activate(0, 0);
         assert_eq!(receiver.try_recv(), Ok(TrayAction::OpenSettings));
     }
 
     #[test]
     fn select_region_action_reaches_the_runtime_channel() {
-        let (sender, receiver) = mpsc::channel();
-        let mut tray = OverglotTray::new(sender);
+        let (mut tray, receiver) = english_tray();
         let item = tray
             .menu()
             .into_iter()
@@ -468,8 +577,7 @@ mod tests {
 
     #[test]
     fn position_overlay_action_reaches_the_runtime_channel() {
-        let (sender, receiver) = mpsc::channel();
-        let mut tray = OverglotTray::new(sender);
+        let (mut tray, receiver) = english_tray();
         let item = tray
             .menu()
             .into_iter()

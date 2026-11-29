@@ -15,6 +15,7 @@ use std::{
 };
 
 use overglot_core::{GeometryError, OutputInfo, Region};
+use overglot_i18n::{Key, Language};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     output::{OutputHandler, OutputState},
@@ -95,6 +96,7 @@ pub struct PickerRequest {
     previous: Region,
     validation_width: u32,
     validation_height: u32,
+    language: Language,
 }
 
 impl PickerRequest {
@@ -112,7 +114,18 @@ impl PickerRequest {
             previous,
             validation_width,
             validation_height,
+            language: Language::Russian,
         })
+    }
+
+    /// Sets the language used for the instruction banner.
+    pub fn with_language(mut self, language: Language) -> Self {
+        self.language = language;
+        self
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
     }
 
     pub fn output(&self) -> &OutputInfo {
@@ -336,8 +349,9 @@ const WHITE_WORD: u32 = u32::from_ne_bytes([255, 255, 255, 255]);
 const YELLOW_WORD: u32 = u32::from_ne_bytes([0, 210, 255, 255]);
 
 /// Banner text shown while the user is choosing a rectangle.
-pub const PICKER_INSTRUCTION: &str =
-    "Drag over the subtitle area · Enter or double-click: confirm · Esc or right-click: cancel";
+pub fn picker_instruction(language: Language) -> &'static str {
+    Key::PickerInstructionBanner.text(language)
+}
 
 /// A rendered fullscreen picker buffer in premultiplied ARGB8888 words.
 ///
@@ -378,6 +392,7 @@ pub fn render_picker_frame(
     previous: Region,
     draft: Option<Region>,
     message: Option<&str>,
+    language: Language,
     renderer: &mut crate::layout::TextRenderer,
 ) -> PickerFrame {
     let mut frame = PickerFrame {
@@ -385,7 +400,9 @@ pub fn render_picker_frame(
         height,
         pixels: Vec::new(),
     };
-    render_picker_frame_into(&mut frame, scale, previous, draft, message, renderer);
+    render_picker_frame_into(
+        &mut frame, scale, previous, draft, message, language, renderer,
+    );
     frame
 }
 
@@ -397,9 +414,10 @@ pub fn render_picker_frame_into(
     previous: Region,
     draft: Option<Region>,
     message: Option<&str>,
+    language: Language,
     renderer: &mut crate::layout::TextRenderer,
 ) {
-    let text = message.unwrap_or(PICKER_INSTRUCTION);
+    let text = message.unwrap_or_else(|| picker_instruction(language));
     let banner = render_banner(text, frame.width, scale, renderer);
     render_picker_frame_into_with_banner(frame, scale, previous, draft, banner.as_ref());
 }
@@ -786,6 +804,7 @@ fn setup(
         keyboard: None,
         layer: None,
         selection,
+        language: request.language(),
         mapper: PointerMapper::new(1, 1),
         clicks: ClickTracker::new(),
         renderer: crate::layout::TextRenderer::new(),
@@ -909,6 +928,7 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     layer: Option<LayerSurface>,
     selection: SelectionState,
+    language: Language,
     mapper: PointerMapper,
     clicks: ClickTracker,
     renderer: crate::layout::TextRenderer,
@@ -996,7 +1016,9 @@ impl State {
         self.frame.width = width;
         self.frame.height = height;
         let message = self.selection.message().map(str::to_owned);
-        let text = message.as_deref().unwrap_or(PICKER_INSTRUCTION);
+        let text = message
+            .as_deref()
+            .unwrap_or_else(|| picker_instruction(self.language));
         let key = (text.to_owned(), width, self.scale);
         if self.banner_key.as_ref() != Some(&key) {
             self.banner = render_banner(text, width, self.scale, &mut self.renderer);
@@ -1614,6 +1636,7 @@ mod tests {
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             Some(draft),
             None,
+            Language::Russian,
             &mut renderer,
         );
         assert_eq!(frame.pixel(10, 10), Some([0, 0, 0, DIM_ALPHA]));
@@ -1631,6 +1654,7 @@ mod tests {
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             Some(draft),
             None,
+            Language::Russian,
             &mut renderer,
         );
         assert_eq!(frame.pixel(50, 25), Some([0, 210, 255, 255]));
@@ -1645,7 +1669,16 @@ mod tests {
     fn picker_frame_outlines_the_saved_region() {
         let mut renderer = crate::layout::TextRenderer::new();
         let previous = Region::new(0.1, 0.1, 0.2, 0.2).expect("previous");
-        let frame = render_picker_frame(200, 100, 1, previous, None, None, &mut renderer);
+        let frame = render_picker_frame(
+            200,
+            100,
+            1,
+            previous,
+            None,
+            None,
+            Language::Russian,
+            &mut renderer,
+        );
         assert_eq!(frame.pixel(20, 10), Some([255, 255, 255, 255]));
         assert_eq!(frame.pixel(21, 11), Some([0, 0, 0, DIM_ALPHA]));
     }
@@ -1661,6 +1694,7 @@ mod tests {
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             Some(draft),
             None,
+            Language::Russian,
             &mut renderer,
         );
         for offset in 0..4 {
@@ -1676,6 +1710,16 @@ mod tests {
     }
 
     #[test]
+    fn picker_instruction_is_localized() {
+        assert!(picker_instruction(Language::Russian).contains("подтвердить"));
+        assert!(picker_instruction(Language::English).contains("confirm"));
+        assert_ne!(
+            picker_instruction(Language::Russian),
+            picker_instruction(Language::English)
+        );
+    }
+
+    #[test]
     fn picker_frame_places_the_instruction_banner_at_the_top_center() {
         let mut renderer = crate::layout::TextRenderer::new();
         let frame = render_picker_frame(
@@ -1685,6 +1729,7 @@ mod tests {
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             None,
             None,
+            Language::Russian,
             &mut renderer,
         );
         assert_eq!(frame.pixel(10, 40), Some([0, 0, 0, DIM_ALPHA]));
@@ -1702,6 +1747,7 @@ mod tests {
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             None,
             Some("draw a rectangle first"),
+            Language::Russian,
             &mut renderer,
         );
         let default = render_picker_frame(
@@ -1711,6 +1757,7 @@ mod tests {
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             None,
             None,
+            Language::Russian,
             &mut renderer,
         );
         assert_ne!(with_message, default);

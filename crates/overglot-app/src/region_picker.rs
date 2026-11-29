@@ -127,10 +127,11 @@ pub fn picker_request(
     mapped: Option<&OutputInfo>,
     capture_stream: Option<(u32, u32)>,
     previous: Region,
+    language: overglot_i18n::Language,
 ) -> Result<PickerRequest, PickerError> {
     let output = resolve_picker_output(outputs, configured, mapped)?;
     let (width, height) = picker_validation_size(capture_stream, &output);
-    PickerRequest::new(output, previous, width, height)
+    Ok(PickerRequest::new(output, previous, width, height)?.with_language(language))
 }
 
 #[cfg(test)]
@@ -226,10 +227,18 @@ mod tests {
     #[test]
     fn picker_request_combines_output_and_validation_basis() {
         let outputs = vec![output("DP-1", 2.0)];
-        let request = picker_request(&outputs, None, None, Some((1280, 720)), Region::default())
-            .expect("request");
+        let request = picker_request(
+            &outputs,
+            None,
+            None,
+            Some((1280, 720)),
+            Region::default(),
+            overglot_i18n::Language::English,
+        )
+        .expect("request");
         assert_eq!(request.output().name(), "DP-1");
         assert_eq!(request.validation_size(), (1280, 720));
+        assert_eq!(request.language(), overglot_i18n::Language::English);
     }
 
     #[test]

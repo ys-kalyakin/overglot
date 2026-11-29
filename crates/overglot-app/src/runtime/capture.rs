@@ -749,6 +749,7 @@ impl Runtime {
             mapped.as_ref(),
             capture_stream,
             config.region,
+            self.language,
         ) {
             Ok(request) => request,
             Err(error) => {
@@ -761,7 +762,10 @@ impl Runtime {
                 self.hide_overlay_surface();
                 self.picker = Some(Box::new(session));
                 self.with_picker_state(|state| {
-                    mark_picker_active(state, "Drag over the subtitle area on the game screen");
+                    mark_picker_active(
+                        state,
+                        overglot_i18n::Key::PickerInstruction.text(self.language),
+                    );
                 });
                 info!("on-screen region picker opened");
             }
@@ -853,6 +857,7 @@ impl Runtime {
             config.overlay.style.clone(),
             config.overlay.position,
             panel,
+            self.language,
         ) {
             Ok(request) => request,
             Err(error) => return self.positioner_error(error),
@@ -878,7 +883,10 @@ impl Runtime {
                 self.hide_overlay_surface();
                 self.positioner = Some(Box::new(session));
                 self.with_position_state(|state| {
-                    mark_position_active(state, "Drag the panel on the game screen");
+                    mark_position_active(
+                        state,
+                        overglot_i18n::Key::PositionerDrag.text(self.language),
+                    );
                 });
                 info!("on-screen overlay positioning opened");
                 Ok(())
@@ -1354,7 +1362,12 @@ mod tests {
         assert_eq!(reply, CaptureReply::Error("portal unavailable".into()));
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         assert!(!runtime.capture_starting);
-        assert!(runtime.status.label().contains("portal unavailable"));
+        assert!(
+            runtime
+                .status
+                .label(runtime.language)
+                .contains("portal unavailable")
+        );
     }
 
     #[test]
@@ -1409,7 +1422,12 @@ mod tests {
         assert!(runtime.capture_info.is_none());
         assert!(runtime.controller.config().capture.restore_token.is_none());
         assert!(!runtime.capture_granted.load(Ordering::SeqCst));
-        assert!(runtime.status.label().contains("stopped delivering frames"));
+        assert!(
+            runtime
+                .status
+                .label(runtime.language)
+                .contains("stopped delivering frames")
+        );
         assert!(*hides.lock().unwrap() >= 1);
     }
 
@@ -1427,7 +1445,12 @@ mod tests {
         assert!(runtime.capture.is_none());
         assert!(runtime.controller.config().capture.restore_token.is_none());
         assert!(!runtime.capture_granted.load(Ordering::SeqCst));
-        assert!(runtime.status.label().contains("stopped delivering frames"));
+        assert!(
+            runtime
+                .status
+                .label(runtime.language)
+                .contains("stopped delivering frames")
+        );
     }
 
     #[test]
@@ -1471,7 +1494,12 @@ mod tests {
         assert!(!runtime.capture_starting);
         assert!(runtime.capture_cancel.is_none());
         assert!(runtime.controller.config().capture.restore_token.is_none());
-        assert!(runtime.status.label().contains("did not finish"));
+        assert!(
+            runtime
+                .status
+                .label(runtime.language)
+                .contains("did not finish")
+        );
     }
 
     #[test]
@@ -1500,7 +1528,7 @@ mod tests {
         assert!(runtime.capture.is_none());
         assert!(runtime.controller.config().capture.restore_token.is_none());
         assert!(!runtime.capture_granted.load(Ordering::SeqCst));
-        assert!(runtime.status.label().contains("monitor"));
+        assert!(runtime.status.label(runtime.language).contains("monitor"));
 
         let status = runtime.status.clone();
         runtime.on_capture_started(
@@ -1582,8 +1610,13 @@ mod tests {
         assert!(runtime.controller.config().capture.restore_token.is_none());
         assert!(!runtime.capture_granted.load(Ordering::SeqCst));
         assert!(*hides.lock().unwrap() >= 1);
-        assert!(runtime.status.label().contains("monitor"));
-        assert!(runtime.status.label().contains("grant capture again"));
+        assert!(runtime.status.label(runtime.language).contains("monitor"));
+        assert!(
+            runtime
+                .status
+                .label(runtime.language)
+                .contains("grant capture again")
+        );
 
         // The incomplete setup must suppress the automatic capture path; the
         // user has to request the new grant explicitly.
@@ -1670,7 +1703,12 @@ mod tests {
             assert!(runtime.capture.is_none());
             assert!(runtime.controller.config().capture.restore_token.is_none());
             assert!(!runtime.capture_granted.load(Ordering::SeqCst));
-            assert!(runtime.status.label().contains("grant capture again"));
+            assert!(
+                runtime
+                    .status
+                    .label(runtime.language)
+                    .contains("grant capture again")
+            );
         }
     }
 

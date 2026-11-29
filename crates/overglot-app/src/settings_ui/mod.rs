@@ -18,6 +18,7 @@ use overglot_bergamot::{
     current_platform, engine_dir, install_engine, resolve_engine,
 };
 use overglot_core::{EngineKind, OutputInfo, OverlayPosition};
+use overglot_i18n::{Key, Language, UiLanguage, resolve};
 use overglot_ocr::models::{HttpDownloader, ModelError, ModelManager, ModelManifest};
 use overglot_overlay::{
     output::query_outputs,
@@ -35,6 +36,7 @@ use crate::{
     models::ModelUi,
     overlay_positioner::sample_panel,
     region_picker::{PickerUiState, SharedPickerUiState, picker_request, resolve_picker_output},
+    tray::TrayStatus,
 };
 
 mod overlay;
@@ -101,12 +103,12 @@ impl CommandSink {
     }
 }
 
-fn capture_feedback(reply: &CaptureReply) -> String {
+fn capture_feedback(language: Language, reply: &CaptureReply) -> String {
     match reply {
-        CaptureReply::Started => "Запускаю захват; ожидаю системный диалог…".into(),
-        CaptureReply::StartedWithToken => "Восстанавливаю сохранённое разрешение…".into(),
-        CaptureReply::AlreadyActive => "Захват уже идёт на текущем мониторе".into(),
-        CaptureReply::Error(error) => format!("Не удалось запустить захват: {error}"),
+        CaptureReply::Started => Key::CaptureStarted.text(language).to_owned(),
+        CaptureReply::StartedWithToken => Key::CaptureRestoring.text(language).to_owned(),
+        CaptureReply::AlreadyActive => Key::CaptureAlreadyActive.text(language).to_owned(),
+        CaptureReply::Error(error) => Key::CaptureStartFailed.format(language, &[("error", error)]),
     }
 }
 
@@ -120,33 +122,38 @@ fn monitor_change_needs_renewal(previous: Option<&str>, next: Option<&str>) -> b
 fn grant_state(token_present: bool, runtime_status: &str) -> bool {
     token_present
         || matches!(
-            runtime_status,
-            "Capturing" | "Translating" | "Showing translation"
+            TrayStatus::from_code(runtime_status),
+            TrayStatus::Capturing | TrayStatus::Translating | TrayStatus::Showing
         )
 }
 
 fn needs_grant_renewal(granted: bool, runtime_status: &str) -> bool {
     !granted
-        && runtime_status
-            .to_ascii_lowercase()
-            .contains("grant capture again")
+        && matches!(
+            TrayStatus::from_code(runtime_status),
+            TrayStatus::Error(detail) if detail.to_ascii_lowercase().contains("grant capture again")
+        )
 }
 
-fn capture_permission_state(granted: bool, renewal: bool) -> (&'static str, &'static str) {
+fn capture_permission_state(
+    language: Language,
+    granted: bool,
+    renewal: bool,
+) -> (&'static str, &'static str) {
     if granted {
         (
-            "Разрешение получено",
-            "Захват разрешён для выбранного монитора.",
+            Key::CapturePermissionGranted.text(language),
+            Key::CapturePermissionGrantedHelp.text(language),
         )
     } else if renewal {
         (
-            "Нужно новое разрешение",
-            "Монитор изменён. Нажмите «Запросить захват», чтобы выбрать его в системном диалоге заново.",
+            Key::CapturePermissionRenewal.text(language),
+            Key::CapturePermissionRenewalHelp.text(language),
         )
     } else {
         (
-            "Разрешение не получено",
-            "Нажмите «Запросить захват» и выберите монитор с игрой в системном диалоге.",
+            Key::CapturePermissionMissing.text(language),
+            Key::CapturePermissionMissingHelp.text(language),
         )
     }
 }
@@ -154,18 +161,32 @@ fn capture_permission_state(granted: bool, renewal: bool) -> (&'static str, &'st
 /// The persistent UI badge. Active capture/translation phases are deliberately
 /// omitted: the pipeline cycles through them every few seconds, and showing
 /// every transient phase makes the toolbar and Overview flicker.
-fn runtime_badge(paused: bool, runtime_status: &str) -> Option<(String, Color32)> {
-    let trimmed = runtime_status.trim();
-    let normalized = trimmed.to_ascii_lowercase();
-    if normalized.starts_with("error") {
-        return Some((trimmed.to_owned(), theme::ERROR));
+fn runtime_badge(
+    language: Language,
+    paused: bool,
+    runtime_status: &str,
+) -> Option<(String, Color32)> {
+    let status = TrayStatus::from_code(runtime_status.trim());
+    if let TrayStatus::Error(detail) = &status {
+        return Some((
+            Key::StatusError.format(language, &[("detail", detail)]),
+            theme::ERROR,
+        ));
     }
     if paused {
-        return Some(("Пауза".into(), theme::WARNING));
+        return Some((Key::StatusPaused.text(language).to_owned(), theme::WARNING));
     }
-    match normalized.as_str() {
-        "" | "idle" => Some(("Ожидание".into(), theme::MUTED)),
-        "starting capture" => Some(("Запуск захвата".into(), theme::WARNING)),
+    match status {
+        TrayStatus::Idle => Some((Key::StatusIdle.text(language).to_owned(), theme::MUTED)),
+        TrayStatus::StartingCapture => Some((
+            Key::StatusStartingCapture.text(language).to_owned(),
+            theme::WARNING,
+        )),
+        TrayStatus::RuntimeUnavailable => Some((
+            Key::RuntimeNotRunning.text(language).to_owned(),
+            theme::MUTED,
+        )),
+        TrayStatus::Unknown(raw) if !raw.is_empty() => Some((raw, theme::MUTED)),
         _ => None,
     }
 }
@@ -232,27 +253,27 @@ pub(crate) enum SettingsPage {
 }
 
 impl SettingsPage {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(self, language: Language) -> &'static str {
         match self {
-            Self::Overview => "Обзор",
-            Self::Profiles => "Профили",
-            Self::Overlay => "Оверлей",
-            Self::Translation => "Перевод",
-            Self::Capture => "Захват",
-            Self::Advanced => "Дополнительно",
-            Self::Setup => "Настройка",
+            Self::Overview => Key::NavOverview.text(language),
+            Self::Profiles => Key::NavProfiles.text(language),
+            Self::Overlay => Key::NavOverlay.text(language),
+            Self::Translation => Key::NavTranslation.text(language),
+            Self::Capture => Key::NavCapture.text(language),
+            Self::Advanced => Key::NavAdvanced.text(language),
+            Self::Setup => Key::NavSetup.text(language),
         }
     }
 
-    pub(crate) fn subtitle(self) -> &'static str {
+    pub(crate) fn subtitle(self, language: Language) -> &'static str {
         match self {
-            Self::Overview => "Состояние приложения и быстрые действия",
-            Self::Profiles => "Игровые профили и переключение",
-            Self::Overlay => "Внешний вид и поведение панели перевода",
-            Self::Translation => "Языки, контекст, движки перевода и их порядок",
-            Self::Capture => "Монитор, регион субтитров и OCR-модели",
-            Self::Advanced => "Технические настройки и диагностика",
-            Self::Setup => "Шаги, которые нужно пройти до запуска перевода",
+            Self::Overview => Key::SubtitleOverview.text(language),
+            Self::Profiles => Key::SubtitleProfiles.text(language),
+            Self::Overlay => Key::SubtitleOverlay.text(language),
+            Self::Translation => Key::SubtitleTranslation.text(language),
+            Self::Capture => Key::SubtitleCapture.text(language),
+            Self::Advanced => Key::SubtitleAdvanced.text(language),
+            Self::Setup => Key::SubtitleSetup.text(language),
         }
     }
 }
@@ -359,15 +380,34 @@ pub(crate) fn save_state(draft: &SettingsDraft) -> SaveState {
     }
 }
 
-fn settings_viewport() -> egui::ViewportBuilder {
+fn settings_viewport(language: Language) -> egui::ViewportBuilder {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/overglot.png"))
         .expect("embedded settings icon is a valid PNG");
     egui::ViewportBuilder::default()
         .with_inner_size(theme::DEFAULT_WINDOW_SIZE)
         .with_min_inner_size(theme::MIN_WINDOW_SIZE)
-        .with_title("Overglot settings")
+        .with_title(Key::AppTitle.text(language))
         .with_app_id("overglot")
         .with_icon(icon)
+}
+
+pub(crate) fn interface_language_label(language: Language, option: UiLanguage) -> &'static str {
+    match option {
+        UiLanguage::System => Key::InterfaceLanguageSystem.text(language),
+        UiLanguage::Russian => Key::InterfaceLanguageRussian.text(language),
+        UiLanguage::English => Key::InterfaceLanguageEnglish.text(language),
+    }
+}
+
+fn select_interface_language(
+    draft: &mut SettingsDraft,
+    language: &mut Language,
+    selected: UiLanguage,
+) {
+    if draft.config().ui.language != selected {
+        draft.edit(|config| config.ui.language = selected);
+        *language = resolve(selected);
+    }
 }
 
 /// Opens the settings window on the calling thread. The runtime must keep the
@@ -377,8 +417,9 @@ pub fn run_settings(
     controller: SettingsController,
     handles: SettingsHandles,
 ) -> eframe::Result<()> {
+    let language = resolve(controller.config().ui.language);
     let mut options = eframe::NativeOptions {
-        viewport: settings_viewport(),
+        viewport: settings_viewport(language),
         ..Default::default()
     };
     // The runtime owns the main thread. Winit can run its event loop on the
@@ -401,6 +442,7 @@ pub fn run_settings(
 struct SettingsApp {
     controller: SettingsController,
     draft: SettingsDraft,
+    language: Language,
     page: SettingsPage,
     preview: preview::OverlayPreview,
     outputs: Vec<OutputInfo>,
@@ -476,10 +518,12 @@ impl SettingsApp {
             Err(error) => (None, Some(error.to_string())),
         };
         let active_profile_name = controller.active_profile_name().to_owned();
+        let language = resolve(controller.config().ui.language);
         let filter_patterns_input =
             filter_patterns_text(&controller.config().pipeline.filter_patterns);
         let mut app = Self {
             draft: SettingsDraft::new(controller.config()),
+            language,
             page: SettingsPage::Overview,
             preview: preview::OverlayPreview::new(),
             outputs: query_outputs().unwrap_or_default(),
@@ -558,7 +602,7 @@ impl SettingsApp {
         }
         self.last_capture_request = Some(now);
         self.capture_events = Some(self.commands.send_capture_async());
-        self.status = Some("Отправляю запрос захвата…".into());
+        self.status = Some(Key::CaptureRequesting.text(self.language).to_owned());
     }
 
     fn poll_capture_reply(&mut self) {
@@ -571,11 +615,12 @@ impl SettingsApp {
         };
         match result {
             Ok(Ok(ControlReply::Capture(reply))) => {
-                self.status = Some(capture_feedback(&reply));
+                self.status = Some(capture_feedback(self.language, &reply));
                 self.capture_events = None;
             }
             Ok(Ok(ControlReply::Error(error))) => {
-                self.status = Some(format!("Не удалось запустить захват: {error}"));
+                self.status =
+                    Some(Key::CaptureStartFailed.format(self.language, &[("error", &error)]));
                 self.capture_events = None;
             }
             Ok(Ok(ControlReply::Status(status))) => {
@@ -583,16 +628,18 @@ impl SettingsApp {
                 self.capture_events = None;
             }
             Ok(Ok(ControlReply::Ok)) => {
-                self.status = Some("Запрос захвата отправлен".into());
+                self.status = Some(Key::CaptureRequestSent.text(self.language).to_owned());
                 self.capture_events = None;
             }
             Ok(Err(error)) => {
-                self.status = Some(format!("Не удалось связаться с Overglot: {error}"));
+                self.status = Some(
+                    Key::RuntimeUnreachable.format(self.language, &[("error", &error.to_string())]),
+                );
                 self.capture_events = None;
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
-                self.status = Some("Не удалось получить ответ от Overglot".into());
+                self.status = Some(Key::RuntimeNoResponse.text(self.language).to_owned());
                 self.capture_events = None;
             }
         }
@@ -813,14 +860,17 @@ impl SettingsApp {
             if result.is_ok() {
                 self.refresh_bergamot();
                 let _ = self.send(UiCommand::SettingsChanged);
-                self.status = Some("Модель Bergamot готова".into());
+                self.status = Some(Key::BergamotModelReady.text(self.language).to_owned());
             }
             return;
         }
         if disconnected && self.bergamot.is_busy() {
             self.bergamot_events = None;
-            self.bergamot
-                .set_error("процесс загрузки моделей Bergamot неожиданно завершился");
+            self.bergamot.set_error(
+                Key::BergamotModelsWorkerExited
+                    .text(self.language)
+                    .to_owned(),
+            );
         }
     }
 
@@ -875,14 +925,17 @@ impl SettingsApp {
             self.engine.download_finished(&result);
             if result.is_ok() {
                 let _ = self.send(UiCommand::SettingsChanged);
-                self.status = Some("Движок Bergamot установлен".into());
+                self.status = Some(Key::BergamotEngineInstalled.text(self.language).to_owned());
             }
             return;
         }
         if disconnected && self.engine.is_busy() {
             self.engine_events = None;
-            self.engine
-                .set_error("процесс загрузки движка Bergamot неожиданно завершился");
+            self.engine.set_error(
+                Key::BergamotEngineWorkerExited
+                    .text(self.language)
+                    .to_owned(),
+            );
         }
     }
 
@@ -913,14 +966,14 @@ impl SettingsApp {
             if result.is_ok() {
                 self.refresh_models();
                 let _ = self.send(UiCommand::SettingsChanged);
-                self.status = Some("OCR-модели готовы".into());
+                self.status = Some(Key::OcrModelsReady.text(self.language).to_owned());
             }
             return;
         }
         if disconnected && self.model.is_busy() {
             self.model_events = None;
             self.model
-                .set_error("процесс загрузки моделей неожиданно завершился");
+                .set_error(Key::OcrModelsWorkerExited.text(self.language).to_owned());
         }
     }
 
@@ -940,7 +993,7 @@ impl SettingsApp {
             return self
                 .picker_message
                 .clone()
-                .or_else(|| Some("Выделите область субтитров на игровом экране".into()));
+                .or_else(|| Some(Key::PickerInstruction.text(self.language).to_owned()));
         }
         if self.runtime_picker {
             let snapshot = self.picker_snapshot();
@@ -964,19 +1017,24 @@ impl SettingsApp {
                         match self.controller.set_region(region) {
                             Ok(()) => {
                                 self.draft.apply_saved_region(region);
-                                self.picker_message = Some("Область субтитров сохранена".into());
-                                self.status = Some("Область субтитров сохранена".into());
+                                self.picker_message =
+                                    Some(Key::PickerSaved.text(self.language).to_owned());
+                                self.status = Some(Key::PickerSaved.text(self.language).to_owned());
                                 let _ = self.send(UiCommand::SettingsChanged);
                             }
                             Err(error) => {
-                                self.picker_message =
-                                    Some(format!("Не удалось сохранить область: {error}"));
+                                self.picker_message = Some(
+                                    Key::PickerSaveFailed
+                                        .format(self.language, &[("error", &error.to_string())]),
+                                );
                             }
                         }
                     }
                     Ok(PickerOutcome::Cancelled) => {
-                        self.picker_message = Some("Выбор области отменён".into());
-                        self.status = Some("Область не изменена".into());
+                        self.picker_message =
+                            Some(Key::PickerCancelled.text(self.language).to_owned());
+                        self.status =
+                            Some(Key::PickerRegionUnchanged.text(self.language).to_owned());
                     }
                     Err(error) => {
                         self.picker_message = Some(error.to_string());
@@ -1014,8 +1072,7 @@ impl SettingsApp {
         }
         let was_dirty = self.draft.is_dirty();
         if !self.draft.save(&mut self.controller) {
-            self.picker_message =
-                Some("Исправьте некорректные настройки перед выбором области".into());
+            self.picker_message = Some(Key::PickerDirty.text(self.language).to_owned());
             return;
         }
         if was_dirty {
@@ -1023,14 +1080,16 @@ impl SettingsApp {
         }
         if self.runtime_picker {
             let _ = self.send(UiCommand::PickRegion);
-            self.picker_message = Some("Открываю выбор области на игровом экране…".into());
+            self.picker_message = Some(Key::PickerOpening.text(self.language).to_owned());
             return;
         }
 
         let outputs = match query_outputs() {
             Ok(outputs) => outputs,
             Err(error) => {
-                self.picker_message = Some(format!("Выбор области на экране недоступен: {error}"));
+                self.picker_message = Some(
+                    Key::PickerUnavailable.format(self.language, &[("error", &error.to_string())]),
+                );
                 return;
             }
         };
@@ -1042,12 +1101,13 @@ impl SettingsApp {
             None,
             None,
             config.region,
+            self.language,
         )
         .and_then(PickerSession::start)
         {
             Ok(session) => {
                 self.standalone_picker = Some(session);
-                self.picker_message = Some("Выделите область субтитров на игровом экране".into());
+                self.picker_message = Some(Key::PickerInstruction.text(self.language).to_owned());
             }
             Err(error) => {
                 self.picker_message = Some(error.to_string());
@@ -1057,13 +1117,13 @@ impl SettingsApp {
 
     fn begin_position_selection(&mut self) {
         if self.standalone_positioner.is_some() || self.positioner_baseline.is_some() {
-            self.positioner_message = Some("Позиционирование уже открыто".into());
+            self.positioner_message =
+                Some(Key::PositionerAlreadyOpen.text(self.language).to_owned());
             return;
         }
         let was_dirty = self.draft.is_dirty();
         if !self.draft.save(&mut self.controller) {
-            self.positioner_message =
-                Some("Исправьте некорректные настройки перед позиционированием".into());
+            self.positioner_message = Some(Key::PositionerDirty.text(self.language).to_owned());
             return;
         }
         if was_dirty {
@@ -1072,11 +1132,12 @@ impl SettingsApp {
 
         if self.controls_enabled {
             if self.position_events.is_some() {
-                self.positioner_message = Some("Открываю позиционирование…".into());
+                self.positioner_message =
+                    Some(Key::PositionerOpening.text(self.language).to_owned());
                 return;
             }
             self.position_events = Some(self.commands.send_position_async());
-            self.positioner_message = Some("Открываю позиционирование…".into());
+            self.positioner_message = Some(Key::PositionerOpening.text(self.language).to_owned());
             return;
         }
 
@@ -1084,8 +1145,10 @@ impl SettingsApp {
         let outputs = match query_outputs() {
             Ok(outputs) => outputs,
             Err(error) => {
-                self.positioner_message =
-                    Some(format!("Позиционирование на экране недоступно: {error}"));
+                self.positioner_message = Some(
+                    Key::PositionerUnavailable
+                        .format(self.language, &[("error", &error.to_string())]),
+                );
                 return;
             }
         };
@@ -1102,8 +1165,9 @@ impl SettingsApp {
         {
             Ok(region) => region,
             Err(error) => {
-                self.positioner_message =
-                    Some(format!("Не удалось определить область субтитров: {error}"));
+                self.positioner_message = Some(
+                    Key::RegionUnavailable.format(self.language, &[("error", &error.to_string())]),
+                );
                 return;
             }
         };
@@ -1111,9 +1175,10 @@ impl SettingsApp {
             match KwinCaptureExclusion::start() {
                 Ok(bridge) => self.positioner_kwin = Some(bridge),
                 Err(error) => {
-                    self.positioner_message = Some(format!(
-                        "Для позиционирования поверх субтитров нужен KWin capture exclusion: {error}"
-                    ));
+                    self.positioner_message = Some(
+                        Key::PositionerNeedsKWin
+                            .format(self.language, &[("error", &error.to_string())]),
+                    );
                     return;
                 }
             }
@@ -1125,6 +1190,7 @@ impl SettingsApp {
             config.overlay.style.clone(),
             config.overlay.position,
             panel,
+            self.language,
         ) {
             Ok(request) => request,
             Err(error) => {
@@ -1136,7 +1202,7 @@ impl SettingsApp {
         match PositionSession::start(request) {
             Ok(session) => {
                 self.standalone_positioner = Some(session);
-                self.positioner_message = Some("Перетащите панель на игровом экране".into());
+                self.positioner_message = Some(Key::PositionerDrag.text(self.language).to_owned());
             }
             Err(error) => {
                 self.positioner_kwin = None;
@@ -1154,28 +1220,36 @@ impl SettingsApp {
                 self.position_events = None;
                 self.positioner_baseline = Some(self.controller.config().overlay.position);
                 self.positioner_wait_started = Some(Instant::now());
-                self.positioner_message = Some("Позиционирование на игровом экране…".into());
+                self.positioner_message =
+                    Some(Key::PositionerInProgress.text(self.language).to_owned());
                 ctx.request_repaint();
             }
             Ok(Ok(ControlReply::Error(error))) => {
                 self.position_events = None;
-                self.positioner_message =
-                    Some(format!("Не удалось открыть позиционирование: {error}"));
+                self.positioner_message = Some(
+                    Key::PositionerOpenFailed
+                        .format(self.language, &[("error", &error.to_string())]),
+                );
             }
             Ok(Ok(other)) => {
                 self.position_events = None;
-                self.positioner_message = Some(format!("Неожиданный ответ: {other:?}"));
+                self.positioner_message = Some(
+                    Key::UnexpectedReply.format(self.language, &[("other", &format!("{other:?}"))]),
+                );
             }
             Ok(Err(error)) => {
                 self.position_events = None;
-                self.positioner_message = Some(format!("Не удалось связаться с Overglot: {error}"));
+                self.positioner_message = Some(
+                    Key::RuntimeUnreachable.format(self.language, &[("error", &error.to_string())]),
+                );
             }
             Err(TryRecvError::Empty) => {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
             Err(TryRecvError::Disconnected) => {
                 self.position_events = None;
-                self.positioner_message = Some("Не удалось получить ответ от Overglot".into());
+                self.positioner_message =
+                    Some(Key::RuntimeNoResponse.text(self.language).to_owned());
             }
         }
     }
@@ -1196,18 +1270,23 @@ impl SettingsApp {
                         match self.controller.set_overlay_position(saved) {
                             Ok(()) => {
                                 self.draft.apply_saved_position(saved);
-                                self.positioner_message = Some("Позиция оверлея сохранена".into());
-                                self.status = Some("Позиция оверлея сохранена".into());
+                                self.positioner_message =
+                                    Some(Key::PositionerSaved.text(self.language).to_owned());
+                                self.status =
+                                    Some(Key::PositionerSaved.text(self.language).to_owned());
                                 let _ = self.send(UiCommand::SettingsChanged);
                             }
                             Err(error) => {
-                                self.positioner_message =
-                                    Some(format!("Не удалось сохранить позицию: {error}"));
+                                self.positioner_message = Some(
+                                    Key::PositionerSaveFailed
+                                        .format(self.language, &[("error", &error.to_string())]),
+                                );
                             }
                         }
                     }
                     Ok(PositionOutcome::Cancelled) => {
-                        self.positioner_message = Some("Позиционирование отменено".into());
+                        self.positioner_message =
+                            Some(Key::PositionerCancelled.text(self.language).to_owned());
                     }
                     Err(error) => {
                         self.positioner_message = Some(error.to_string());
@@ -1231,7 +1310,8 @@ impl SettingsApp {
         if started.elapsed() > Duration::from_secs(60) {
             self.positioner_baseline = None;
             self.positioner_wait_started = None;
-            self.positioner_message = Some("Позиционирование не завершено".into());
+            self.positioner_message =
+                Some(Key::PositionerNotFinished.text(self.language).to_owned());
             ctx.request_repaint();
             return;
         }
@@ -1241,8 +1321,8 @@ impl SettingsApp {
             self.draft.apply_saved_position(current);
             self.positioner_baseline = None;
             self.positioner_wait_started = None;
-            self.positioner_message = Some("Позиция оверлея сохранена".into());
-            self.status = Some("Позиция оверлея сохранена".into());
+            self.positioner_message = Some(Key::PositionerSaved.text(self.language).to_owned());
+            self.status = Some(Key::PositionerSaved.text(self.language).to_owned());
             ctx.request_repaint();
         } else if self.controller.active_profile_slug() != self.draft.profile_slug() {
             self.positioner_baseline = None;
@@ -1255,7 +1335,7 @@ impl SettingsApp {
             .edit(|config| config.setup.languages_confirmed = true);
         if self.draft.save(&mut self.controller) {
             let _ = self.send(UiCommand::SettingsChanged);
-            self.status = Some("Языковая пара подтверждена".into());
+            self.status = Some(Key::LanguagePairConfirmed.text(self.language).to_owned());
         }
     }
 
@@ -1270,35 +1350,40 @@ impl SettingsApp {
         let granted = grant_state(token_present, &runtime);
         self.capture_granted.store(granted, Ordering::SeqCst);
         self.grant_renewal_pending = needs_grant_renewal(granted, &runtime);
+        let capture_feedback_pending = [
+            Key::CaptureRequesting,
+            Key::CaptureStarted,
+            Key::CaptureRestoring,
+            Key::CaptureRequestSent,
+        ]
+        .iter()
+        .any(|key| self.status.as_deref() == Some(key.text(self.language)));
         if matches!(
-            runtime.trim(),
-            "Capturing" | "Translating" | "Showing translation"
-        ) && self
-            .status
-            .as_deref()
-            .is_some_and(|status| status.starts_with("Запускаю") || status.starts_with("Ожидаю"))
+            TrayStatus::from_code(runtime.trim()),
+            TrayStatus::Capturing | TrayStatus::Translating | TrayStatus::Showing
+        ) && capture_feedback_pending
         {
             self.status = None;
         }
         if self.controller.active_profile_slug() != self.draft.profile_slug() {
             if self.draft.is_dirty() {
-                self.profile_error = Some(
-                    "Активный профиль изменён извне. Сохраните настройки или перезагрузите окно."
-                        .into(),
-                );
+                self.profile_error =
+                    Some(Key::ProfileChangedExternally.text(self.language).to_owned());
             } else {
                 self.draft = SettingsDraft::new(self.controller.config());
+                self.language = resolve(self.draft.config().ui.language);
                 self.filter_patterns_input =
                     filter_patterns_text(&self.draft.config().pipeline.filter_patterns);
                 self.target_language_custom = false;
                 self.profile_rename_input = self.controller.active_profile_name().to_owned();
-                self.status = Some("Активный профиль изменён".into());
+                self.status = Some(Key::ProfileChanged.text(self.language).to_owned());
             }
         }
     }
 
     fn status_badge(&self) -> Option<(String, Color32)> {
         runtime_badge(
+            self.language,
             self.paused.load(Ordering::SeqCst),
             &self.runtime_status_text(),
         )
@@ -1314,12 +1399,24 @@ impl SettingsApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let profile = self.controller.active_profile_name().to_owned();
                 if !profile.is_empty() {
-                    theme::status_chip(ui, &format!("Профиль: {profile}"), theme::ACCENT);
+                    theme::status_chip(
+                        ui,
+                        &Key::CommonProfileChip.format(self.language, &[("profile", &profile)]),
+                        theme::ACCENT,
+                    );
                 }
                 match &state {
-                    SaveState::Saved => theme::status_chip(ui, "Сохранено", theme::SUCCESS),
-                    SaveState::Saving => theme::status_chip(ui, "Сохранение…", theme::WARNING),
-                    SaveState::Error(_) => theme::status_chip(ui, "Ошибка", theme::ERROR),
+                    SaveState::Saved => {
+                        theme::status_chip(ui, Key::CommonSaved.text(self.language), theme::SUCCESS)
+                    }
+                    SaveState::Saving => theme::status_chip(
+                        ui,
+                        Key::CommonSaving.text(self.language),
+                        theme::WARNING,
+                    ),
+                    SaveState::Error(_) => {
+                        theme::status_chip(ui, Key::CommonError.text(self.language), theme::ERROR)
+                    }
                 }
                 if let Some(status) = status {
                     ui.label(RichText::new(status).small().color(theme::MUTED));
@@ -1340,10 +1437,16 @@ impl SettingsApp {
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&error).color(theme::ERROR)).wrap());
+                        let error_text =
+                            Key::SaveFailed.format(self.language, &[("error", &error)]);
+                        ui.add(
+                            egui::Label::new(RichText::new(error_text).color(theme::ERROR)).wrap(),
+                        );
                         if let Some(target) = target
                             && target != self.page
-                            && ui.button("Открыть раздел").clicked()
+                            && ui
+                                .button(Key::CommonOpenSection.text(self.language))
+                                .clicked()
                         {
                             go_to = true;
                         }
@@ -1355,15 +1458,17 @@ impl SettingsApp {
             return true;
         }
         let runtime = self.runtime_status_text();
-        if runtime.starts_with("Error") {
-            theme::banner(ui, &runtime, theme::ERROR);
+        if let TrayStatus::Error(detail) = TrayStatus::from_code(runtime.trim()) {
+            theme::banner(
+                ui,
+                &Key::StatusError.format(self.language, &[("detail", &detail)]),
+                theme::ERROR,
+            );
             return true;
         }
         if !self.controller.warnings().is_empty() {
-            let text = format!(
-                "В конфигурации есть предупреждения: {}",
-                self.controller.warnings().len()
-            );
+            let count = self.controller.warnings().len().to_string();
+            let text = Key::ConfigWarningsCount.format(self.language, &[("count", &count)]);
             theme::banner(ui, &text, theme::WARNING);
             return true;
         }
@@ -1376,7 +1481,11 @@ impl SettingsApp {
             .last_error_field()
             .is_some_and(|field| field == prefix || field.starts_with(prefix));
         if matches && let Some(message) = self.draft.last_error_message() {
-            ui.label(RichText::new(message).small().color(theme::ERROR));
+            ui.label(
+                RichText::new(Key::SaveInvalid.format(self.language, &[("error", &message)]))
+                    .small()
+                    .color(theme::ERROR),
+            );
         }
     }
 
@@ -1386,27 +1495,33 @@ impl SettingsApp {
                 theme::status_chip(ui, &label, color);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button(RichText::new("Ещё").color(theme::MUTED), |ui| {
-                    if ui.button("Открыть папку конфига").clicked() {
-                        if let Some(dir) = self.controller.path().parent() {
-                            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                ui.menu_button(
+                    RichText::new(Key::CommonMore.text(self.language)).color(theme::MUTED),
+                    |ui| {
+                        if ui
+                            .button(Key::CommonOpenConfigFolder.text(self.language))
+                            .clicked()
+                        {
+                            if let Some(dir) = self.controller.path().parent() {
+                                let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                            }
+                            ui.close();
                         }
-                        ui.close();
-                    }
-                    if ui.button("Выход").clicked() {
-                        let _ = self.send(UiCommand::Quit);
-                        ui.close();
-                    }
-                });
+                        if ui.button(Key::CommonQuit.text(self.language)).clicked() {
+                            let _ = self.send(UiCommand::Quit);
+                            ui.close();
+                        }
+                    },
+                );
                 let paused = self.paused.load(Ordering::SeqCst);
                 let enabled = self.controls_enabled;
                 ui.add_enabled_ui(enabled, |ui| {
                     if theme::secondary_button(
                         ui,
                         if paused {
-                            "Продолжить"
+                            Key::CommonResume.text(self.language)
                         } else {
-                            "Пауза"
+                            Key::CommonPause.text(self.language)
                         },
                     )
                     .clicked()
@@ -1440,7 +1555,7 @@ impl SettingsApp {
                 let selected = self.page == page;
                 let response = ui.add_sized(
                     [ui.available_width(), 38.0],
-                    Button::new(RichText::new(page.label()).color(if selected {
+                    Button::new(RichText::new(page.label(self.language)).color(if selected {
                         theme::TEXT
                     } else {
                         theme::MUTED
@@ -1477,7 +1592,7 @@ impl SettingsApp {
                 );
                 if self.setup_incomplete() {
                     ui.label(
-                        RichText::new("Настройка не завершена")
+                        RichText::new(Key::NavigationIncomplete.text(self.language))
                             .small()
                             .color(theme::WARNING),
                     );
@@ -1521,7 +1636,7 @@ impl SettingsApp {
         }
         let page = self.page;
         ui.add_space(16.0);
-        self.page_header(ui, page.label(), page.subtitle());
+        self.page_header(ui, page.label(self.language), page.subtitle(self.language));
         if self.global_banner(ui) {
             ui.add_space(8.0);
         }
@@ -1529,7 +1644,7 @@ impl SettingsApp {
             SettingsPage::Overlay => self.overlay_page(ui),
             _ => {
                 ScrollArea::vertical()
-                    .id_salt(page.label())
+                    .id_salt(page.label(self.language))
                     .scroll_bar_visibility(theme::SCROLL_BAR_VISIBILITY)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1569,7 +1684,11 @@ impl eframe::App for SettingsApp {
                 let _ = self.send(UiCommand::SettingsChanged);
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.status = Some("Исправьте некорректные настройки перед закрытием".into());
+                self.status = Some(
+                    Key::InvalidSettingsBeforeClose
+                        .text(self.language)
+                        .to_owned(),
+                );
             }
         }
 
@@ -1652,49 +1771,68 @@ mod tests {
 
     #[test]
     fn grant_state_tracks_the_token_and_active_capture() {
-        assert!(grant_state(true, "Idle"));
-        assert!(grant_state(false, "Capturing"));
-        assert!(grant_state(false, "Translating"));
-        assert!(grant_state(false, "Showing translation"));
-        assert!(!grant_state(false, "Starting capture"));
-        assert!(!grant_state(false, "Error: no"));
+        assert!(grant_state(true, "idle"));
+        assert!(grant_state(false, "capturing"));
+        assert!(grant_state(false, "translating"));
+        assert!(grant_state(false, "showing"));
+        assert!(!grant_state(false, "starting-capture"));
+        assert!(!grant_state(false, "error:no"));
         assert!(grant_state(true, "Error: no"));
     }
 
     #[test]
     fn renewal_state_requires_a_missing_grant_and_an_explicit_runtime_error() {
-        assert!(!needs_grant_renewal(true, "Capturing"));
-        assert!(!needs_grant_renewal(false, "Idle"));
+        assert!(!needs_grant_renewal(true, "capturing"));
+        assert!(!needs_grant_renewal(false, "idle"));
         assert!(needs_grant_renewal(
             false,
-            "Error: Game monitor changed: grant capture again"
+            "error:Game monitor changed: grant capture again"
         ));
-        assert!(!needs_grant_renewal(false, "Starting capture"));
+        assert!(!needs_grant_renewal(false, "starting-capture"));
     }
 
     #[test]
     fn capture_permission_copy_distinguishes_missing_and_renewal() {
         assert_eq!(
-            capture_permission_state(false, true).0,
+            capture_permission_state(Language::Russian, false, true).0,
             "Нужно новое разрешение"
         );
         assert_eq!(
-            capture_permission_state(false, false).0,
+            capture_permission_state(Language::Russian, false, false).0,
             "Разрешение не получено"
         );
         assert_eq!(
-            capture_permission_state(true, false).0,
-            "Разрешение получено"
+            capture_permission_state(Language::English, true, false).0,
+            "Permission granted"
         );
-        assert!(capture_permission_state(false, true).1.contains("заново"));
+        assert!(
+            capture_permission_state(Language::Russian, false, true)
+                .1
+                .contains("заново")
+        );
     }
 
     #[test]
-    fn capture_feedback_reports_the_runtime_outcome() {
-        assert!(capture_feedback(&CaptureReply::Started).contains("системный диалог"));
-        assert!(capture_feedback(&CaptureReply::StartedWithToken).contains("Восстанавливаю"));
-        assert!(capture_feedback(&CaptureReply::AlreadyActive).contains("уже идёт"));
-        assert!(capture_feedback(&CaptureReply::Error("denied".into())).contains("denied"));
+    fn capture_feedback_reports_the_runtime_outcome_in_both_languages() {
+        assert!(
+            capture_feedback(Language::Russian, &CaptureReply::Started)
+                .contains("системный диалог")
+        );
+        assert!(
+            capture_feedback(Language::English, &CaptureReply::Started).contains("system dialog")
+        );
+        assert!(
+            capture_feedback(Language::Russian, &CaptureReply::StartedWithToken)
+                .contains("Восстанавливаю")
+        );
+        assert!(
+            capture_feedback(Language::English, &CaptureReply::AlreadyActive)
+                .contains("already active")
+        );
+        assert!(
+            capture_feedback(Language::Russian, &CaptureReply::Error("denied".into()))
+                .contains("denied")
+        );
     }
 
     #[test]
@@ -1708,24 +1846,58 @@ mod tests {
     #[test]
     fn runtime_badges_show_only_stable_states() {
         assert_eq!(
-            runtime_badge(false, "Starting capture"),
+            runtime_badge(Language::Russian, false, "starting-capture"),
             Some(("Запуск захвата".into(), theme::WARNING))
         );
-        assert_eq!(runtime_badge(false, "Capturing"), None);
-        assert_eq!(runtime_badge(false, "Translating"), None);
-        assert_eq!(runtime_badge(false, "Showing translation"), None);
+        assert_eq!(runtime_badge(Language::Russian, false, "capturing"), None);
+        assert_eq!(runtime_badge(Language::Russian, false, "translating"), None);
+        assert_eq!(runtime_badge(Language::Russian, false, "showing"), None);
         assert_eq!(
-            runtime_badge(false, "Idle"),
+            runtime_badge(Language::Russian, false, "idle"),
             Some(("Ожидание".into(), theme::MUTED))
         );
         assert_eq!(
-            runtime_badge(true, "Capturing"),
+            runtime_badge(Language::English, false, "idle"),
+            Some(("Idle".into(), theme::MUTED))
+        );
+        assert_eq!(
+            runtime_badge(Language::Russian, true, "capturing"),
             Some(("Пауза".into(), theme::WARNING))
         );
         assert_eq!(
-            runtime_badge(false, "Error: boom"),
+            runtime_badge(Language::Russian, false, "error:boom"),
+            Some(("Ошибка: boom".into(), theme::ERROR))
+        );
+        assert_eq!(
+            runtime_badge(Language::English, false, "error:boom"),
             Some(("Error: boom".into(), theme::ERROR))
         );
+        assert_eq!(
+            runtime_badge(Language::English, false, "legacy-status"),
+            Some(("legacy-status".into(), theme::MUTED))
+        );
+        assert_eq!(
+            runtime_badge(Language::English, false, "runtime-unavailable"),
+            Some(("overglot is not running".into(), theme::MUTED))
+        );
+        assert_eq!(
+            runtime_badge(Language::Russian, false, "runtime-unavailable"),
+            Some(("overglot не запущен".into(), theme::MUTED))
+        );
+    }
+
+    #[test]
+    fn paused_and_renewal_checks_use_stable_codes() {
+        assert!(TrayStatus::from_code("paused").is_paused());
+        assert!(needs_grant_renewal(
+            false,
+            "error:please grant capture again for the new monitor"
+        ));
+        assert!(!needs_grant_renewal(
+            true,
+            "error:please grant capture again for the new monitor"
+        ));
+        assert!(!needs_grant_renewal(false, "capturing"));
     }
 
     #[test]
@@ -1744,14 +1916,93 @@ mod tests {
 
     #[test]
     fn settings_viewport_uses_the_application_identity_and_icon() {
-        let viewport = settings_viewport();
-        assert_eq!(viewport.app_id.as_deref(), Some("overglot"));
-        assert!(viewport.icon.is_some());
-        assert_eq!(viewport.title.as_deref(), Some("Overglot settings"));
+        let english = settings_viewport(Language::English);
+        assert_eq!(english.app_id.as_deref(), Some("overglot"));
+        assert!(english.icon.is_some());
+        assert_eq!(english.title.as_deref(), Some("Overglot settings"));
         assert_eq!(
-            viewport.inner_size.map(|size| [size.x, size.y]),
+            english.inner_size.map(|size| [size.x, size.y]),
             Some(theme::DEFAULT_WINDOW_SIZE)
         );
+
+        let russian = settings_viewport(Language::Russian);
+        assert_eq!(russian.title.as_deref(), Some("Настройки Overglot"));
+    }
+
+    #[test]
+    fn overview_and_profile_actions_are_localized() {
+        assert_eq!(
+            Key::SetupComplete.text(Language::Russian),
+            "Настройка завершена"
+        );
+        assert_eq!(Key::SetupComplete.text(Language::English), "Setup complete");
+        assert_eq!(Key::ProfilesCreate.text(Language::Russian), "Создать");
+        assert_eq!(Key::ProfilesCreate.text(Language::English), "Create");
+        assert_eq!(
+            Key::ProfileSelected.format(Language::English, &[("name", "Elden Ring")]),
+            "Profile selected: Elden Ring"
+        );
+        assert_eq!(
+            Key::ProfileSelected.format(Language::Russian, &[("name", "Elden Ring")]),
+            "Профиль выбран: Elden Ring"
+        );
+    }
+
+    #[test]
+    fn navigation_and_setup_labels_are_localized() {
+        assert_eq!(SettingsPage::Overview.label(Language::Russian), "Обзор");
+        assert_eq!(SettingsPage::Overview.label(Language::English), "Overview");
+        assert_eq!(
+            SettingsPage::Translation.subtitle(Language::English),
+            "Languages, context, translation engines, and their order"
+        );
+        assert_eq!(
+            pages::setup_label(
+                overglot_settings::SetupItem::CapturePermission,
+                Language::English
+            ),
+            "Capture permission"
+        );
+        assert_eq!(
+            pages::setup_label(
+                overglot_settings::SetupItem::CapturePermission,
+                Language::Russian
+            ),
+            "Разрешение на захват"
+        );
+    }
+
+    #[test]
+    fn interface_language_labels_cover_both_languages() {
+        assert_eq!(
+            interface_language_label(Language::Russian, UiLanguage::System),
+            "Системный"
+        );
+        assert_eq!(
+            interface_language_label(Language::English, UiLanguage::English),
+            "English"
+        );
+        assert_eq!(
+            interface_language_label(Language::Russian, UiLanguage::Russian),
+            "Русский"
+        );
+    }
+
+    #[test]
+    fn selecting_an_interface_language_updates_the_draft_and_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overglot").join("config.toml");
+        let controller = SettingsController::load(path);
+        let mut draft = SettingsDraft::new(controller.config());
+        let mut language = Language::Russian;
+
+        select_interface_language(&mut draft, &mut language, UiLanguage::English);
+        assert_eq!(language, Language::English);
+        assert_eq!(draft.config().ui.language, UiLanguage::English);
+        assert!(draft.is_dirty());
+
+        select_interface_language(&mut draft, &mut language, UiLanguage::English);
+        assert_eq!(language, Language::English);
     }
 
     #[test]

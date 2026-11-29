@@ -14,6 +14,7 @@ use std::{
 use overglot_core::{
     ManualPosition, OutputInfo, OverlayPosition, OverlayStyle, PanelContent, PanelEntry, PixelRect,
 };
+use overglot_i18n::{Key, Language};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     output::{OutputHandler, OutputState},
@@ -59,8 +60,9 @@ use crate::{
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
-pub const POSITION_INSTRUCTION: &str =
-    "Drag the panel · Enter or double-click: save · Esc or right-click: cancel";
+pub fn position_instruction(language: Language) -> &'static str {
+    Key::PositionerInstructionBanner.text(language)
+}
 const DIM_ALPHA: u8 = 90;
 const DIM_WORD: u32 = u32::from_ne_bytes([0, 0, 0, DIM_ALPHA]);
 const FOOTPRINT_WORD: u32 = u32::from_ne_bytes([0, 0, 0, 140]);
@@ -109,6 +111,7 @@ pub struct PositionRequest {
     style: OverlayStyle,
     position: OverlayPosition,
     panel: PanelContent,
+    language: Language,
 }
 
 impl PositionRequest {
@@ -139,7 +142,18 @@ impl PositionRequest {
             style,
             position,
             panel,
+            language: Language::Russian,
         })
+    }
+
+    /// Sets the language used for the instruction banner.
+    pub fn with_language(mut self, language: Language) -> Self {
+        self.language = language;
+        self
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
     }
 
     pub fn output(&self) -> &OutputInfo {
@@ -675,7 +689,7 @@ fn setup(
     let fallback_height = request.output().logical_height();
     let banner = renderer
         .render(
-            POSITION_INSTRUCTION,
+            position_instruction(request.language()),
             &banner_style(physical_output_width, scale),
             physical_output_width,
         )
@@ -1412,6 +1426,22 @@ mod tests {
         session.cancel();
         let outcome = session.wait().expect("positioner closes");
         assert!(outcome.is_cancelled());
+    }
+
+    #[test]
+    fn position_instruction_is_localized() {
+        assert!(position_instruction(Language::Russian).contains("сохранить"));
+        assert!(position_instruction(Language::English).contains("save"));
+        let request = PositionRequest::new(
+            output(),
+            PixelRect::new(10, 10, 100, 100).unwrap(),
+            OverlayStyle::default(),
+            OverlayPosition::default(),
+            PanelContent::new(vec![PanelEntry::current("position me")]),
+        )
+        .unwrap()
+        .with_language(Language::English);
+        assert_eq!(request.language(), Language::English);
     }
 
     #[test]

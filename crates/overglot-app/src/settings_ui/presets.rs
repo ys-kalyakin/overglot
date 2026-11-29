@@ -1,6 +1,7 @@
 //! Overlay appearance presets and resets.
 
 use overglot_core::{OverlayStyle, Rgba};
+use overglot_i18n::{Key, Language};
 use overglot_settings::Config;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,12 +20,12 @@ impl OverlayPreset {
         Self::HighContrast,
     ];
 
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(self, language: Language) -> &'static str {
         match self {
-            Self::Default => "По умолчанию",
-            Self::Cinema => "Кино",
-            Self::Compact => "Компактно",
-            Self::HighContrast => "Контраст",
+            Self::Default => Key::OverlayPresetDefault.text(language),
+            Self::Cinema => Key::OverlayPresetCinema.text(language),
+            Self::Compact => Key::OverlayPresetCompact.text(language),
+            Self::HighContrast => Key::OverlayPresetHighContrast.text(language),
         }
     }
 
@@ -171,6 +172,19 @@ mod tests {
             assert!(style.max_width_px >= 100, "{preset:?}");
             assert!((0.0..=1.0).contains(&style.previous_alpha), "{preset:?}");
         }
+    }
+
+    #[test]
+    fn preset_labels_are_localized() {
+        assert_eq!(
+            OverlayPreset::Default.label(Language::Russian),
+            "По умолчанию"
+        );
+        assert_eq!(OverlayPreset::Default.label(Language::English), "Default");
+        assert_eq!(
+            OverlayPreset::HighContrast.label(Language::English),
+            "High contrast"
+        );
     }
 
     #[test]

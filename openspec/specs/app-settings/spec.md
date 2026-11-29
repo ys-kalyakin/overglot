@@ -245,8 +245,39 @@ The settings UI SHALL show OCR model state (missing, downloading, ready, error),
 - **WHEN** a model is missing or corrupt
 - **THEN** the user can trigger a repair that replaces it and re-enables OCR after verification
 
+### Requirement: Global interface language setting
+The system SHALL persist a global interface-language setting in the `[ui]` section of the global configuration with the values `system`, `ru`, and `en`. The setting SHALL default to `system` when missing and SHALL be independent of game profiles. The settings window SHALL expose a labeled selector on the Overview page and SHALL save a valid selection through the normal debounced save flow. An unrecognized persisted value SHALL produce a warning and fall back to `system`.
+
+#### Scenario: Selector location and contents
+- **WHEN** the user opens the Overview page
+- **THEN** a visible interface-language selector offers System, Russian, and English and marks the saved value
+
+#### Scenario: Save a selection
+- **WHEN** the user selects a language and pauses
+- **THEN** the window reports `Saved` and the global configuration contains `[ui].language` with the selected value
+
+#### Scenario: Apply immediately
+- **WHEN** the user changes the interface language
+- **THEN** the open settings window and the running tray use the new language without restarting the application
+
+#### Scenario: Global scope
+- **WHEN** the user edits the interface language
+- **THEN** the UI indicates that the setting is global and it is not written to the active game profile
+
+#### Scenario: Profile switch keeps the language
+- **WHEN** the active profile changes
+- **THEN** the interface language stays at the global value and no profile file receives a language key
+
+#### Scenario: Missing setting
+- **WHEN** the global configuration has no `[ui]` section or no `language` key
+- **THEN** the selector shows System, the locale is used, and no error is reported
+
+#### Scenario: Unrecognized setting
+- **WHEN** the global configuration stores an unsupported interface-language value
+- **THEN** the selector shows System, a configuration warning names the field, and startup continues
+
 ### Requirement: Tray controls and status
-The application SHALL provide a tray entry with pause or resume, select subtitle region, position overlay, a Profiles submenu, open settings, and quit actions, and SHALL expose the current status: capturing, translating, paused, or error, plus the active profile. The status SHALL reflect the actual pipeline state.
+The application SHALL provide a tray entry with pause or resume, select subtitle region, position overlay, a Profiles submenu, open settings, and quit actions, and SHALL expose the current status: capturing, translating, paused, or error, plus the active profile. The status SHALL reflect the actual pipeline state. Tray actions, status, and tooltip SHALL be presented in the resolved interface language.
 
 #### Scenario: Pause and resume
 - **WHEN** the user chooses pause and later resume from the tray
@@ -271,6 +302,18 @@ The application SHALL provide a tray entry with pause or resume, select subtitle
 #### Scenario: Quit
 - **WHEN** the user quits from the tray
 - **THEN** capture stops, requests are cancelled, and the overlay is removed
+
+#### Scenario: Tray language change
+- **WHEN** the user changes the interface language while the runtime is running
+- **THEN** tray actions, status, and tooltip update to the new language without restarting the runtime
+
+#### Scenario: Tray status matches settings
+- **WHEN** the same pipeline status is shown in the tray and the settings window
+- **THEN** both display the same localized label for the resolved interface language and the underlying status identifier is unchanged
+
+#### Scenario: Localization does not alter actions
+- **WHEN** the user selects a tray action in either language
+- **THEN** the same control command is sent as before and the action behavior is unchanged
 
 ### Requirement: First-run setup
 On first run and whenever a profile with an incomplete setup becomes active, the system SHALL guide the user through capture permission, on-screen region selection, language pair, translation provider selection, optional credential entry, and OCR models in a dedicated Setup page. Capture permission, credential, and OCR models are global; region and language pair are per profile. The Setup entry SHALL be visible only while at least one required item is incomplete. Translation SHALL NOT start until all required items for the active profile are complete. A credential-free local endpoint SHALL NOT require a key. Region selection SHALL be available before capture permission is granted.
