@@ -32,6 +32,10 @@ const TOKEN_RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(120);
 const PORTAL_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 const PORTAL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// D-Bus connection creation and session setup are local operations. Bound
+/// them separately so a dead shared connection cannot leave an attempt stuck
+/// before it has even asked the portal for a dialog.
+const PORTAL_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn start_timeout(used_token: bool) -> Duration {
     if used_token {
@@ -456,13 +460,38 @@ async fn open_portal(
         return Err(CaptureError::Cancelled);
     }
     let used_token = request.restore_token().is_some();
-    let proxy = Screencast::new()
-        .await
-        .map_err(|error| map_portal_error(error, false))?;
-    let session = proxy
-        .create_session(CreateSessionOptions::default())
-        .await
-        .map_err(|error| map_portal_error(error, false))?;
+
+    // `ashpd`'s convenience constructor caches one process-global D-Bus
+    // connection. Once the first portal thread exits that connection can no
+    // longer service new proxies, so every reconnect hangs before it sends a
+    // single ScreenCast call. Give each attempt its own connection instead.
+    let setup = async {
+        let connection = ashpd::zbus::Connection::session().await.map_err(|error| {
+            CaptureError::Unavailable(format!(
+                "could not connect to the D-Bus session bus: {error}"
+            ))
+        })?;
+        let proxy = Screencast::with_connection(connection)
+            .await
+            .map_err(|error| map_portal_error(error, used_token))?;
+        let session = proxy
+            .create_session(CreateSessionOptions::default())
+            .await
+            .map_err(|error| map_portal_error(error, used_token))?;
+        Ok::<_, CaptureError>((proxy, session))
+    };
+    let (proxy, session) = tokio::select! {
+        result = tokio::time::timeout(PORTAL_SETUP_TIMEOUT, setup) => match result {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(CaptureError::Backend(
+                    "the portal did not respond while creating the capture session".into(),
+                ));
+            }
+        },
+        _ = cancel.cancelled() => return Err(CaptureError::Cancelled),
+    };
 
     match tokio::time::timeout(
         start_timeout(used_token),

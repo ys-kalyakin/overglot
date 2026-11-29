@@ -196,6 +196,11 @@ also works for the lifetime of one stream but is less safe across reconnects.
   new portal session; the stored token usually suppresses the dialog, but the
   portal may ask again after a revocation or identity change. A monitor change
   clears the token first, so the reconnect always asks for the new monitor.
+- Every attempt opens its own D-Bus connection and ScreenCast proxy. A previous
+  portal thread therefore cannot leave a stale process-global connection for
+  the next attempt. Connection creation, proxy setup, and `CreateSession` are
+  bounded by 10 seconds and observe cancellation, so an unresponsive setup is
+  reported and a later reconnect can start without restarting the application.
 - `FrameSource::ended_reason()` carries a human-readable cause when known
   (`capture stream from HDMI-A-1 ended`, `capture stopped`, or a
   GStreamer/reader error). The captured output name comes from the portal

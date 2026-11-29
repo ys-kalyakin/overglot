@@ -68,7 +68,31 @@ fn live_portal_capture_writes_full_and_cropped_frames() {
         source.ended_reason()
     );
 
+    let restore_token = source.info().restore_token().cloned();
     backend.stop();
     assert!(source.is_ended());
     assert!(frames >= 10, "only {frames} frames arrived in 10 seconds");
+
+    // Regression: a second portal session in the same process must not reuse
+    // the stale process-global D-Bus connection from the first session.
+    let mut second_request = CaptureRequest::new(4, Region::default()).expect("request");
+    if let Some(token) = restore_token {
+        second_request = second_request.with_restore_token(token.expose().to_owned());
+    }
+    let mut second = backend
+        .start(second_request)
+        .expect("second portal capture started");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut second_frames = 0u64;
+    while Instant::now() < deadline && !second.is_ended() {
+        if second.latest().is_some() {
+            second_frames += 1;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    backend.stop();
+    assert!(
+        second_frames >= 5,
+        "only {second_frames} frames arrived in the second session"
+    );
 }
