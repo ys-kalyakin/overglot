@@ -118,8 +118,8 @@ are global.
   translation even when it passes the length threshold. This keeps numbers in
   the subtitle region from being turned into invented lines.
 - Pause/resume, profile selection, settings, region selection, overlay
-  positioning, and quit are available from the tray icon. **Position overlay…**
-  opens the same drag session as the Overlay page.
+  positioning, translation history, and quit are available from the tray
+  icon. **Position overlay…** opens the same drag session as the Overlay page.
 - `overglot settings` opens the same settings window; if the app is already
   running, the request is forwarded to that instance.
 - `overglot capture` asks the running instance to start or reconnect capture.
@@ -127,6 +127,11 @@ are global.
   region picker. With no running instance it opens the picker directly and
   saves a confirmed region in the active profile. See
   [region-picker.md](region-picker.md).
+- `overglot history` asks the running instance to open or close the fullscreen
+  translation-history reader. Bind it to a key in KDE System Settings →
+  Shortcuts → Custom. The reader shows the latest 200 displayed lines with the
+  translation and its source, pauses OCR while it is open, and restores the
+  overlay when it closes. See [overlay.md](overlay.md).
 - `overglot profiles` lists profiles; `overglot profile NAME` selects one
   through the running instance. Selecting a profile sets it active in the
   global config and applies its region, languages, game information, and
@@ -386,6 +391,16 @@ engine are the only other network traffic.
 When a fallback chain is configured, a line may be sent to more than one
 enabled engine: the primary first, then the next engine when the attempt
 fails.
+
+## Live verification checklist
+
+- Open the translation-history reader from the tray and with `overglot history`
+  over a fullscreen game. Verify paging with Up/Down, PgUp/PgDn, Home/End, and
+  the wheel; Esc, Enter, and right-click close it and return input to the game;
+  the latest overlay panel returns; a request is refused while the region
+  picker or positioning session is open; switching the game profile clears the
+  list; and changing the interface language updates the reader while it is
+  open.
 
 ## Current limitations
 

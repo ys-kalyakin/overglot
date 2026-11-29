@@ -7,17 +7,19 @@ overglot              # run the pipeline and tray
 overglot settings     # open the settings window
 overglot capture      # ask the running instance to start capture
 overglot pick-region  # choose the subtitle area on the game screen
+overglot history      # show or close the translation-history reader
 overglot profiles     # list profiles and mark the active one
 overglot profile NAME # select a profile through the running instance
 overglot launch --profile NAME -- COMMAND...
                       # activate a profile, start Overglot if needed, run COMMAND
 ```
 
-If an Overglot instance is already running, `settings`, `capture`, and
-`pick-region` are forwarded over the single-instance control socket and the
-command exits. A standalone `overglot settings` opens its own window when no
-instance is running; a standalone `overglot pick-region` opens the picker
-itself.
+If an Overglot instance is already running, `settings`, `capture`,
+`pick-region`, and `history` are forwarded over the single-instance control
+socket and the command exits. A standalone `overglot settings` opens its own
+window when no instance is running; a standalone `overglot pick-region` opens
+the picker itself. `overglot history` needs a running instance because the
+history lives in its memory.
 
 The running instance opens settings as a separate process and applies saved
 changes through the control socket. Closing that window ends only the settings
@@ -287,6 +289,32 @@ tray, opens a fullscreen layer-shell session on the game monitor.
 - If layer-shell, the game output, or KWin capture exclusion is unavailable,
   the session does not open and the page reports the reason.
 
+## Translation history reader
+
+**История перевода…** in the tray, or `overglot history`, opens a fullscreen
+layer-shell reader on the game monitor. The reader shows the latest 200
+dialogue lines that entered the overlay: the translation as primary text, the
+recognized source below it in a dimmed smaller style, and a warning marker for
+a failed translation. It opens on the newest entry.
+
+- Up/Down move one entry, PgUp/PgDn move one page, Home/End jump to the ends,
+  and the pointer wheel scrolls. Esc, Enter, or a right-click closes.
+- While the reader is open, OCR frame forwarding pauses and the passive overlay
+  is hidden. Translations already in flight still finish and update the list.
+  Closing restores the latest overlay panel and input to the game.
+- The reader and the region picker or positioning session are mutually
+  exclusive. A request made while another session is open reports the conflict
+  instead of stacking surfaces.
+- History survives pause, resume, and settings changes. It is cleared when the
+  active game profile changes and when Overglot exits, and it is never written
+  to disk or logs.
+- A second tray request or `overglot history` closes an open reader. To bind it
+  to a key, add `overglot history` as a custom shortcut in KDE System Settings →
+  Shortcuts → Custom.
+- If layer-shell, the game output, or the reader surface is unavailable, the
+  reader does not open, the tray status carries an error, and the overlay and
+  pipeline keep running.
+
 ## Languages and context
 
 The language, context, game-information, and engine controls are on the
@@ -535,6 +563,8 @@ The StatusNotifierItem menu shows the current status and provides:
 - **Pause / Resume** — follows the pipeline pause behavior: sampling, OCR, and
   translation stop, the overlay hides, and the cache/context are preserved.
 - **Select subtitle region…** — opens the on-screen picker on the game monitor.
+- **Translation history…** — opens or closes the fullscreen history reader on
+  the game monitor.
 - **Settings…** — opens the settings window.
 - **Quit** — cancels work, stops capture, destroys the overlay, and exits.
 
@@ -556,6 +586,7 @@ accepts newline-delimited commands:
 | `pause` | Pause the pipeline |
 | `resume` | Resume the pipeline |
 | `pick-region` | Open the on-screen subtitle-region picker |
+| `history` | Open or close the translation-history reader |
 | `quit` | Shut down |
 | `status` | Reply with the current status |
 
@@ -570,13 +601,16 @@ panel ranges, the `max_lines` deprecation warning, the on-screen selection
 state and input mapping, output resolution, picker confirm/cancel/error
 handling, pipeline suppression while picking, credential precedence and
 masking, setup checklist transitions, model UI transitions, tray status/menu
-actions, and the control socket protocol/permissions. Settings tests also
-cover page availability and default pages, save-state derivation, error-field
-mapping, preview content and rendering, preset values and matching, group and
-section resets, preview placement/focus, opacity conversion, manual-mode
-disabling, the readable type scale, the hidden scrollbar with page-key
-scrolling, and the default/minimum window sizes. The KDE visual checks (tray menu, settings
-navigation, live preview, presets and resets, inline errors, narrow layout, live
-picker over a fullscreen game, focus return, credential masking, model
-download/remove, and a live overlay update after auto-save) are part of the
-end-to-end verification.
+actions, translation-history recording and retention, reader page math and
+rendering, reader open/close/toggle and session conflicts, OCR forwarding while
+the reader is open, and the control socket protocol/permissions. Settings tests
+also cover page availability and default pages, save-state derivation,
+error-field mapping, preview content and rendering, preset values and matching,
+group and section resets, preview placement/focus, opacity conversion,
+manual-mode disabling, the readable type scale, the hidden scrollbar with
+page-key scrolling, and the default/minimum window sizes. The KDE visual checks
+(tray menu, settings navigation, live preview, presets and resets, inline
+errors, narrow layout, live picker over a fullscreen game, focus return,
+credential masking, model download/remove, the history reader over a fullscreen
+game, and a live overlay update after auto-save) are part of the end-to-end
+verification.

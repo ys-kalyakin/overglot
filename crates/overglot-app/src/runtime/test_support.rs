@@ -11,16 +11,18 @@ use std::{
 use async_trait::async_trait;
 use overglot_capture::mapping::{GeometryMapping, calibrate};
 use overglot_core::{
-    CaptureInfo, EngineKind, Frame, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle,
-    OverlayRequest, PanelContent, RedactionRegistry, TranslationError, TranslationRequest,
-    Translator,
+    CaptureInfo, EngineKind, Frame, HistoryEntry, OverlayBackend, OverlayError, OverlayEvent,
+    OverlayHandle, OverlayRequest, PanelContent, RedactionRegistry, TranslationError,
+    TranslationRequest, Translator,
 };
+use overglot_i18n::Language;
 use overglot_overlay::picker::{PickerError, PickerOutcome};
 use overglot_overlay::positioner::{PositionOutcome, PositionerError};
 use overglot_settings::SettingsController;
 use std::sync::atomic::Ordering;
 
 use super::Runtime;
+use crate::history::ActiveHistoryReader;
 use crate::overlay_positioner::ActivePositioner;
 use crate::region_picker::ActivePicker;
 use crate::translation_service::TranslationService;
@@ -177,6 +179,51 @@ pub(super) fn fake_positioner(
         result,
         cancelled: false,
     })
+}
+
+pub(super) type HistoryReaderUpdates = Arc<Mutex<Vec<(usize, Language)>>>;
+pub(super) type HistoryReaderCancels = Arc<Mutex<usize>>;
+pub(super) type HistoryReaderResults = Arc<Mutex<VecDeque<Result<(), String>>>>;
+
+pub(super) struct FakeHistoryReader {
+    updates: HistoryReaderUpdates,
+    cancels: HistoryReaderCancels,
+    results: HistoryReaderResults,
+}
+
+impl ActiveHistoryReader for FakeHistoryReader {
+    fn try_result(&mut self) -> Option<Result<(), String>> {
+        self.results.lock().unwrap().pop_front()
+    }
+
+    fn update(&mut self, entries: Vec<HistoryEntry>, language: Language) {
+        self.updates.lock().unwrap().push((entries.len(), language));
+    }
+
+    fn cancel(&mut self) {
+        *self.cancels.lock().unwrap() += 1;
+    }
+}
+
+pub(super) fn fake_history_reader() -> (
+    Box<dyn ActiveHistoryReader>,
+    HistoryReaderUpdates,
+    HistoryReaderCancels,
+    HistoryReaderResults,
+) {
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let cancels = Arc::new(Mutex::new(0));
+    let results = Arc::new(Mutex::new(VecDeque::new()));
+    (
+        Box::new(FakeHistoryReader {
+            updates: Arc::clone(&updates),
+            cancels: Arc::clone(&cancels),
+            results: Arc::clone(&results),
+        }),
+        updates,
+        cancels,
+        results,
+    )
 }
 
 #[async_trait]

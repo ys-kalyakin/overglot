@@ -69,6 +69,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("history") => {
+            if let Err(error) = history_command() {
+                eprintln!("overglot: {error}");
+                std::process::exit(1);
+            }
+        }
         Some("profiles") => {
             if let Err(error) = profiles_command() {
                 eprintln!("overglot: {error}");
@@ -118,6 +124,7 @@ fn print_help() {
          overglot capture      ask the running instance to start capture\n  \
          overglot capture-once grant capture, save a 10 s sample, and store the token\n  \
          overglot pick-region  choose the subtitle area directly on the game screen\n  \
+         overglot history      show or close the translation-history reader\n  \
          overglot profiles     list game profiles and mark the active one\n  \
          overglot profile NAME select a game profile through the running instance\n  \
          overglot launch --profile NAME -- COMMAND...\n  \
@@ -217,6 +224,19 @@ fn profiles_command() -> Result<(), Box<dyn Error>> {
         println!("{marker} {} ({}){state}", summary.name, summary.slug);
     }
     Ok(())
+}
+
+fn history_command() -> Result<(), Box<dyn Error>> {
+    let socket = control_socket_path();
+    match ControlClient::send(&socket, ControlCommand::History) {
+        Ok(ControlReply::Ok) => Ok(()),
+        Ok(ControlReply::Error(error)) => {
+            Err(format!("could not open translation history: {error}").into())
+        }
+        Ok(ControlReply::Status(_)) => Err("unexpected status reply from overglot".into()),
+        Ok(ControlReply::Capture(_)) => Err("unexpected capture reply from overglot".into()),
+        Err(error) => Err(format!("overglot is not running: {error}").into()),
+    }
 }
 
 fn profile_command(name: &str) -> Result<(), Box<dyn Error>> {

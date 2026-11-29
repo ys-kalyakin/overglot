@@ -11,6 +11,7 @@ mod color;
 mod credentials;
 mod frame;
 mod geometry;
+mod history;
 mod language;
 mod ocr;
 mod overlay;
@@ -26,6 +27,7 @@ pub use credentials::{
 };
 pub use frame::{Frame, FrameError};
 pub use geometry::{GeometryError, MIN_REGION_HEIGHT_PX, MIN_REGION_WIDTH_PX, PixelRect, Region};
+pub use history::{HistoryEntry, HistoryState};
 pub use language::{Language, SourceLanguage, SourceLanguageError};
 pub use ocr::{OcrEngine, OcrError, OcrOutcome};
 pub use overlay::{

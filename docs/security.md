@@ -9,6 +9,7 @@
 | OCR | Cropped pixels, recognized text | No |
 | Translation request | Subtitle text, target language, up to 3 previous lines, game notes | Yes, to the configured provider |
 | Translation cache | Recognized subtitle text, translations, game notes | No, local owner-only journal |
+| Translation history | Source text and translations of the latest 200 displayed lines | No, memory only; cleared on exit or profile change |
 | Game profiles | Region, languages, game notes, setup confirmations | No, local owner-only files |
 | Overlay | Translated text | No |
 | Model download | HTTPS GET of pinned model files | Inbound only |
@@ -18,6 +19,11 @@ No image data is encoded, attached, or uploaded. The provider request body is
 plain chat messages; `crates/overglot-translation/tests/deepseek.rs` asserts
 that the body has only `messages`/`content` and no image, image URL, attachment,
 or file fields.
+
+The translation-history reader keeps the latest 200 lines that entered the
+overlay in runtime memory. The records are never written to disk or to logs,
+survive pause and settings changes, and are cleared when the game profile
+changes or the process exits.
 
 ## Secrets
 
@@ -71,7 +77,8 @@ spike scripts under `spikes/` are not part of the application.
 - The first process binds `$XDG_RUNTIME_DIR/overglot/control.sock` and creates
   the directory with `0700` and the socket with `0600`.
 - A second process can only open the settings window, pause/resume, request
-  status, or quit; it cannot inject arbitrary commands.
+  status, select a profile, open the picker or positioning session, toggle the
+  history reader, or quit; it cannot inject arbitrary commands.
 - A stale socket file is detected by a failed connect and replaced.
 - A second instance cannot start a second capture session or overlay.
 
@@ -84,6 +91,7 @@ spike scripts under `spikes/` are not part of the application.
 | Owner-only config | `overglot-settings/tests/config.rs` mode assertion |
 | Owner-only translation cache | `overglot-translation/tests/persistent.rs` mode assertion |
 | Cache text stays local | journal under `$XDG_CACHE_HOME`; no cache network path |
+| History stays in memory | bounded `HistoryBuffer`; no disk or log writes |
 | Owner-only control socket | `control.rs` permission test |
 | Token not logged | logging test, `SecretString` redaction |
 | Untrusted subtitle handling | `prompt.rs` delimiter/instruction tests |

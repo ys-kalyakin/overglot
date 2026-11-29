@@ -277,7 +277,7 @@ The system SHALL persist a global interface-language setting in the `[ui]` secti
 - **THEN** the selector shows System, a configuration warning names the field, and startup continues
 
 ### Requirement: Tray controls and status
-The application SHALL provide a tray entry with pause or resume, select subtitle region, position overlay, a Profiles submenu, open settings, and quit actions, and SHALL expose the current status: capturing, translating, paused, or error, plus the active profile. The status SHALL reflect the actual pipeline state. Tray actions, status, and tooltip SHALL be presented in the resolved interface language.
+The application SHALL provide a tray entry with pause or resume, select subtitle region, position overlay, open translation history, a Profiles submenu, open settings, and quit actions, and SHALL expose the current status: capturing, translating, paused, or error, plus the active profile. The status SHALL reflect the actual pipeline state. Tray actions, status, and tooltip SHALL be presented in the resolved interface language.
 
 #### Scenario: Pause and resume
 - **WHEN** the user chooses pause and later resume from the tray
@@ -290,6 +290,10 @@ The application SHALL provide a tray entry with pause or resume, select subtitle
 #### Scenario: Position overlay
 - **WHEN** the user chooses to position the overlay from the tray
 - **THEN** the on-screen positioning session opens on the game monitor and a confirmed position is saved to the active profile and applied
+
+#### Scenario: Translation history
+- **WHEN** the user chooses the translation-history action from the tray
+- **THEN** the fullscreen history reader opens on the game monitor, or closes when it is already open
 
 #### Scenario: Select profile
 - **WHEN** the user chooses a profile from the tray's Profiles submenu

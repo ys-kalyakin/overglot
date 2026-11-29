@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod history;
 pub mod layout;
 pub mod output;
 pub mod picker;

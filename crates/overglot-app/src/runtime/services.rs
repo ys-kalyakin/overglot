@@ -27,7 +27,7 @@ use super::Runtime;
 use super::commands::RuntimeCommand;
 use crate::kwin::KwinCaptureExclusion;
 use crate::ocr_service::{OcrEvent, OcrService};
-use crate::pipeline::state::{PipelineAction, PipelineEvent};
+use crate::pipeline::state::{HistoryEvent, PipelineAction, PipelineEvent};
 use crate::translation_service::{TranslationEvent, TranslationService};
 
 impl Runtime {
@@ -297,8 +297,31 @@ impl Runtime {
                 PipelineAction::ShowPanel(panel) => self.show_overlay(&panel),
                 PipelineAction::Hide => self.hide_overlay(),
                 PipelineAction::DestroyOverlay => self.destroy_overlay(),
+                PipelineAction::History(event) => self.record_history(event),
                 PipelineAction::Status(event) => debug!("pipeline status: {event:?}"),
             }
+        }
+    }
+
+    /// Applies one pipeline history mutation to the bounded buffer.
+    pub(super) fn record_history(&mut self, event: HistoryEvent) {
+        let changed = match event {
+            HistoryEvent::Displayed { seq, entry } => self.history.displayed(seq, entry),
+            HistoryEvent::Translated { seq, translation } => {
+                self.history.translated(seq, translation)
+            }
+            HistoryEvent::Failed { seq } => self.history.failed(seq),
+        };
+        if changed && let Some(reader) = &mut self.history_reader {
+            reader.update(self.history.entries(), self.language);
+        }
+    }
+
+    /// Drops every retained record and closes an open reader.
+    pub(super) fn clear_history(&mut self) {
+        self.history.clear();
+        if let Some(mut reader) = self.history_reader.take() {
+            reader.cancel();
         }
     }
 
@@ -309,7 +332,7 @@ impl Runtime {
             current = panel.current().map(|entry| entry.text()),
             "showing overlay panel"
         );
-        if self.picker.is_some() || self.positioner.is_some() {
+        if self.picker.is_some() || self.positioner.is_some() || self.history_reader.is_some() {
             return;
         }
         let overlap = match self.ensure_overlay() {
@@ -694,17 +717,56 @@ fn ensure_lexicon_with(installer: &LexiconInstaller) {
 
 #[cfg(test)]
 mod tests {
-    use crate::pipeline::state::{Pipeline, PipelineConfig, PipelineEvent, PipelineState};
-    use overglot_core::{
-        Language, OcrOutcome, OverlayError, OverlayEvent, PanelContent, PanelEntry,
+    use crate::pipeline::state::{
+        HistoryEvent, Pipeline, PipelineAction, PipelineConfig, PipelineEvent, PipelineState,
     };
+    use overglot_core::{
+        HistoryEntry, Language, OcrOutcome, OverlayError, OverlayEvent, PanelContent, PanelEntry,
+    };
+    use overglot_i18n::Language as UiLanguage;
     use overglot_ocr::lexicon_install::{LexiconInstaller, LexiconManifest};
     use std::time::Duration;
 
     use super::ensure_lexicon_with;
     use crate::runtime::test_support::{
-        frame, test_mapping, test_runtime, test_runtime_with_overlay,
+        fake_history_reader, frame, test_mapping, test_runtime, test_runtime_with_overlay,
     };
+
+    #[test]
+    fn history_actions_fill_the_buffer_and_update_an_open_reader() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        let (reader, updates, _cancels, _results) = fake_history_reader();
+        runtime.history_reader = Some(reader);
+
+        runtime.apply_actions(vec![PipelineAction::History(HistoryEvent::Displayed {
+            seq: 1,
+            entry: HistoryEntry::pending("one"),
+        })]);
+        assert_eq!(runtime.history.get(1).expect("record").source(), "one");
+        assert_eq!(
+            updates.lock().unwrap().as_slice(),
+            [(1, UiLanguage::Russian)]
+        );
+
+        runtime.apply_actions(vec![PipelineAction::History(HistoryEvent::Translated {
+            seq: 1,
+            translation: "один".into(),
+        })]);
+        assert_eq!(
+            runtime.history.get(1).expect("record").translation(),
+            Some("один")
+        );
+        assert_eq!(
+            updates.lock().unwrap().as_slice(),
+            [(1, UiLanguage::Russian), (1, UiLanguage::Russian)]
+        );
+
+        runtime.apply_actions(vec![PipelineAction::History(HistoryEvent::Failed {
+            seq: 99,
+        })]);
+        assert_eq!(runtime.history.len(), 1);
+        assert_eq!(updates.lock().unwrap().len(), 2);
+    }
 
     #[test]
     fn an_unreachable_lexicon_fails_open_without_blocking() {

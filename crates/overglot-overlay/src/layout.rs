@@ -5,8 +5,10 @@ use std::{
 
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, fontdb};
 use overglot_core::{
-    OverlayError, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind, PlaceholderMode,
+    HistoryEntry, HistoryState, OverlayError, OverlayStyle, PanelContent, PanelEntry,
+    PanelEntryKind, PlaceholderMode, Rgba,
 };
+use overglot_i18n::{Key, Language};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 /// Extra space between slots, relative to the font size.
@@ -14,6 +16,11 @@ pub const SLOT_GAP_RATIO: f32 = 0.3;
 
 /// Maximum number of shaped entries kept by one renderer.
 const SHAPE_CACHE_CAPACITY: usize = 32;
+
+/// Translation lines allowed for one history row.
+const HISTORY_TRANSLATION_LINES: usize = 4;
+/// Source lines allowed below a history translation.
+const HISTORY_SOURCE_LINES: usize = 2;
 
 /// Layout inputs that make a shaped entry reusable. A change to any of them
 /// invalidates the whole cache because the shaped buffers are no longer valid.
@@ -129,6 +136,23 @@ impl std::fmt::Debug for RenderedOverlay {
             .field("text_width", &self.text_width)
             .finish_non_exhaustive()
     }
+}
+
+/// A rendered page of the in-game history reader.
+pub struct RenderedHistory {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    /// First entry shown on the page after clamping.
+    pub first: usize,
+    /// Number of entries shown on the page.
+    pub visible: usize,
+    /// Largest first index that still shows the newest entry.
+    pub max_first: usize,
+    /// Total retained entries.
+    pub total: usize,
+    /// Measured height of every entry row, including its trailing gap.
+    pub row_heights: Vec<u32>,
 }
 
 /// Which part of the panel changed compared with the previous render.
@@ -623,6 +647,44 @@ impl TextRenderer {
         Ok((buffer, lines, width))
     }
 
+    /// Measures a standalone text block for the history reader.
+    fn measure_block(
+        &mut self,
+        text: &str,
+        style: &OverlayStyle,
+        available_width: f32,
+        max_lines: usize,
+    ) -> Result<u32, OverlayError> {
+        let (_, lines, _) = self.shape_fitted(text, style, available_width, max_lines)?;
+        Ok(lines as u32)
+    }
+
+    /// Draws a standalone text block at a pixel origin without panel chrome.
+    fn draw_block(
+        &mut self,
+        target: &mut Pixmap,
+        text: &str,
+        style: &OverlayStyle,
+        available_width: f32,
+        max_lines: usize,
+        origin_x: i32,
+        origin_y: i32,
+    ) -> Result<u32, OverlayError> {
+        let (mut buffer, lines, _) = self.shape_fitted(text, style, available_width, max_lines)?;
+        let [r, g, b, a] = style.text_color.0;
+        draw_buffer_at(
+            &mut self.font_system,
+            &mut self.swash,
+            target,
+            &mut buffer,
+            origin_x,
+            origin_y,
+            [r, g, b],
+            a,
+        );
+        Ok(lines as u32)
+    }
+
     fn ensure_shape_signature(
         &mut self,
         style: &OverlayStyle,
@@ -654,6 +716,308 @@ impl TextRenderer {
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
     }
+}
+
+fn history_style(style: &OverlayStyle, size_factor: f32, alpha: u8) -> OverlayStyle {
+    let mut styled = style.clone();
+    styled.font_size = (style.font_size * size_factor).max(1.0);
+    styled.text_color = Rgba([
+        style.text_color.0[0],
+        style.text_color.0[1],
+        style.text_color.0[2],
+        alpha,
+    ]);
+    styled
+}
+
+fn history_line_height(style: &OverlayStyle) -> f32 {
+    style.font_size * 1.25
+}
+
+/// Renders one page of the fullscreen translation-history reader.
+///
+/// The panel is centered by the session; this function returns its pixel
+/// buffer plus the page bounds measured from the shaped rows. `first` is
+/// clamped to the newest page.
+pub fn render_history(
+    renderer: &mut TextRenderer,
+    entries: &[HistoryEntry],
+    style: &OverlayStyle,
+    language: Language,
+    first: usize,
+    output_width: u32,
+    output_height: u32,
+) -> Result<RenderedHistory, OverlayError> {
+    if output_width == 0 || output_height == 0 {
+        return Err(OverlayError::Render("output size is zero".into()));
+    }
+    style.validate()?;
+    let margin = (style.font_size * 1.2).round().max(8.0) as u32;
+    let available_width = output_width.saturating_sub(margin.saturating_mul(2)).max(1);
+    let width = style.max_width_px.min(available_width).max(1);
+    let padding = style.padding.max(0.0);
+    let content_width = width as f32 - 2.0 * padding;
+    if content_width <= 1.0 {
+        return Err(OverlayError::Render("padding leaves no text width".into()));
+    }
+    let max_height = output_height
+        .saturating_sub(margin.saturating_mul(2))
+        .max(1);
+    let max_content_height = max_height
+        .saturating_sub((2.0 * padding).round().max(0.0) as u32)
+        .max(1);
+
+    let title_style = history_style(style, 1.0, style.text_color.0[3]);
+    let source_alpha = (f32::from(style.text_color.0[3]) * style.previous_alpha.clamp(0.45, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let source_style = history_style(style, 0.75, source_alpha);
+    let meta_alpha = (u32::from(style.text_color.0[3]) * 7 / 10) as u8;
+    let meta_style = history_style(style, 0.6, meta_alpha);
+    let mut failure_style = meta_style.clone();
+    failure_style.text_color = Rgba([255, 200, 100, meta_alpha.max(180)]);
+
+    let title_height = history_line_height(&title_style);
+    let meta_height = history_line_height(&meta_style);
+    let gap = style.font_size * 0.25;
+    let header_height = title_height + gap + meta_height;
+    let footer_height = meta_height;
+    let fixed_height = header_height + gap + footer_height + gap;
+    let rows_budget = max_content_height
+        .saturating_sub(fixed_height.ceil() as u32)
+        .max(1);
+
+    let mut row_heights = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let mut height = 0.0f32;
+        match entry.state() {
+            HistoryState::Ready => {
+                let translation = entry.translation().unwrap_or_default();
+                let lines = renderer.measure_block(
+                    translation,
+                    &title_style,
+                    content_width,
+                    HISTORY_TRANSLATION_LINES,
+                )?;
+                height += lines as f32 * title_height;
+                height += gap * 0.5;
+                let lines = renderer.measure_block(
+                    entry.source(),
+                    &source_style,
+                    content_width,
+                    HISTORY_SOURCE_LINES,
+                )?;
+                height += lines as f32 * history_line_height(&source_style);
+            }
+            HistoryState::Pending => {
+                let lines = renderer.measure_block(
+                    entry.source(),
+                    &title_style,
+                    content_width,
+                    HISTORY_SOURCE_LINES,
+                )?;
+                height += lines as f32 * title_height;
+                height += gap * 0.5;
+                let lines = renderer.measure_block(
+                    Key::HistoryPending.text(language),
+                    &meta_style,
+                    content_width,
+                    1,
+                )?;
+                height += lines as f32 * meta_height;
+            }
+            HistoryState::Failed => {
+                let lines = renderer.measure_block(
+                    entry.source(),
+                    &title_style,
+                    content_width,
+                    HISTORY_SOURCE_LINES,
+                )?;
+                height += lines as f32 * title_height;
+                height += gap * 0.5;
+                let lines = renderer.measure_block(
+                    Key::HistoryFailed.text(language),
+                    &failure_style,
+                    content_width,
+                    1,
+                )?;
+                height += lines as f32 * meta_height;
+            }
+        }
+        height += gap;
+        row_heights.push(height.ceil().max(1.0) as u32);
+    }
+
+    let max_first = crate::history::max_first(&row_heights, rows_budget);
+    let first = first.min(max_first);
+    let (start, end) = crate::history::visible_range(&row_heights, first, rows_budget);
+    let visible = end.saturating_sub(start);
+
+    let page_span = visible.max(1);
+    let page = first / page_span + 1;
+    let pages = max_first / page_span + 1;
+    let page_text = Key::HistoryPage.format(
+        language,
+        &[
+            ("page", &page.to_string()),
+            ("pages", &pages.to_string()),
+            ("count", &entries.len().to_string()),
+        ],
+    );
+
+    let rows_height: u32 = row_heights[start..end].iter().sum();
+    let empty_text = Key::HistoryEmpty.text(language);
+    let empty_lines = if entries.is_empty() {
+        renderer.measure_block(empty_text, &title_style, content_width, 2)?
+    } else {
+        0
+    };
+    let empty_height = if entries.is_empty() {
+        empty_lines as f32 * title_height
+    } else {
+        0.0
+    };
+    let content_height =
+        header_height + gap + rows_height as f32 + empty_height + gap + footer_height;
+    let panel_height = ((2.0 * padding) + content_height)
+        .ceil()
+        .clamp(1.0, max_height as f32) as u32;
+
+    let mut pixmap = render_background(style, width, panel_height)?;
+    let padding_i = padding.round() as i32;
+    let mut y = padding;
+    let lines = renderer.draw_block(
+        &mut pixmap,
+        Key::HistoryTitle.text(language),
+        &title_style,
+        content_width,
+        1,
+        padding_i,
+        y.round() as i32,
+    )?;
+    y += lines as f32 * title_height;
+    y += gap;
+    let lines = renderer.draw_block(
+        &mut pixmap,
+        &page_text,
+        &meta_style,
+        content_width,
+        1,
+        padding_i,
+        y.round() as i32,
+    )?;
+    y += lines as f32 * meta_height;
+    y += gap;
+
+    if entries.is_empty() {
+        renderer.draw_block(
+            &mut pixmap,
+            empty_text,
+            &title_style,
+            content_width,
+            2,
+            padding_i,
+            y.round() as i32,
+        )?;
+    } else {
+        for entry in &entries[start..end] {
+            match entry.state() {
+                HistoryState::Ready => {
+                    let translation = entry.translation().unwrap_or_default();
+                    let lines = renderer.draw_block(
+                        &mut pixmap,
+                        translation,
+                        &title_style,
+                        content_width,
+                        HISTORY_TRANSLATION_LINES,
+                        padding_i,
+                        y.round() as i32,
+                    )?;
+                    y += lines as f32 * title_height;
+                    y += gap * 0.5;
+                    let lines = renderer.draw_block(
+                        &mut pixmap,
+                        entry.source(),
+                        &source_style,
+                        content_width,
+                        HISTORY_SOURCE_LINES,
+                        padding_i,
+                        y.round() as i32,
+                    )?;
+                    y += lines as f32 * history_line_height(&source_style);
+                }
+                HistoryState::Pending => {
+                    let lines = renderer.draw_block(
+                        &mut pixmap,
+                        entry.source(),
+                        &title_style,
+                        content_width,
+                        HISTORY_SOURCE_LINES,
+                        padding_i,
+                        y.round() as i32,
+                    )?;
+                    y += lines as f32 * title_height;
+                    y += gap * 0.5;
+                    let lines = renderer.draw_block(
+                        &mut pixmap,
+                        Key::HistoryPending.text(language),
+                        &meta_style,
+                        content_width,
+                        1,
+                        padding_i,
+                        y.round() as i32,
+                    )?;
+                    y += lines as f32 * meta_height;
+                }
+                HistoryState::Failed => {
+                    let lines = renderer.draw_block(
+                        &mut pixmap,
+                        entry.source(),
+                        &title_style,
+                        content_width,
+                        HISTORY_SOURCE_LINES,
+                        padding_i,
+                        y.round() as i32,
+                    )?;
+                    y += lines as f32 * title_height;
+                    y += gap * 0.5;
+                    let lines = renderer.draw_block(
+                        &mut pixmap,
+                        Key::HistoryFailed.text(language),
+                        &failure_style,
+                        content_width,
+                        1,
+                        padding_i,
+                        y.round() as i32,
+                    )?;
+                    y += lines as f32 * meta_height;
+                }
+            }
+            y += gap;
+        }
+    }
+
+    let footer_y = panel_height as f32 - padding - meta_height;
+    renderer.draw_block(
+        &mut pixmap,
+        Key::HistoryCloseHint.text(language),
+        &meta_style,
+        content_width,
+        1,
+        padding_i,
+        footer_y.max(0.0).round() as i32,
+    )?;
+
+    Ok(RenderedHistory {
+        width,
+        height: panel_height,
+        pixels: pixmap.data().to_vec(),
+        first,
+        visible,
+        max_first,
+        total: entries.len(),
+        row_heights,
+    })
 }
 
 fn render_background(
@@ -713,19 +1077,41 @@ fn draw_slot(
     text_color: [u8; 4],
 ) {
     let ShapedText { mut buffer, alpha } = shaped;
-    let top = layout.slot_top(slot as u32);
-    let color = Color::rgba(text_color[0], text_color[1], text_color[2], alpha);
-    let padding_i = layout.padding.round() as i32;
-    let top_i = top.round() as i32;
-    let width = layout.width;
-    let height = layout.height;
+    let origin_x = layout.padding.round() as i32;
+    let origin_y = layout.slot_top(slot as u32).round() as i32;
+    draw_buffer_at(
+        font_system,
+        swash,
+        panel,
+        &mut buffer,
+        origin_x,
+        origin_y,
+        [text_color[0], text_color[1], text_color[2]],
+        alpha,
+    );
+}
+
+/// Composites a shaped buffer into a premultiplied RGBA pixmap at an origin.
+fn draw_buffer_at(
+    font_system: &mut FontSystem,
+    swash: &mut SwashCache,
+    panel: &mut Pixmap,
+    buffer: &mut Buffer,
+    origin_x: i32,
+    origin_y: i32,
+    rgb: [u8; 3],
+    alpha: u8,
+) {
+    let width = panel.width() as i32;
+    let height = panel.height() as i32;
+    let color = Color::rgba(rgb[0], rgb[1], rgb[2], alpha);
     let pixels = panel.data_mut();
     buffer.draw(font_system, swash, color, |x, y, w, h, color| {
         for dy in 0..h as i32 {
             for dx in 0..w as i32 {
-                let px = x + dx + padding_i;
-                let py = y + dy + top_i;
-                if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 {
+                let px = x + dx + origin_x;
+                let py = y + dy + origin_y;
+                if px < 0 || py < 0 || px >= width || py >= height {
                     continue;
                 }
                 let mask = u32::from(color.a());
@@ -736,7 +1122,7 @@ fn draw_slot(
                 let source_r = u32::from(color.r()) * source_alpha / 255;
                 let source_g = u32::from(color.g()) * source_alpha / 255;
                 let source_b = u32::from(color.b()) * source_alpha / 255;
-                let index = ((py as u32 * width + px as u32) * 4) as usize;
+                let index = ((py as u32 * width as u32 + px as u32) * 4) as usize;
                 let inverse = 255 - source_alpha;
                 let destination_alpha = u32::from(pixels[index + 3]);
                 pixels[index] = (source_r + u32::from(pixels[index]) * inverse / 255) as u8;
@@ -1316,5 +1702,118 @@ mod tests {
         let scratch = rendered_scratch(&style);
         assert!(scratch.damage_rects(&[]).is_empty());
         assert!(scratch.damage_rects(&[9]).is_empty());
+    }
+
+    #[test]
+    fn history_render_clamps_to_the_output_and_style_width() {
+        let style = test_style();
+        let mut renderer = TextRenderer::new();
+        let entries = vec![HistoryEntry::ready("source", "перевод")];
+
+        let wide = render_history(
+            &mut renderer,
+            &entries,
+            &style,
+            Language::Russian,
+            0,
+            1920,
+            1080,
+        )
+        .unwrap();
+        assert!(wide.width <= style.max_width_px);
+        assert_eq!(wide.pixels.len(), (wide.width * wide.height * 4) as usize);
+        assert_eq!(wide.total, 1);
+        assert_eq!(wide.visible, 1);
+
+        let narrow = render_history(
+            &mut renderer,
+            &entries,
+            &style,
+            Language::Russian,
+            0,
+            200,
+            120,
+        )
+        .unwrap();
+        assert!(narrow.width <= 152, "the panel stays inside the margins");
+        assert!(narrow.height <= 72, "the panel stays inside the output");
+    }
+
+    #[test]
+    fn history_render_wraps_and_truncates_a_long_translation() {
+        let style = test_style();
+        let mut renderer = TextRenderer::new();
+        let short = vec![HistoryEntry::ready("source", "коротко")];
+        let long_text = "очень длинный перевод ".repeat(40);
+        let long = vec![HistoryEntry::ready("source", &long_text)];
+
+        let short_render = render_history(
+            &mut renderer,
+            &short,
+            &style,
+            Language::Russian,
+            0,
+            1920,
+            1080,
+        )
+        .unwrap();
+        let long_render = render_history(
+            &mut renderer,
+            &long,
+            &style,
+            Language::Russian,
+            0,
+            1920,
+            1080,
+        )
+        .unwrap();
+
+        assert!(
+            long_render.row_heights[0] > short_render.row_heights[0],
+            "the long translation wraps onto more lines"
+        );
+        assert!(
+            long_render.row_heights[0] <= 220,
+            "the row is truncated instead of growing without a bound"
+        );
+    }
+
+    #[test]
+    fn history_render_opens_on_the_newest_page() {
+        let style = test_style();
+        let mut renderer = TextRenderer::new();
+        let entries: Vec<HistoryEntry> = (0..12)
+            .map(|index| HistoryEntry::ready(format!("source {index}"), format!("перевод {index}")))
+            .collect();
+
+        let newest = render_history(
+            &mut renderer,
+            &entries,
+            &style,
+            Language::Russian,
+            usize::MAX,
+            800,
+            300,
+        )
+        .unwrap();
+        assert!(newest.max_first > 0);
+        assert_eq!(newest.first, newest.max_first);
+        assert!(newest.visible > 0);
+    }
+
+    #[test]
+    fn history_render_draws_an_empty_state() {
+        let style = test_style();
+        let mut renderer = TextRenderer::new();
+        let rendered =
+            render_history(&mut renderer, &[], &style, Language::English, 0, 800, 300).unwrap();
+
+        assert_eq!(rendered.total, 0);
+        assert_eq!(rendered.visible, 0);
+        assert!(rendered.height > 0);
+        assert_eq!(
+            rendered.pixels.len(),
+            (rendered.width * rendered.height * 4) as usize
+        );
     }
 }

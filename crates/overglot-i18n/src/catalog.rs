@@ -96,6 +96,18 @@ catalog! {
     TraySettings => "Настройки…", "Settings…";
     TrayQuit => "Выход", "Quit";
 
+    // Translation history.
+    TrayHistory => "История перевода…", "Translation history…";
+    HistoryTitle => "История перевода", "Translation history";
+    HistoryHelp => "↑↓ — по одной, PgUp/PgDn — страницами, колесо — прокрутка", "Up/Down: one line · PgUp/PgDn: page · wheel: scroll";
+    HistoryCloseHint => "Esc или правый клик — закрыть", "Esc or right-click to close";
+    HistoryPage => "Страница {page} из {pages} · {count} реплик", "Page {page} of {pages} · {count} entries";
+    HistoryPending => "Перевод…", "Translating…";
+    HistoryFailed => "⚠ Перевод не удался", "⚠ Translation failed";
+    HistoryEmpty => "Пока нет переведённых реплик", "No translated lines yet";
+    HistoryConflict => "Сначала закройте выбор области или размещение оверлея", "Finish region selection or overlay positioning first";
+    HistoryUnavailable => "История недоступна: {error}", "Translation history is unavailable: {error}";
+
     // Runtime status codes.
     StatusIdle => "Ожидание", "Idle";
     StatusStartingCapture => "Запуск захвата", "Starting capture";

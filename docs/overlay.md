@@ -302,3 +302,47 @@ out-of-bounds region.
   fallback.
 - The panel may overlap desktop panels or other windows; non-overlap is only
   enforced against the OCR region, as specified.
+
+## Translation history reader
+
+The reader is a separate temporary `zwlr_layer_shell_v1` session, not the
+passive overlay. `crates/overglot-overlay/src/history.rs` opens it on the game
+output with a fullscreen dim buffer and a centered list panel; the passive
+overlay remains click-through and is hidden while the reader is open.
+
+Surface properties:
+
+- layer: `overlay`
+- namespace: `overglot-history`
+- anchor: all edges (fullscreen)
+- keyboard interactivity: `exclusive`
+- exclusive zone: `-1`
+- input region: the full surface
+- buffer: `wl_shm` ARGB8888, premultiplied, integer buffer scale
+- output: matched by connector name, like the passive overlay
+
+`crates/overglot-overlay/src/layout.rs::render_history` shapes each retained
+entry into a variable-height row. The translation uses the overlay font and
+text color; the recognized source uses a smaller, dimmed style; a failed
+translation keeps the source and adds a warning marker. The header shows the
+title and page indicator, and the footer shows the close hint. An empty history
+renders an empty state instead of failing to open. The page is rasterized in
+full on each scroll or update; the reader updates rarely, so it does not use the
+overlay's incremental damage path.
+
+Controls: Up/Down move one entry, PgUp/PgDn move one page, Home/End jump to the
+ends, the pointer wheel scrolls, and Esc, Enter, or a right-click closes. The
+reader opens on the newest entry.
+
+While the reader is open the runtime pauses OCR frame forwarding, hides the
+passive overlay surface, and keeps the pipeline processing translations that
+were already in flight. Those results update the list through the session's
+command channel. Closing restores the latest available overlay panel and input
+to the game. The reader needs no KWin capture exclusion because recognition is
+paused; if the compositor closes the surface or the game output disappears, the
+session reports `Closed` or an unavailable-surface error and the runtime
+restores the overlay.
+
+The reader lists the runtime's bounded in-memory history (200 entries). The
+records are never persisted or logged, survive pause and settings changes, and
+are cleared when the game profile changes or Overglot exits.

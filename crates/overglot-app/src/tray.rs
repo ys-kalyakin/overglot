@@ -13,6 +13,7 @@ pub enum TrayAction {
     Resume,
     PickRegion,
     PositionOverlay,
+    ShowHistory,
     SelectProfile(String),
     Quit,
 }
@@ -267,6 +268,15 @@ impl ksni::Tray for OverglotTray {
         );
         items.push(
             StandardItem {
+                label: Key::TrayHistory.text(self.language).into(),
+                icon_name: "document-open-recent".into(),
+                activate: Box::new(|tray: &mut Self| tray.send(TrayAction::ShowHistory)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
                 label: Key::TraySettings.text(self.language).into(),
                 icon_name: "preferences-system".into(),
                 activate: Box::new(|tray: &mut Self| tray.send(TrayAction::OpenSettings)),
@@ -467,6 +477,29 @@ mod tests {
 
         tray.status = TrayStatus::Paused;
         assert_eq!(tray.status(), ksni::Status::Active);
+    }
+
+    #[test]
+    fn the_history_action_is_present_and_localized() {
+        let (mut tray, receiver) = english_tray();
+        let item = tray
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(item) if item.label == "Translation history…" => Some(item),
+                _ => None,
+            })
+            .expect("history item");
+
+        (item.activate)(&mut tray);
+        assert_eq!(receiver.try_recv(), Ok(TrayAction::ShowHistory));
+
+        tray.language = Language::Russian;
+        assert!(
+            menu_labels(&tray)
+                .iter()
+                .any(|label| label == "История перевода…")
+        );
     }
 
     #[test]

@@ -11,9 +11,11 @@ use overglot_capture::{
 };
 use overglot_core::{
     CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, FrameSource, ManualPosition,
-    OverlayPlacement, OverlayPosition,
+    OutputInfo, OverlayPlacement, OverlayPosition, OverlayStyle,
 };
+use overglot_i18n::Key;
 use overglot_overlay::{
+    history::{HistoryRequest, HistorySession},
     layout::PanelLayout,
     output::query_outputs,
     picker::{PickerOutcome, PickerSession},
@@ -25,6 +27,7 @@ use tracing::{info, warn};
 
 use super::Runtime;
 use super::commands::RuntimeCommand;
+use crate::history::ActiveHistoryReader;
 use crate::kwin::{CaptureExclusionState, KwinCaptureExclusion};
 use crate::overlay_positioner::{
     mark_position_active, mark_position_finished, request as position_request, sample_panel,
@@ -597,6 +600,7 @@ impl Runtime {
     pub(super) fn poll_capture(&mut self) {
         let forwarding = self.picker.is_none()
             && self.positioner.is_none()
+            && self.history_reader.is_none()
             && self.pipeline_active
             && !self.paused.load(Ordering::SeqCst);
         let now = self.now_ms();
@@ -725,6 +729,10 @@ impl Runtime {
             self.fail_picker("finish overlay positioning before selecting a region");
             return;
         }
+        if self.history_reader.is_some() {
+            self.fail_picker(Key::HistoryConflict.text(self.language));
+            return;
+        }
         let config = self.controller.config().clone();
         let outputs = match query_outputs() {
             Ok(outputs) => outputs,
@@ -806,6 +814,9 @@ impl Runtime {
         }
         if self.picker.is_some() {
             return self.positioner_error("finish region selection before positioning the overlay");
+        }
+        if self.history_reader.is_some() {
+            return self.positioner_error(Key::HistoryConflict.text(self.language));
         }
         let config = self.controller.config().clone();
         let outputs = match query_outputs() {
@@ -949,6 +960,89 @@ impl Runtime {
             self.show_overlay(&panel);
         }
         self.stop_capture_exclusion_if_unneeded();
+    }
+
+    pub(super) fn toggle_history(&mut self) -> Result<(), String> {
+        if let Some(mut reader) = self.history_reader.take() {
+            reader.cancel();
+            let restore = self.latest_panel.clone();
+            if let Some(panel) = restore {
+                self.show_overlay(&panel);
+            }
+            info!("translation-history reader closed");
+            return Ok(());
+        }
+        self.start_history()
+    }
+
+    pub(super) fn poll_history(&mut self) {
+        let Some(reader) = self.history_reader.as_mut() else {
+            return;
+        };
+        let Some(result) = reader.try_result() else {
+            return;
+        };
+        self.history_reader = None;
+        let restore = self.latest_panel.clone();
+        match result {
+            Ok(()) => info!("translation-history reader closed"),
+            Err(error) => {
+                warn!(%error, "translation-history reader failed");
+                self.set_error(self.history_error(&error));
+            }
+        }
+        if let Some(panel) = restore {
+            self.show_overlay(&panel);
+        }
+    }
+
+    pub(super) fn start_history(&mut self) -> Result<(), String> {
+        if self.history_reader.is_some() {
+            return Ok(());
+        }
+        if self.picker.is_some() || self.positioner.is_some() {
+            return Err(Key::HistoryConflict.text(self.language).to_owned());
+        }
+        let config = self.controller.config().clone();
+        let outputs = query_outputs().map_err(|error| self.history_error(error.to_string()))?;
+        let mapped = self
+            .mapping
+            .as_ref()
+            .map(|mapping| mapping.output().clone());
+        let output =
+            resolve_picker_output(&outputs, config.capture.output.as_deref(), mapped.as_ref())
+                .map_err(|error| self.history_error(error.to_string()))?;
+        self.open_history(output, config.overlay.style.clone())
+    }
+
+    fn open_history(&mut self, output: OutputInfo, style: OverlayStyle) -> Result<(), String> {
+        let request = HistoryRequest::new(output, style, self.language, self.history.entries())
+            .map_err(|error| self.history_error(error.to_string()))?;
+        let session = self.make_history_session(request)?;
+        self.hide_overlay_surface();
+        self.history_reader = Some(session);
+        info!(
+            entries = self.history.len(),
+            "translation-history reader opened"
+        );
+        Ok(())
+    }
+
+    fn make_history_session(
+        &mut self,
+        request: HistoryRequest,
+    ) -> Result<Box<dyn ActiveHistoryReader>, String> {
+        #[cfg(test)]
+        if let Some(starter) = &self.history_starter {
+            return starter(request);
+        }
+        Ok(Box::new(
+            HistorySession::start(request).map_err(|error| error.to_string())?,
+        ))
+    }
+
+    fn history_error(&self, error: impl AsRef<str>) -> String {
+        Key::HistoryUnavailable.format(self.language, &[("error", error.as_ref())])
     }
 
     fn fail_positioner(&mut self, message: impl ToString) {
@@ -1930,6 +2024,42 @@ mod tests {
     }
 
     #[test]
+    fn history_reader_pauses_frame_forwarding() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        let mut pipeline = Pipeline::new(runtime.pipeline_config());
+        let _ = pipeline.start();
+        runtime.pipeline = Some(pipeline);
+        runtime.pipeline_active = true;
+        runtime.capture = Some(Box::new(queued_capture(2)));
+        runtime.history_reader = Some(crate::runtime::test_support::fake_history_reader().0);
+
+        runtime.poll_capture();
+        assert_eq!(runtime.forwarded_frames, 0);
+
+        runtime.history_reader = None;
+        runtime.poll_capture();
+        assert_eq!(runtime.forwarded_frames, 1);
+    }
+
+    #[test]
+    fn closing_history_does_not_resume_a_paused_pipeline() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        let mut pipeline = Pipeline::new(runtime.pipeline_config());
+        let _ = pipeline.start();
+        runtime.pipeline = Some(pipeline);
+        runtime.pipeline_active = true;
+        runtime.paused.store(true, Ordering::SeqCst);
+        runtime.capture = Some(Box::new(queued_capture(1)));
+        runtime.history_reader = Some(crate::runtime::test_support::fake_history_reader().0);
+
+        runtime.history_reader = None;
+        runtime.poll_capture();
+        assert_eq!(runtime.forwarded_frames, 0);
+    }
+
+    #[test]
     fn a_pending_capture_gate_fails_without_blocking_the_pipeline() {
         let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
         runtime.pending_capture_gate = Some((
@@ -2033,5 +2163,110 @@ mod tests {
             Some(&panel),
             "the active panel must return after the picker closes"
         );
+    }
+
+    #[test]
+    fn opening_and_toggling_history_hides_and_restores_the_overlay() {
+        use std::cell::RefCell;
+        use std::sync::{Arc, Mutex};
+
+        use overglot_core::{HistoryEntry, OutputInfo, OverlayStyle, PanelContent, PanelEntry};
+
+        use crate::runtime::test_support::fake_history_reader;
+
+        let (mut runtime, shown, hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        let panel = PanelContent::new(vec![PanelEntry::current("перевод")]);
+        runtime.show_overlay(&panel);
+        let shown_before = shown.lock().unwrap().len();
+        let hides_before = *hides.lock().unwrap();
+
+        let (reader, _updates, cancels, _results) = fake_history_reader();
+        let cell = RefCell::new(Some(reader));
+        let requested = Arc::new(Mutex::new(0usize));
+        let requested_in = Arc::clone(&requested);
+        runtime.history_starter = Some(Box::new(move |request| {
+            *requested_in.lock().unwrap() = request.entries().len();
+            Ok(cell.borrow_mut().take().expect("history session"))
+        }));
+        runtime
+            .history
+            .displayed(1, HistoryEntry::pending("source"));
+
+        runtime
+            .open_history(
+                OutputInfo::new("HDMI-A-1", 2560, 1440, 1.0).unwrap(),
+                OverlayStyle::default(),
+            )
+            .unwrap();
+
+        assert!(runtime.history_reader.is_some());
+        assert_eq!(*requested.lock().unwrap(), 1);
+        assert_eq!(*hides.lock().unwrap(), hides_before + 1);
+        assert_eq!(shown.lock().unwrap().len(), shown_before);
+
+        runtime
+            .controller
+            .update(|config| config.ui.language = overglot_i18n::UiLanguage::English)
+            .unwrap();
+        runtime.on_settings_changed();
+        assert!(
+            runtime.history_reader.is_some(),
+            "a language change keeps the reader open"
+        );
+
+        runtime.toggle_history().unwrap();
+        assert!(runtime.history_reader.is_none());
+        assert_eq!(*cancels.lock().unwrap(), 1);
+        assert_eq!(shown.lock().unwrap().len(), shown_before + 1);
+        assert_eq!(shown.lock().unwrap().last(), Some(&panel));
+    }
+
+    #[test]
+    fn a_closed_history_reader_restores_the_overlay() {
+        use crate::runtime::test_support::{fake_history_reader, test_mapping};
+
+        let (mut runtime, shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.mapping = Some(test_mapping());
+        let panel = overglot_core::PanelContent::new(vec![
+            overglot_core::PanelEntry::current("перевод"),
+        ]);
+        runtime.show_overlay(&panel);
+        let shown_before = shown.lock().unwrap().len();
+
+        let (reader, _updates, _cancels, results) = fake_history_reader();
+        results.lock().unwrap().push_back(Ok(()));
+        runtime.history_reader = Some(reader);
+        runtime.hide_overlay_surface();
+
+        runtime.poll_history();
+
+        assert!(runtime.history_reader.is_none());
+        assert_eq!(shown.lock().unwrap().len(), shown_before + 1);
+        assert_eq!(shown.lock().unwrap().last(), Some(&panel));
+    }
+
+    #[test]
+    fn history_refuses_while_another_fullscreen_session_is_open() {
+        use overglot_i18n::Key;
+
+        use crate::runtime::test_support::{fake_history_reader, fake_picker};
+
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.picker = Some(fake_picker(None));
+        let error = runtime.start_history().unwrap_err();
+        assert_eq!(error, Key::HistoryConflict.text(runtime.language));
+
+        runtime.picker = None;
+        let (reader, _updates, _cancels, _results) = fake_history_reader();
+        runtime.history_reader = Some(reader);
+        runtime.start_picker();
+        assert!(
+            runtime.picker.is_none(),
+            "the picker must refuse while history is open"
+        );
+        let error = runtime.start_positioner().unwrap_err();
+        assert_eq!(error, Key::HistoryConflict.text(runtime.language));
+        assert!(runtime.positioner.is_none());
     }
 }

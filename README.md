@@ -77,6 +77,9 @@ cargo run -p overglot-app -- capture
 # Choose the subtitle region directly on the game screen.
 cargo run -p overglot-app -- pick-region
 
+# Show or close the translation-history reader in a running instance.
+cargo run -p overglot-app -- history
+
 # List game profiles and mark the active one.
 cargo run -p overglot-app -- profiles
 
@@ -260,6 +263,28 @@ overlapping `manual` positions are refused and the app keeps `below`/`above`
 working. The exclusion is active only while the panel can cover the subtitle
 region, so adjacent panels remain visible to other recordings.
 
+### Translation history
+
+Overglot keeps the last 200 dialogue lines that entered the overlay in memory,
+with the recognized source text, the finished translation, and a marker for a
+failed translation. Open the fullscreen reader from the tray (**История
+перевода…**) or with `overglot history`; run the command again to close it. To
+open it with one key, bind `overglot history` to a shortcut in KDE System
+Settings → Shortcuts → Custom.
+
+The reader dims the game and draws a paged list on the game monitor. The
+translation is primary text, the source is smaller and dimmed, and failed
+entries keep the source with a warning marker. Up/Down move one entry,
+PgUp/PgDn move one page, Home/End jump to the ends, the pointer wheel scrolls,
+and Esc, Enter, or a right-click closes it. It opens on the newest entry.
+
+While the reader is open, OCR frame forwarding is paused and the passive
+overlay is hidden, like the region picker and positioning session. Translations
+already in flight still finish and update the list. Closing the reader restores
+the latest overlay panel and input to the game. History survives pause and
+settings changes; it is cleared when the active game profile changes and when
+Overglot exits. It is never written to disk or to logs.
+
 ### Interface language
 
 The settings window and tray use Russian or English. Select the language on
@@ -385,7 +410,10 @@ configured translation provider. With a local OpenAI-compatible endpoint the
 text does not leave the machine. Up to `translation.max_in_flight` lines may be
 translated at once. No image data leaves the machine. Recognized subtitle text
 and its translations are also stored locally in the owner-only translation
-cache described above; delete the journal to remove them.
+cache described above; delete the journal to remove them. The translation-history
+reader keeps the latest 200 displayed lines in memory only: the records are
+never written to disk or logs and are cleared on exit or when the game profile
+changes.
 
 ## Documentation
 

@@ -17,6 +17,8 @@ use overglot_core::{
 use overglot_i18n::{Language, resolve};
 use overglot_ocr::models::{ModelManager, ModelManifest, default_models_root};
 use overglot_overlay::backend::LayerShellOverlayBackend;
+#[cfg(test)]
+use overglot_overlay::history::HistoryRequest;
 use overglot_settings::{
     ControlCommand, ControlReply, ControlServer, SettingsController, SetupFacts,
     default_translation_cache_path, resolve_credential,
@@ -26,6 +28,7 @@ use overglot_translation::cache::{
 };
 use tracing::{debug, error, info, warn};
 
+use crate::history::HistoryBuffer;
 use crate::kwin::{CaptureExclusionState, KwinCaptureExclusion};
 use crate::ocr_service::OcrService;
 use crate::overlay_positioner::{ActivePositioner, SharedPositionUiState, new_position_state};
@@ -41,6 +44,10 @@ pub mod engines;
 mod services;
 #[cfg(test)]
 mod test_support;
+
+#[cfg(test)]
+type HistoryStarter =
+    Box<dyn Fn(HistoryRequest) -> Result<Box<dyn crate::history::ActiveHistoryReader>, String>>;
 
 use capture::capture_target_changed;
 use commands::RuntimeCommand;
@@ -69,6 +76,11 @@ pub struct Runtime {
     picker_state: SharedPickerUiState,
     positioner: Option<Box<dyn ActivePositioner>>,
     positioner_state: SharedPositionUiState,
+    /// Bounded dialogue history retained for the in-game reader.
+    history: HistoryBuffer,
+    history_reader: Option<Box<dyn crate::history::ActiveHistoryReader>>,
+    #[cfg(test)]
+    history_starter: Option<HistoryStarter>,
     capture_exclusion: Option<KwinCaptureExclusion>,
     capture_exclusion_state: CaptureExclusionState,
     latest_panel: Option<PanelContent>,
@@ -186,6 +198,10 @@ impl Runtime {
             picker_state: new_picker_state(),
             positioner: None,
             positioner_state: new_position_state(),
+            history: HistoryBuffer::default(),
+            history_reader: None,
+            #[cfg(test)]
+            history_starter: None,
             capture_exclusion: None,
             capture_exclusion_state,
             latest_panel: None,
@@ -266,6 +282,7 @@ impl Runtime {
             self.check_capture_liveness();
             self.poll_picker();
             self.poll_positioner();
+            self.poll_history();
             self.tick();
             self.periodic_setup();
             self.publish_status();
@@ -313,6 +330,11 @@ impl Runtime {
             TrayAction::PositionOverlay => {
                 let _ = self.start_positioner();
             }
+            TrayAction::ShowHistory => {
+                if let Err(error) = self.toggle_history() {
+                    self.set_error(error);
+                }
+            }
             TrayAction::SelectProfile(name) => {
                 if let Err(error) = self.apply_profile(&name) {
                     self.set_error(format!("could not switch profile: {error}"));
@@ -335,6 +357,11 @@ impl Runtime {
             ControlCommand::PositionOverlay => {
                 let _ = self.start_positioner();
             }
+            ControlCommand::History => {
+                if let Err(error) = self.toggle_history() {
+                    self.set_error(error);
+                }
+            }
             ControlCommand::Quit => self.quit = true,
             ControlCommand::Status => {}
             ControlCommand::Profile(name) => {
@@ -356,6 +383,10 @@ impl Runtime {
                 Ok(()) => ControlReply::Ok,
                 Err(error) => ControlReply::Error(error),
             },
+            ControlCommand::History => match self.toggle_history() {
+                Ok(()) => ControlReply::Ok,
+                Err(error) => ControlReply::Error(error),
+            },
             other => {
                 self.handle_control(other);
                 ControlReply::Ok
@@ -366,10 +397,14 @@ impl Runtime {
     /// Applies a profile through the controller and the existing settings
     /// reload path. The previous profile stays active on any error.
     fn apply_profile(&mut self, name: &str) -> Result<(), String> {
+        let previous_profile = self.controller.active_profile_name().to_owned();
         let previous_style = self.controller.config().general.translation_style;
         self.controller
             .select_profile(name)
             .map_err(|error| error.to_string())?;
+        if self.controller.active_profile_name() != previous_profile {
+            self.clear_history();
+        }
         // `select_profile` mutates the controller before the reload comparison,
         // so a style-only profile switch would otherwise keep the old prompt in
         // the running translator while the pipeline uses the new cache key.
@@ -585,6 +620,11 @@ impl Runtime {
     }
 
     fn on_settings_changed(&mut self) {
+        let reader_panel = if self.history_reader.is_some() {
+            self.latest_panel.clone()
+        } else {
+            None
+        };
         if let Some(mut positioner) = self.positioner.take() {
             positioner.cancel();
             self.with_position_state(|state| {
@@ -596,11 +636,18 @@ impl Runtime {
             });
         }
         let old = self.controller.config().clone();
+        let previous_profile = self.controller.active_profile_name().to_owned();
         self.controller.reload();
         let new = self.controller.config().clone();
+        if self.controller.active_profile_name() != previous_profile {
+            self.clear_history();
+        }
         self.language = resolve(new.ui.language);
         if let Some(tray) = &self.tray {
             tray.set_language(self.language);
+        }
+        if let Some(reader) = &mut self.history_reader {
+            reader.update(self.history.entries(), self.language);
         }
         if let Some(credential) = resolve_credential(new.translation.openai.api_key.as_ref()) {
             self.redactions.add_secret(credential.secret());
@@ -689,6 +736,9 @@ impl Runtime {
         self.refresh_tray_profiles();
         self.ensure_ready();
         self.stop_capture_exclusion_if_unneeded();
+        if self.history_reader.is_some() && self.latest_panel.is_none() {
+            self.latest_panel = reader_panel;
+        }
     }
 
     fn refresh_tray_profiles(&self) {
@@ -856,6 +906,7 @@ impl Runtime {
         if let Some(mut positioner) = self.positioner.take() {
             positioner.cancel();
         }
+        self.clear_history();
         self.capture_exclusion = None;
         if self.pipeline_active {
             self.handle_pipeline(PipelineEvent::Shutdown {
@@ -890,7 +941,7 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use overglot_core::{Region, TextRevealMode, TranslationStyle};
+    use overglot_core::{HistoryEntry, Region, TextRevealMode, TranslationStyle};
     use overglot_i18n::Language;
     use overglot_settings::{
         CaptureReply, ControlCommand, ControlReply, DEFAULT_PROFILE_SLUG, SettingsController,
@@ -898,6 +949,110 @@ mod tests {
 
     use crate::runtime::test_support::{set_capture, test_runtime};
     use crate::tray::TrayStatus;
+
+    #[test]
+    fn history_survives_pause_and_settings_changes_and_clears_on_profile_switch() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.history.displayed(1, HistoryEntry::pending("one"));
+
+        runtime.pause();
+        runtime.resume();
+        runtime.on_settings_changed();
+        assert_eq!(runtime.history.len(), 1, "pause and settings keep history");
+
+        runtime.apply_profile("default").unwrap();
+        assert_eq!(
+            runtime.history.len(),
+            1,
+            "an unchanged profile keeps history"
+        );
+
+        runtime.controller.create_profile("Game B").unwrap();
+        runtime.history.displayed(2, HistoryEntry::pending("two"));
+        runtime.apply_profile("default").unwrap();
+        assert!(
+            runtime.history.is_empty(),
+            "a profile switch clears history"
+        );
+    }
+
+    #[test]
+    fn an_external_profile_change_clears_history() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.history.displayed(1, HistoryEntry::pending("one"));
+
+        let path = runtime.controller.path().to_owned();
+        let mut external = SettingsController::load(&path);
+        external.create_profile("External").unwrap();
+        runtime.on_settings_changed();
+
+        assert!(runtime.history.is_empty());
+    }
+
+    #[test]
+    fn shutdown_clears_history() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.history.displayed(1, HistoryEntry::pending("one"));
+
+        runtime.shutdown();
+
+        assert!(runtime.history.is_empty());
+    }
+
+    #[test]
+    fn language_changes_update_an_open_history_reader() {
+        use overglot_i18n::UiLanguage;
+
+        use crate::runtime::test_support::fake_history_reader;
+
+        let (mut runtime, _shown, _hides) = test_runtime();
+        let (reader, updates, _cancels, _results) = fake_history_reader();
+        runtime.history_reader = Some(reader);
+        runtime.history.displayed(1, HistoryEntry::pending("one"));
+
+        runtime.on_settings_changed();
+        assert_eq!(updates.lock().unwrap().last().unwrap().1, Language::Russian);
+
+        runtime
+            .controller
+            .update(|config| config.ui.language = UiLanguage::English)
+            .unwrap();
+        runtime.on_settings_changed();
+        assert_eq!(updates.lock().unwrap().last().unwrap().1, Language::English);
+    }
+
+    #[test]
+    fn a_profile_switch_closes_an_open_history_reader() {
+        use crate::runtime::test_support::fake_history_reader;
+
+        let (mut runtime, _shown, _hides) = test_runtime();
+        let (reader, _updates, cancels, _results) = fake_history_reader();
+        runtime.history_reader = Some(reader);
+
+        let path = runtime.controller.path().to_owned();
+        let mut external = SettingsController::load(&path);
+        external.create_profile("Other").unwrap();
+        runtime.on_settings_changed();
+
+        assert!(runtime.history_reader.is_none());
+        assert_eq!(*cancels.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_history_control_request_closes_an_open_reader() {
+        use crate::runtime::test_support::fake_history_reader;
+
+        let (mut runtime, _shown, _hides) = test_runtime();
+        let (reader, _updates, cancels, _results) = fake_history_reader();
+        runtime.history_reader = Some(reader);
+
+        assert!(matches!(
+            runtime.handle_control_sync(ControlCommand::History),
+            ControlReply::Ok
+        ));
+        assert!(runtime.history_reader.is_none());
+        assert_eq!(*cancels.lock().unwrap(), 1);
+    }
 
     #[test]
     fn applying_a_profile_switches_the_active_profile_and_reports_errors() {

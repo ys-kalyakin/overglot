@@ -1,9 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 
 use overglot_core::{
-    AdvanceMode, ContextLine, EngineKind, Frame, Language, OcrError, OcrOutcome, PanelContent,
-    PanelEntry, PlaceholderMode, Region, Stage, StatusEvent, TranslationContext, TranslationError,
-    TranslationRequest, TranslationStyle,
+    AdvanceMode, ContextLine, EngineKind, Frame, HistoryEntry, Language, OcrError, OcrOutcome,
+    PanelContent, PanelEntry, PlaceholderMode, Region, Stage, StatusEvent, TranslationContext,
+    TranslationError, TranslationRequest, TranslationStyle,
 };
 use overglot_translation::cache::{CacheKey, TranslationCache, cache_key, plain_cache_key};
 use overglot_translation::hygiene::visible_partial_translation;
@@ -167,7 +167,21 @@ pub enum PipelineAction {
     ShowPanel(PanelContent),
     Hide,
     DestroyOverlay,
+    /// A dialogue line entered the visible history or changed translation
+    /// state; the runtime keeps it for the history reader.
+    History(HistoryEvent),
     Status(StatusEvent),
+}
+
+/// One history mutation emitted by the pipeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryEvent {
+    /// The line moved into the visible overlay history.
+    Displayed { seq: u64, entry: HistoryEntry },
+    /// The line received a finished translation.
+    Translated { seq: u64, translation: String },
+    /// The line's translation failed.
+    Failed { seq: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -336,6 +350,17 @@ pub(super) struct Line {
     sentence_end: bool,
     pub(super) ready_since_ms: Option<u64>,
     pub(super) visible_since_ms: Option<u64>,
+}
+
+fn history_entry_for(line: &Line) -> HistoryEntry {
+    match line.state {
+        LineState::Ready => match &line.translation {
+            Some(translation) => HistoryEntry::ready(line.source.clone(), translation.clone()),
+            None => HistoryEntry::pending(line.source.clone()),
+        },
+        LineState::Failed => HistoryEntry::failed(line.source.clone()),
+        LineState::Pending => HistoryEntry::pending(line.source.clone()),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1055,6 +1080,12 @@ impl Pipeline {
                 self.visible.push_back(seq);
                 self.diagnostics.display_wait_ms = wait;
                 self.diagnostics.lines_displayed += 1;
+                if let Some(entry) = self.line(seq).map(history_entry_for) {
+                    actions.push(PipelineAction::History(HistoryEvent::Displayed {
+                        seq,
+                        entry,
+                    }));
+                }
                 changed = true;
                 continue;
             }
@@ -1456,6 +1487,12 @@ impl Pipeline {
                         self.fill_line(tag.seq, tag.revision, text, now_ms, actions);
                     } else {
                         self.diagnostics.late_results += 1;
+                        if self.line(tag.seq).is_none() {
+                            actions.push(PipelineAction::History(HistoryEvent::Translated {
+                                seq: tag.seq,
+                                translation: text,
+                            }));
+                        }
                     }
                 }
             }
@@ -1474,6 +1511,11 @@ impl Pipeline {
                     self.mark_line_failed(tag.seq, tag.revision, &error, now_ms, actions);
                 } else {
                     self.diagnostics.late_results += 1;
+                    if self.line(tag.seq).is_none() {
+                        actions.push(PipelineAction::History(HistoryEvent::Failed {
+                            seq: tag.seq,
+                        }));
+                    }
                 }
                 actions.push(PipelineAction::Status(StatusEvent::Error {
                     stage: Stage::Translation,
@@ -1532,6 +1574,10 @@ impl Pipeline {
         line.error = None;
         line.ready_since_ms = Some(now_ms);
         self.diagnostics.lines_translated += 1;
+        actions.push(PipelineAction::History(HistoryEvent::Translated {
+            seq,
+            translation: text.clone(),
+        }));
         if let Ok(context_line) = ContextLine::new(source, text) {
             self.context.retain(|(line_seq, _)| *line_seq != seq);
             let position = self
@@ -1563,6 +1609,7 @@ impl Pipeline {
         line.error = Some(error.to_string());
         line.translation = None;
         line.ready_since_ms = Some(now_ms);
+        actions.push(PipelineAction::History(HistoryEvent::Failed { seq }));
         self.refresh_panel(actions);
     }
 
@@ -2145,6 +2192,248 @@ mod tests {
         }
 
         assert!(pipeline.panel_content().is_none());
+    }
+
+    #[test]
+    fn a_displayed_line_emits_a_history_record() {
+        let mut pipeline = started();
+        let mut actions = Vec::new();
+        pipeline.handle_text(
+            0,
+            "Первая длинная строка".to_owned(),
+            0.9,
+            Language::Ja,
+            &mut actions,
+        );
+        let seq = pipeline.lines.back().expect("line").seq;
+        pipeline.on_tick(0, &mut actions);
+
+        let entry = actions
+            .iter()
+            .find_map(|action| match action {
+                PipelineAction::History(HistoryEvent::Displayed { seq: s, entry }) if *s == seq => {
+                    Some(entry)
+                }
+                _ => None,
+            })
+            .expect("displayed history record");
+        assert_eq!(entry.source(), "Первая длинная строка");
+        assert_eq!(entry.translation(), None);
+        assert!(!entry.is_failed());
+    }
+
+    #[test]
+    fn a_finished_translation_emits_a_history_update() {
+        let mut pipeline = started();
+        let mut actions = Vec::new();
+        pipeline.handle_text(
+            0,
+            "Первая длинная строка".to_owned(),
+            0.9,
+            Language::Ja,
+            &mut actions,
+        );
+        pipeline.on_tick(0, &mut actions);
+        let tag = actions
+            .iter()
+            .find_map(|action| match action {
+                PipelineAction::Translate { tag, .. } => Some(*tag),
+                _ => None,
+            })
+            .expect("translation tag");
+
+        let actions = pipeline.handle(PipelineEvent::TranslationResult {
+            now_ms: 1,
+            tag,
+            result: Ok("Первый перевод".into()),
+            duration_ms: 5,
+            engine: Some(EngineKind::OpenAi),
+            fallbacks: 0,
+            failures: Vec::new(),
+        });
+
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::History(HistoryEvent::Translated { seq, translation })
+                if *seq == tag.seq && translation == "Первый перевод"
+        )));
+    }
+
+    #[test]
+    fn a_failed_translation_emits_a_history_failure() {
+        let mut pipeline = started();
+        let mut actions = Vec::new();
+        pipeline.handle_text(
+            0,
+            "Первая длинная строка".to_owned(),
+            0.9,
+            Language::Ja,
+            &mut actions,
+        );
+        pipeline.on_tick(0, &mut actions);
+        let tag = actions
+            .iter()
+            .find_map(|action| match action {
+                PipelineAction::Translate { tag, .. } => Some(*tag),
+                _ => None,
+            })
+            .expect("translation tag");
+
+        let actions = pipeline.handle(PipelineEvent::TranslationResult {
+            now_ms: 1,
+            tag,
+            result: Err(TranslationError::Timeout),
+            duration_ms: 5,
+            engine: Some(EngineKind::OpenAi),
+            fallbacks: 0,
+            failures: Vec::new(),
+        });
+
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::History(HistoryEvent::Failed { seq }) if *seq == tag.seq
+        )));
+    }
+
+    #[test]
+    fn a_result_for_a_removed_but_displayed_line_emits_a_history_update() {
+        let mut pipeline = started();
+        let mut actions = Vec::new();
+        pipeline.handle_text(
+            0,
+            "Первая длинная строка".to_owned(),
+            0.9,
+            Language::Ja,
+            &mut actions,
+        );
+        let seq = pipeline.lines.back().expect("line").seq;
+        pipeline.on_tick(0, &mut actions);
+        let tag = actions
+            .iter()
+            .find_map(|action| match action {
+                PipelineAction::Translate { tag, .. } => Some(*tag),
+                _ => None,
+            })
+            .expect("translation tag");
+        assert!(pipeline.visible.contains(&seq));
+
+        pipeline.remove_line(seq);
+        let actions = pipeline.handle(PipelineEvent::TranslationResult {
+            now_ms: 1,
+            tag,
+            result: Ok("Поздний перевод".into()),
+            duration_ms: 5,
+            engine: Some(EngineKind::OpenAi),
+            fallbacks: 0,
+            failures: Vec::new(),
+        });
+
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::History(HistoryEvent::Translated { seq: updated, translation })
+                if *updated == seq && translation == "Поздний перевод"
+        )));
+    }
+
+    #[test]
+    fn a_queued_translation_is_carried_into_the_display_event() {
+        let mut config = config();
+        config.max_in_flight = 5;
+        let mut pipeline = Pipeline::new(config);
+        let _ = pipeline.start();
+        let mut actions = Vec::new();
+        let mut tags = Vec::new();
+        for (index, text) in [
+            "こんにちは、旅人よ。",
+            "この先は危険な森だ。",
+            "準備はできているか？",
+        ]
+        .iter()
+        .enumerate()
+        {
+            pipeline.handle_text(
+                index as u64,
+                (*text).to_owned(),
+                0.9,
+                Language::Ja,
+                &mut actions,
+            );
+            pipeline.on_tick(index as u64, &mut actions);
+            tags.push(
+                actions
+                    .iter()
+                    .rev()
+                    .find_map(|action| match action {
+                        PipelineAction::Translate { tag, .. } => Some(*tag),
+                        _ => None,
+                    })
+                    .expect("translation tag"),
+            );
+        }
+
+        pipeline.handle_text(
+            3,
+            "私はまだ迷っている。".to_owned(),
+            0.9,
+            Language::Ja,
+            &mut actions,
+        );
+        pipeline.on_tick(3, &mut actions);
+        assert_eq!(pipeline.display_queue.len(), 1);
+        let queued = tags.last().copied().expect("third tag");
+        let fourth_tag = actions
+            .iter()
+            .rev()
+            .find_map(|action| match action {
+                PipelineAction::Translate { tag, .. } => Some(*tag),
+                _ => None,
+            })
+            .expect("fourth translation tag");
+        assert_ne!(queued.seq, fourth_tag.seq);
+
+        pipeline.handle(PipelineEvent::TranslationResult {
+            now_ms: 4,
+            tag: fourth_tag,
+            result: Ok("Четвёртый перевод".into()),
+            duration_ms: 5,
+            engine: Some(EngineKind::OpenAi),
+            fallbacks: 0,
+            failures: Vec::new(),
+        });
+
+        let actions = pipeline.handle(PipelineEvent::TranslationResult {
+            now_ms: 5,
+            tag: tags[0],
+            result: Ok("Первый перевод".into()),
+            duration_ms: 5,
+            engine: Some(EngineKind::OpenAi),
+            fallbacks: 0,
+            failures: Vec::new(),
+        });
+        let displayed = actions
+            .iter()
+            .find_map(|action| match action {
+                PipelineAction::History(HistoryEvent::Displayed { seq, entry })
+                    if *seq == fourth_tag.seq =>
+                {
+                    Some(entry)
+                }
+                _ => None,
+            })
+            .expect("fourth line displayed");
+        assert_eq!(displayed.translation(), Some("Четвёртый перевод"));
+    }
+
+    #[test]
+    fn filtered_text_emits_no_history_record() {
+        let mut pipeline = started_with_filters(&[r"(?i)\b[A-Z]{2}\s?\d{4}\b"]);
+        let actions = handle_english(&mut pipeline, "LC 5241", 0);
+
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, PipelineAction::History(_)))
+        );
     }
 
     #[test]
