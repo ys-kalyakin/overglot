@@ -1,7 +1,7 @@
 use overglot_core::{
     ManualPosition, OutputInfo, OverlayError, OverlayPlacement, OverlayPosition, PixelRect,
 };
-use overglot_overlay::placement::{maximum_rect, place};
+use overglot_overlay::placement::{anchor, anchored_rect, maximum_rect, place};
 
 fn output() -> OutputInfo {
     OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap()
@@ -70,6 +70,60 @@ fn manual_position_is_used_and_clamped() {
 
     let clamped = place(&output(), avoid, 900, 160, &manual(5000, 5000)).unwrap();
     assert_eq!(clamped, PixelRect::new(1020, 920, 900, 160).unwrap());
+}
+
+#[test]
+fn manual_compact_panel_bottom_matches_the_maximum_footprint_bottom() {
+    let avoid = PixelRect::new(100, 100, 800, 100).unwrap();
+    let position = manual(300, 400);
+    let max_height = 160;
+    let maximum = place(&output(), avoid, 900, max_height, &position).unwrap();
+    assert_eq!(maximum, PixelRect::new(300, 400, 900, 160).unwrap());
+
+    let anchor = anchor(&output(), avoid, 900, max_height, &position).unwrap();
+    let compact = anchored_rect(&output(), avoid, anchor, 900, 80, &position).unwrap();
+
+    assert_eq!(compact.bottom(), maximum.bottom());
+    assert_eq!(compact.y(), maximum.bottom() - 80);
+}
+
+#[test]
+fn manual_panel_grows_up_with_a_fixed_bottom_edge() {
+    let avoid = PixelRect::new(100, 100, 800, 100).unwrap();
+    let position = manual(300, 400);
+    let maximum = place(&output(), avoid, 900, 160, &position).unwrap();
+    let anchor = anchor(&output(), avoid, 900, 160, &position).unwrap();
+
+    let one = anchored_rect(&output(), avoid, anchor, 900, 80, &position).unwrap();
+    let two = anchored_rect(&output(), avoid, anchor, 900, 160, &position).unwrap();
+
+    assert_eq!(one.bottom(), maximum.bottom());
+    assert_eq!(two.bottom(), maximum.bottom());
+    assert_eq!(two.y(), maximum.y());
+    assert!(two.y() < one.y());
+}
+
+#[test]
+fn manual_clamps_a_compact_panel_to_the_footprint_bottom() {
+    let avoid = PixelRect::new(100, 100, 800, 100).unwrap();
+    let position = manual(5000, 5000);
+    let maximum = place(&output(), avoid, 900, 160, &position).unwrap();
+    let anchor = anchor(&output(), avoid, 900, 160, &position).unwrap();
+    let compact = anchored_rect(&output(), avoid, anchor, 900, 80, &position).unwrap();
+
+    assert_eq!(maximum, PixelRect::new(1020, 920, 900, 160).unwrap());
+    assert_eq!(compact.x(), maximum.x());
+    assert_eq!(compact.bottom(), maximum.bottom());
+    assert_eq!(compact.y(), 1000);
+}
+
+#[test]
+fn manual_maximum_rect_stays_the_placed_footprint() {
+    let avoid = PixelRect::new(100, 100, 800, 100).unwrap();
+    let position = manual(300, 400);
+    let maximum = maximum_rect(&output(), avoid, 900, 160, &position).unwrap();
+
+    assert_eq!(maximum, PixelRect::new(300, 400, 900, 160).unwrap());
 }
 
 #[test]

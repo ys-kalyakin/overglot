@@ -205,11 +205,13 @@ breaks, rounded corners, empty content, and renderer reuse.
    the OCR region and clamp it to the output.
 3. For `overlay`, it records a vertical center on the OCR region, clamped so the
    maximum panel fits, and centers the panel horizontally.
-4. For `manual`, it records the saved top-left, clamped so the maximum panel
-   stays inside the output.
+4. For `manual`, it records the saved top-left of the **maximum footprint**,
+   clamped so the footprint stays inside the output. The live panel is bottom-
+   anchored to that footprint.
 5. `anchored_rect` places the actual height against that anchor: the top edge is
-   fixed for `below` and `manual`, the bottom edge is fixed for `above`, and the
-   panel grows symmetrically for `overlay`.
+   fixed for `below`, the bottom edge is fixed for `above` and `manual`, and the
+   panel grows symmetrically for `overlay`. A manual panel therefore keeps the
+   newest line at the footprint's bottom and grows upward as history is added.
 6. Adjacent modes reject a rectangle that intersects the OCR region. `overlay`
    and `manual` allow it only when capture exclusion is active.
 
@@ -217,7 +219,7 @@ The anchor is chosen from the maximum height, so a small panel cannot flip to
 another side or drift when the history grows. A zero gap still produces
 adjacent, non-overlapping rectangles. Tests cover fitting, fallback, growth in
 both directions from a stable edge, maximum-height side selection, edge
-clamping, overlay centering and symmetric growth, manual clamping and downward
+clamping, overlay centering and symmetric growth, manual clamping and upward
 growth, impossible placement, overlay wider than the output, zero gap, and an
 out-of-bounds region.
 
@@ -288,8 +290,10 @@ out-of-bounds region.
   `Window.excludeFromCapture`. While the exclusion is active the panel is also
   absent from other KWin screencasts and screenshots; adjacent modes do not
   start the integration and remain visible to recordings.
-- **Manual coordinates:** `manual_x`/`manual_y` are absolute logical output
-  pixels and are clamped, not scaled, after a resolution change.
+- **Manual coordinates:** `manual_x`/`manual_y` are the absolute logical
+  top-left of the maximum footprint and are clamped, not scaled, after a
+  resolution change. The live panel keeps its bottom edge at the footprint's
+  bottom and grows upward.
 - **Fonts:** the panel uses the system sans-serif family. Cyrillic renders with
   the installed fonts; Japanese target output relies on the system CJK
   fallback.

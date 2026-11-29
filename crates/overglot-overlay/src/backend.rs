@@ -1369,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_geometry_manual_grows_down_from_the_top_left() {
+    fn panel_geometry_manual_grows_up_from_the_footprint_bottom() {
         let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
         let request = OverlayRequest::new(
             output,
@@ -1383,15 +1383,24 @@ mod tests {
         )
         .unwrap();
         let geometry = PanelGeometry::new(&request).unwrap();
+        let maximum = geometry.maximum_placed().unwrap();
         let one = geometry
             .placed(geometry.logical_height_for_slots(1).unwrap())
             .unwrap();
         let two = geometry
             .placed(geometry.logical_height_for_slots(2).unwrap())
             .unwrap();
+
+        assert_eq!(
+            maximum,
+            PixelRect::new(300, 400, maximum.width(), maximum.height()).unwrap()
+        );
         assert_eq!(one.x(), 300);
-        assert_eq!(one.y(), 400);
-        assert_eq!(two.y(), 400);
+        assert_eq!(one.bottom(), maximum.bottom());
+        assert_eq!(two.bottom(), maximum.bottom());
+        assert_eq!(maximum.y(), 400);
+        assert!(maximum.y() < two.y());
+        assert!(two.y() < one.y());
         assert!(two.height() > one.height());
     }
 

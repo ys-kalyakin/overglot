@@ -4,7 +4,8 @@ use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Layout, RichText, ScrollArea, Stroke, Vec2,
 };
 use overglot_core::{
-    AdvanceMode, OutputInfo, OverlayPlacement, PlaceholderMode, Rgba, TextRevealMode,
+    AdvanceMode, OutputInfo, OverlayPlacement, OverlayPosition, PlaceholderMode, Rgba,
+    TextRevealMode,
 };
 
 use super::presets::{self, OverlayGroup, OverlayPreset};
@@ -164,7 +165,16 @@ impl SettingsApp {
             theme::section_title(
                 ui,
                 "Положение",
-                Some("Позиция хранится в активном игровом профиле."),
+                Some(
+                    "Позиция хранится в активном игровом профиле; глобальные [overlay] — значения по умолчанию.",
+                ),
+            );
+            let profile_name = self.controller.active_profile_name().to_owned();
+            let profile_position = self.controller.active_profile_overlay_position();
+            let global_position = self.controller.global_overlay_position();
+            theme::help_text(
+                ui,
+                &position_source_label(&profile_name, profile_position, global_position),
             );
             let current = self.draft.config().overlay.position;
             let has_manual = current.manual.is_some();
@@ -209,6 +219,26 @@ impl SettingsApp {
                     ui,
                     "Панель по центру субтитров. Для перекрытия нужен KWin capture exclusion.",
                 );
+            }
+            if profile_position.is_some() {
+                if ui.button("Использовать глобальные настройки").clicked()
+                {
+                    match self.controller.clear_overlay_position_override() {
+                        Ok(()) => {
+                            let merged = self.controller.config().overlay.position;
+                            self.draft.apply_saved_position(merged);
+                            self.positioner_message =
+                                Some("Используются глобальные настройки положения".into());
+                            self.status = Some("Профильная позиция сброшена".into());
+                            let _ = self.send(super::UiCommand::SettingsChanged);
+                        }
+                        Err(error) => {
+                            self.positioner_message =
+                                Some(format!("Не удалось сбросить позицию профиля: {error}"));
+                        }
+                    }
+                }
+                theme::help_text(ui, "Сброс удалит сохранённые в профиле ручные координаты.");
             }
             if ui.button("Разместить на экране…").clicked() {
                 self.begin_position_selection();
@@ -572,6 +602,41 @@ pub(crate) fn min_visible_enabled(mode: AdvanceMode) -> bool {
     mode == AdvanceMode::Auto
 }
 
+fn placement_label(placement: OverlayPlacement) -> &'static str {
+    match placement {
+        OverlayPlacement::Below => "Снизу",
+        OverlayPlacement::Above => "Сверху",
+        OverlayPlacement::Overlay => "Поверх субтитров",
+        OverlayPlacement::Manual => "Вручную",
+    }
+}
+
+fn describe_position(position: OverlayPosition) -> String {
+    let mut text = placement_label(position.placement).to_owned();
+    if position.placement.is_adjacent() {
+        text.push_str(&format!(", отступ {} px", position.gap_px));
+    }
+    if let Some(manual) = position.manual {
+        if position.placement == OverlayPlacement::Manual {
+            text.push_str(&format!(" (X {}, Y {})", manual.x, manual.y));
+        } else {
+            text.push_str(&format!("; ручные: X {}, Y {}", manual.x, manual.y));
+        }
+    }
+    text
+}
+
+pub(crate) fn position_source_label(
+    profile_name: &str,
+    profile: Option<OverlayPosition>,
+    global: OverlayPosition,
+) -> String {
+    match profile {
+        Some(position) => format!("Профиль «{profile_name}»: {}", describe_position(position)),
+        None => format!("Глобальные настройки: {}", describe_position(global)),
+    }
+}
+
 pub(crate) fn use_wide_layout(content_width: f32) -> bool {
     content_width >= 820.0
 }
@@ -629,5 +694,38 @@ mod tests {
     fn manual_advance_mode_disables_minimum_visible_time() {
         assert!(min_visible_enabled(AdvanceMode::Auto));
         assert!(!min_visible_enabled(AdvanceMode::Manual));
+    }
+
+    #[test]
+    fn position_source_labels_a_profile_override() {
+        let profile = overglot_core::OverlayPosition {
+            placement: OverlayPlacement::Manual,
+            gap_px: 24,
+            manual: Some(overglot_core::ManualPosition { x: 320, y: 640 }),
+        };
+        let label = position_source_label(
+            "Default",
+            Some(profile),
+            overglot_core::OverlayPosition::default(),
+        );
+
+        assert!(label.contains("Профиль «Default»"), "{label}");
+        assert!(label.contains("Вручную"), "{label}");
+        assert!(label.contains("X 320"), "{label}");
+        assert!(label.contains("Y 640"), "{label}");
+    }
+
+    #[test]
+    fn position_source_labels_global_defaults() {
+        let global = overglot_core::OverlayPosition {
+            placement: OverlayPlacement::Above,
+            gap_px: 40,
+            manual: None,
+        };
+        let label = position_source_label("Default", None, global);
+
+        assert!(label.contains("Глобальные настройки"), "{label}");
+        assert!(label.contains("Сверху"), "{label}");
+        assert!(label.contains("40"), "{label}");
     }
 }

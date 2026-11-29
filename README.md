@@ -189,7 +189,7 @@ max_pending_lines = 12
 backend = "auto"           # auto | layer-shell
 placement = "below"        # below | above | overlay | manual
 gap_px = 24
-# manual_x = 320           # manual top-left in logical output pixels
+# manual_x = 320           # maximum-footprint top-left in logical output pixels
 # manual_y = 640
 font_size = 28
 # font_family = "Noto Sans" # installed family; omit for the system default
@@ -231,8 +231,10 @@ with a deprecation warning; `overlay.slot_lines` replaces it.
 
 `overlay.placement` selects `below` or `above` for an adjacent panel, `overlay`
 for a panel centered on the captured subtitles (it may cover them), or `manual`
-for a top-left position in `manual_x`/`manual_y`. Positioning belongs to the
-active game profile; the global `[overlay]` values are defaults for new
+for the maximum-footprint top-left in `manual_x`/`manual_y`. A manual panel
+keeps its bottom edge fixed at that footprint's bottom and grows upward, so the
+newest line stays where the positioning session placed it. Positioning belongs
+to the active game profile; the global `[overlay]` values are defaults for new
 profiles. A profile can override the whole block:
 
 ```toml

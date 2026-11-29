@@ -5,7 +5,7 @@ use overglot_core::{OutputInfo, OverlayError, OverlayPlacement, OverlayPosition,
 pub struct PanelAnchor {
     pub side: OverlayPlacement,
     pub x: u32,
-    /// Top edge for `below` and `manual`, bottom edge for `above`, and the
+    /// Top edge for `below`, bottom edge for `above` and `manual`, and the
     /// vertical center for `overlay`.
     pub edge: i64,
 }
@@ -101,7 +101,9 @@ pub fn anchor(
             Ok(PanelAnchor {
                 side: OverlayPlacement::Manual,
                 x: x as u32,
-                edge: y,
+                // The saved coordinate is the top-left of the maximum
+                // footprint; the live panel grows upward from its bottom.
+                edge: y + height,
             })
         }
     }
@@ -134,9 +136,10 @@ pub fn anchored_rect(
     let output_height = i64::from(output.logical_height());
     let y = match anchor.side {
         OverlayPlacement::Below => anchor.edge,
-        OverlayPlacement::Above => anchor.edge - i64::from(overlay_height),
+        OverlayPlacement::Above | OverlayPlacement::Manual => {
+            anchor.edge - i64::from(overlay_height)
+        }
         OverlayPlacement::Overlay => anchor.edge - i64::from(overlay_height) / 2,
-        OverlayPlacement::Manual => anchor.edge,
     };
     let y = if anchor.side.is_adjacent() {
         if y < 0 || y + i64::from(overlay_height) > output_height {
@@ -389,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_mode_grows_down_from_a_fixed_top_edge() {
+    fn manual_mode_grows_up_from_a_fixed_bottom_edge() {
         let avoid = PixelRect::new(100, 100, 800, 100).unwrap();
         let position = OverlayPosition {
             placement: OverlayPlacement::Manual,
@@ -399,9 +402,27 @@ mod tests {
         let anchor = anchor(&output(), avoid, 900, 160, &position).unwrap();
         let one = anchored_rect(&output(), avoid, anchor, 900, 80, &position).unwrap();
         let two = anchored_rect(&output(), avoid, anchor, 900, 160, &position).unwrap();
-        assert_eq!(one.y(), 300);
+        assert_eq!(one.bottom(), 460);
+        assert_eq!(two.bottom(), 460);
+        assert_eq!(one.y(), 380);
         assert_eq!(two.y(), 300);
         assert_eq!(one.x(), two.x());
+    }
+
+    #[test]
+    fn manual_mode_caps_growth_at_the_maximum_footprint_top() {
+        let avoid = PixelRect::new(100, 100, 800, 100).unwrap();
+        let position = OverlayPosition {
+            placement: OverlayPlacement::Manual,
+            gap_px: 24,
+            manual: Some(ManualPosition { x: 200, y: 300 }),
+        };
+        let anchor = anchor(&output(), avoid, 900, 160, &position).unwrap();
+        let maximum = anchored_rect(&output(), avoid, anchor, 900, 160, &position).unwrap();
+        let maximum_rect = maximum_rect(&output(), avoid, 900, 160, &position).unwrap();
+
+        assert_eq!(maximum, maximum_rect);
+        assert_eq!(maximum, PixelRect::new(200, 300, 900, 160).unwrap());
     }
 
     #[test]

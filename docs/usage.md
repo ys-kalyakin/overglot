@@ -84,12 +84,18 @@ are global.
 
 - The overlay is a click-through dialogue panel above the game. It can sit
   below or above the OCR region, be centered over it (**Поверх**), or use a
-  saved **Вручную** top-left position. Adjacent panels never overlap the
-  captured region; an overlapping panel is excluded from KWin ScreenCast before
-  its first visible draw so OCR never reads the translation. Its width and
-  anchor stay fixed while its height grows with the populated history slots and
-  their rendered lines, up to `history_slots + 1`. Empty history slots, unused
-  per-slot line capacity, and trailing gaps are not shown.
+  saved **Вручную** maximum-footprint top-left. The manual panel keeps its
+  bottom edge fixed and grows upward, so the newest line stays where you placed
+  it. Adjacent panels never overlap the captured region; an overlapping panel
+  is excluded from KWin ScreenCast before its first visible draw so OCR never
+  reads the translation. Its width and anchor stay fixed while its height grows
+  with the populated history slots and their rendered lines, up to
+  `history_slots + 1`. Empty history slots, unused per-slot line capacity, and
+  trailing gaps are not shown.
+- The Position card shows whether the effective placement comes from the active
+  profile or the global `[overlay]` defaults. **Использовать глобальные
+  настройки** clears a profile override, including its manual coordinates, and
+  the profile then follows later global changes.
 - The newest line is in the bottom slot; older lines dim above it. A line whose
   translation is still pending shows its source text (or an ellipsis, depending
   on `overlay.placeholder`) in its reserved slot. With streaming enabled, the

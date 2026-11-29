@@ -440,10 +440,17 @@ impl Runtime {
         };
         let config = self.controller.config().clone();
         let overlap = super::capture::overlay_would_overlap(&output, region, &config);
+        let position_source = if self.controller.active_profile_overlay_position().is_some() {
+            "profile"
+        } else {
+            "global"
+        };
         debug!(
             placement = ?config.overlay.position.placement,
             gap = config.overlay.position.gap_px,
             manual = ?config.overlay.position.manual,
+            position_source,
+            profile = self.controller.active_profile_name(),
             ?region,
             overlap,
             "overlay placement check"

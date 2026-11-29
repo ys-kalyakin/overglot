@@ -910,6 +910,49 @@ mod tests {
     }
 
     #[test]
+    fn switching_profiles_recreates_the_overlay_with_the_new_position() {
+        use overglot_core::{
+            ManualPosition, OverlayPlacement, OverlayPosition, PanelContent, PanelEntry,
+        };
+
+        let (mut runtime, _shown, _hides, requests) =
+            crate::runtime::test_support::test_runtime_with_recorded_requests();
+        runtime.mapping = Some(crate::runtime::test_support::test_mapping());
+        runtime
+            .controller
+            .set_overlay_position(OverlayPosition {
+                placement: OverlayPlacement::Manual,
+                gap_px: 24,
+                manual: Some(ManualPosition { x: 400, y: 600 }),
+            })
+            .unwrap();
+        let gta = runtime.controller.create_profile("GTA").unwrap();
+        runtime
+            .controller
+            .set_overlay_position(OverlayPosition {
+                placement: OverlayPlacement::Above,
+                gap_px: 24,
+                manual: None,
+            })
+            .unwrap();
+        runtime
+            .controller
+            .select_profile(DEFAULT_PROFILE_SLUG)
+            .unwrap();
+        runtime.destroy_overlay();
+
+        let panel = PanelContent::new(vec![PanelEntry::current("hello")]);
+        runtime.show_overlay(&panel);
+        runtime.apply_profile(&gta).unwrap();
+        runtime.show_overlay(&panel);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].position().placement, OverlayPlacement::Manual);
+        assert_eq!(requests[1].position().placement, OverlayPlacement::Above);
+    }
+
+    #[test]
     fn a_synchronous_capture_request_reports_the_runtime_outcome() {
         let (mut runtime, _shown, _hides) = test_runtime();
         set_capture(&mut runtime, "DP-1");

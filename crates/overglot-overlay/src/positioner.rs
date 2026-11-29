@@ -1415,6 +1415,38 @@ mod tests {
     }
 
     #[test]
+    fn footprint_bottom_matches_the_live_anchor_for_manual_and_above() {
+        let output = output();
+        let avoid = PixelRect::new(100, 700, 800, 100).unwrap();
+        let positions = [
+            OverlayPosition {
+                placement: OverlayPlacement::Manual,
+                gap_px: 24,
+                manual: Some(ManualPosition { x: 300, y: 400 }),
+            },
+            OverlayPosition {
+                placement: OverlayPlacement::Above,
+                gap_px: 24,
+                manual: None,
+            },
+        ];
+
+        for position in positions {
+            let footprint = placement::place(&output, avoid, 900, 160, &position).unwrap();
+            let anchor = placement::anchor(&output, avoid, 900, 160, &position).unwrap();
+            let live =
+                placement::anchored_rect(&output, avoid, anchor, 900, 80, &position).unwrap();
+
+            assert_eq!(
+                live.bottom(),
+                footprint.bottom(),
+                "{:?} must keep the footprint bottom",
+                position.placement
+            );
+        }
+    }
+
+    #[test]
     fn request_rejects_empty_panels() {
         let error = PositionRequest::new(
             output(),

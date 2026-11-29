@@ -93,8 +93,11 @@ manual_y = 640
 ```
 
 `overlay` centers the panel on the captured subtitle region and may cover it;
-`manual` places the top-left at `manual_x`/`manual_y`. Manual coordinates are
-clamped into the current output after a resolution or scale change.
+`manual` places the top-left of the maximum footprint at `manual_x`/`manual_y`.
+The live panel keeps its bottom edge at that footprint's bottom and grows
+upward, so the newest line stays where the positioning session placed it.
+Manual coordinates are clamped into the current output after a resolution or
+scale change.
 
 `general.translation_style` accepts `neutral` (default), `gangster`, `fantasy`,
 `sci-fi`, `horror`, `military`, `historical`, `anime`, `comedy`, `noir`,
@@ -225,11 +228,12 @@ frame or a portal permission grant. The game monitor and **Выбрать на
 tray, opens a fullscreen layer-shell session on the game monitor.
 
 - Drag the panel with the left mouse button. The panel is drawn at its maximum
-  history footprint and clamped to the output, so the saved top edge stays
-  fixed as history grows.
-- Enter or a double-click saves the top-left coordinate to the active profile
-  and selects **Вручную**. Esc or a right-click leaves the previous mode and
-  position unchanged.
+  history footprint and clamped to the output. The saved top-left identifies
+  that footprint, while the live panel keeps its bottom edge fixed at the
+  footprint's bottom and grows upward as history is added.
+- Enter or a double-click saves the footprint's top-left coordinate to the
+  active profile and selects **Вручную**. Esc or a right-click leaves the
+  previous mode and position unchanged.
 - The session pauses OCR frame forwarding until it closes and restores the
   latest translation panel afterwards.
 - Only one positioning session can be open. A second request reports that
@@ -338,9 +342,10 @@ capture permission, a region, or a running pipeline exists.
 
 - The preview shows the panel for the active profile's position:
   **Снизу** и **Сверху** place it next to the mock subtitle region, **Поверх**
-  centers it over the region, and **Вручную** uses the saved top-left
-  coordinates. **История** and **Ожидание** toggle previous lines and a pending
-  placeholder in the preview only.
+  centers it over the region, and **Вручную** uses the saved maximum-footprint
+  top-left and keeps the live panel's bottom edge fixed. **История** and
+  **Ожидание** toggle previous lines and a pending placeholder in the preview
+  only.
 - The preview is a detail crop scaled to fit the card. The caption reports the
   output size and effective scale. If the panel cannot fit, the card reports
   the placement error and draws no panel.
@@ -351,9 +356,13 @@ capture permission, a region, or a running pipeline exists.
 - Controls are grouped into Position, Text, Panel, History, Pending, and
   Behavior. Positioning is stored in the active profile: the Position card
   shows the mode, the gap for **Снизу**/**Сверху**, the saved **Вручную**
-  coordinates, and **Разместить на экране…**. The **Сброс** card resets each
-  group or the whole Overlay page; resetting Position returns to **Снизу** and
-  clears the manual coordinates.
+  coordinates, and **Разместить на экране…**. It also identifies whether the
+  effective position comes from the active profile or from the global
+  `[overlay]` defaults. When the profile overrides the position, **Использовать
+  глобальные настройки** clears that override and removes the profile's manual
+  coordinates; a later mode change creates a new profile override. The
+  **Сброс** card resets each group or the whole Overlay page; resetting Position
+  returns to **Снизу** and clears the manual coordinates.
 - **Разместить на экране…** opens a fullscreen positioning session on the game
   monitor. Drag the panel with the left mouse button; Enter or a double-click
   saves, Esc or a right-click cancels. The session draws the panel at its

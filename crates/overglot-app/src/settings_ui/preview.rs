@@ -638,6 +638,9 @@ mod tests {
             gap_px: 24,
             manual: Some(overglot_core::ManualPosition { x: 100, y: 100 }),
         };
+        let maximum_rect =
+            placement::maximum_rect(&output, region, maximum.width, maximum.height, &manual)
+                .unwrap();
         let anchor =
             placement::anchor(&output, region, maximum.width, maximum.height, &manual).unwrap();
         let panel = placement::anchored_rect(
@@ -650,6 +653,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(panel.x(), 100);
-        assert_eq!(panel.y(), 100);
+        assert_eq!(panel.bottom(), maximum_rect.bottom());
+        assert_eq!(panel.y(), maximum_rect.bottom() - rendered.height());
     }
 }

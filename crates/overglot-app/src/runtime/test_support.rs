@@ -30,6 +30,7 @@ pub(super) type HideCount = Arc<Mutex<usize>>;
 pub(super) type OverlayEvents = Arc<Mutex<VecDeque<OverlayEvent>>>;
 pub(super) type OverlayCreates = Arc<Mutex<usize>>;
 pub(super) type OverlayPollGate = Arc<Mutex<usize>>;
+pub(super) type OverlayRequests = Arc<Mutex<Vec<OverlayRequest>>>;
 
 pub(super) struct FakeOverlay {
     shown: ShownPanels,
@@ -70,6 +71,7 @@ pub(super) struct FakeOverlayBackend {
     events: OverlayEvents,
     poll_gate: OverlayPollGate,
     creates: OverlayCreates,
+    requests: OverlayRequests,
 }
 
 impl OverlayBackend for FakeOverlayBackend {
@@ -77,8 +79,9 @@ impl OverlayBackend for FakeOverlayBackend {
         "fake-overlay"
     }
 
-    fn create(&mut self, _request: OverlayRequest) -> Result<Box<dyn OverlayHandle>, OverlayError> {
+    fn create(&mut self, request: OverlayRequest) -> Result<Box<dyn OverlayHandle>, OverlayError> {
         *self.creates.lock().unwrap() += 1;
+        self.requests.lock().unwrap().push(request);
         Ok(Box::new(FakeOverlay {
             shown: Arc::clone(&self.shown),
             hides: Arc::clone(&self.hides),
@@ -201,13 +204,14 @@ pub(super) fn frame(seed: u8) -> Frame {
     Frame::new(1, 1, 20, 20, bytes).unwrap()
 }
 
-pub(super) fn test_runtime_with_overlay() -> (
+fn test_runtime_fixture() -> (
     Runtime,
     ShownPanels,
     HideCount,
     OverlayEvents,
     OverlayCreates,
     OverlayPollGate,
+    OverlayRequests,
 ) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -223,6 +227,7 @@ pub(super) fn test_runtime_with_overlay() -> (
     let events = Arc::new(Mutex::new(VecDeque::new()));
     let creates = Arc::new(Mutex::new(0));
     let poll_gate = Arc::new(Mutex::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
     runtime.overlay = Some(Box::new(FakeOverlay {
         shown: shown.clone(),
         hides: hides.clone(),
@@ -235,6 +240,7 @@ pub(super) fn test_runtime_with_overlay() -> (
         events: events.clone(),
         poll_gate: poll_gate.clone(),
         creates: creates.clone(),
+        requests: requests.clone(),
     });
     runtime.translation = Some(
         TranslationService::new(
@@ -245,7 +251,25 @@ pub(super) fn test_runtime_with_overlay() -> (
         )
         .expect("translation service"),
     );
+    (runtime, shown, hides, events, creates, poll_gate, requests)
+}
+
+pub(super) fn test_runtime_with_overlay() -> (
+    Runtime,
+    ShownPanels,
+    HideCount,
+    OverlayEvents,
+    OverlayCreates,
+    OverlayPollGate,
+) {
+    let (runtime, shown, hides, events, creates, poll_gate, _) = test_runtime_fixture();
     (runtime, shown, hides, events, creates, poll_gate)
+}
+
+pub(super) fn test_runtime_with_recorded_requests()
+-> (Runtime, ShownPanels, HideCount, OverlayRequests) {
+    let (runtime, shown, hides, _, _, _, requests) = test_runtime_fixture();
+    (runtime, shown, hides, requests)
 }
 
 pub(super) fn test_runtime() -> (Runtime, ShownPanels, HideCount) {
