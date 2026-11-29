@@ -5,14 +5,15 @@
 Build and install into the user prefix:
 
 ```sh
-cargo build --release
+cargo build --release --locked -p overglot-app
 packaging/install.sh
 ```
 
-This installs `overglot` to `~/.local/bin`, a desktop entry, and an icon. Make
-sure `~/.local/bin` is on `PATH`. See [../packaging/README.md](../packaging/README.md)
-for the install layout and [capture.md](capture.md) for the PipeWire/GStreamer
-runtime packages.
+This installs `overglot` to `~/.local/bin`, a desktop entry, an icon, and the
+documentation/licenses. Make sure `~/.local/bin` is on `PATH`. See
+[../packaging/README.md](../packaging/README.md) for the install layout,
+[../README.md](../README.md#install-from-a-release) for release archives, and
+[capture.md](capture.md) for the PipeWire/GStreamer runtime packages.
 
 ## First run
 
@@ -297,7 +298,7 @@ Example: `(?i)\b[A-Z]{2}\s?\d{4}\b` removes plates such as `LC 5241` from
 that is too broad can delete part of a real line; prefer word boundaries and
 match the whole junk token. Empty lines are ignored.
 
-English blocks also pass a conservative lexical check against an embedded
+English blocks also pass a conservative lexical check against the installed
 English word list before anything is translated: word-shaped texture
 hallucinations (for example `IFONFSFNTINFI` or `AMRUL ANCE`) are dropped
 before they can reach translation, while valid dialogue, proper names,

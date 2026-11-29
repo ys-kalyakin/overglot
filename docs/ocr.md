@@ -89,8 +89,8 @@ The check splits the block into alphabetic tokens and scores it with three
 signals:
 
 - **Coverage** — the fraction of characters in four-letter-or-longer tokens
-  that are accounted for by the embedded English lexicon (about 39,000 words
-  generated from ESDB/SCOWL size 35, see `crates/overglot-ocr/data/README.md`).
+  that are accounted for by the installed English Hunspell dictionary (47,551
+  entries, downloaded at runtime; see `crates/overglot-ocr/data/README.md`).
   Tokens of one to three letters are short content and never require a hit.
   Title-case tokens count as names; OCR-glued tokens count when dictionary
   segments cover at least 80% of their characters (`Watchyourself!`,

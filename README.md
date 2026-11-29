@@ -39,14 +39,48 @@ a multi-line translation render once. Diagnostics expose
 GNOME, wlroots compositors, X11, HDR, Gamescope/Steam Deck, and multiple
 translation regions are **not** supported by this change.
 
+## Install from a release
+
+Download `overglot-<version>-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS`
+from [Releases](https://github.com/ys-kalyakin/overglot/releases), verify the
+archive, and extract it into a prefix (normally `~/.local`):
+
+```sh
+sha256sum --check SHA256SUMS
+tar -C ~/.local -xf overglot-<version>-x86_64-unknown-linux-gnu.tar.gz
+```
+
+The archive contains `bin/` and `share/`: the binary, desktop entry, icon,
+README, third-party notices, and license files. Make sure `~/.local/bin` is on
+`PATH`, then run `overglot`.
+
 ## Build prerequisites
 
 - Linux x86_64 (the only validated platform).
 - Rust **1.91+** and Cargo. The workspace uses edition 2024.
+- `clang`, `mold`, `pkg-config`, and Wayland/X11/EGL development headers.
+  `.cargo/config.toml` links with clang and mold; install them or remove that
+  config locally.
 - No GStreamer development headers are needed at build time: capture runs
   `gst-launch-1.0` as a child process. The overlay and settings UI use the
   standard Wayland/OpenGL runtime libraries.
 - Package names for the runtime pieces are listed in `docs/capture.md`.
+
+On Fedora:
+
+```sh
+sudo dnf install clang mold pkgconf-pkg-config wayland-devel \
+    libxkbcommon-devel mesa-libEGL-devel mesa-libGL-devel libX11-devel \
+    libXcursor-devel libXrandr-devel libXi-devel libXinerama-devel
+```
+
+On Debian/Ubuntu:
+
+```sh
+sudo apt install clang mold pkg-config libwayland-dev libxkbcommon-dev \
+    libegl1-mesa-dev libgl1-mesa-dev libx11-dev libxcursor-dev \
+    libxrandr-dev libxi-dev libxinerama-dev
+```
 
 ## Build and test
 
@@ -59,13 +93,13 @@ clean shell on the reference machine.
 ./scripts/fetch-lexicon.sh
 
 # Check the whole workspace.
-cargo check --workspace
+cargo check --workspace --locked
 
 # Build the application.
-cargo build --workspace
+cargo build --workspace --locked
 
 # Run the test suite.
-cargo test --workspace
+cargo test --workspace --locked
 
 # Run the pipeline (first launch opens the settings checklist).
 cargo run -p overglot-app
@@ -130,11 +164,11 @@ Provenance and the checksum are documented in
 
 ## License
 
-Overglot is licensed under `MIT OR Apache-2.0`. The embedded English word
-list is derived from the English Speller Database (ESDB, formerly SCOWLv2)
-and is distributed under its MIT-like terms; the verbatim copyright and
-source notice is in [NOTICE.md](NOTICE.md) and accompanies any distributed
-copy of the list.
+Overglot is licensed under `MIT OR Apache-2.0`; see
+[LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE). The English
+Hunspell dictionary is downloaded at runtime, not embedded. Its ESDB/SCOWL
+copyright and license notice is in [NOTICE.md](NOTICE.md) and accompanies any
+distributed copy of the dictionary.
 
 ## Configuration
 

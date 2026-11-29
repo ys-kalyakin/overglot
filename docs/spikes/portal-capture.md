@@ -83,7 +83,7 @@ portal-crop-00.png: 83257 bytes
 
 The frame was the bottom of the game view containing the location banner
 ("ATLANTIC QUAYS"); the crop exactly matched the full frame's lower 16% region
-(max diff 0). Thumbnails are in `docs/spikes/portal-samples/`.
+(max diff 0).
 
 Both `target-object=<pipewire serial>` and `path=<node id>` worked when passed as
 separate tokens. Prefer `target-object` with `Stream::pipewire_serial()`: the

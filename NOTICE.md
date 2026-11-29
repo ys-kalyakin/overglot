@@ -4,6 +4,11 @@ Overglot is licensed under `MIT OR Apache-2.0`. This file carries the
 copyright and source notices for third-party material that is embedded in or
 distributed with the application.
 
+## Overglot
+
+Copyright 2026 ys-kalyakin. Licensed under `MIT OR Apache-2.0`; see
+[`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE).
+
 ## Bergamot offline engine (translateLocally)
 
 The offline Bergamot engine is not bundled with overglot. Settings downloads
@@ -85,3 +90,12 @@ credit as he is the author of 12dicts and a major contributor to ENABLE2K.  In
 addition, he gave me an incredible amount of feedback and created a number of
 special lists in order to help improve the overall quality of ESDB.
 ```
+
+## OCR test fixtures
+
+`tests/fixtures/ocr/` contains screenshots from *Persona 5 Royal* (Atlus),
+sourced via RPGamer and RPGFan. These files are not covered by the project's
+MIT/Apache-2.0 license. They are included only as local OCR verification
+fixtures; no permission is granted to reuse them in marketing or to
+redistribute them separately. See `tests/fixtures/ocr/README.md` for
+provenance.

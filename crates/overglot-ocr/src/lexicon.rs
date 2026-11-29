@@ -791,7 +791,7 @@ mod tests {
     // ------------------------------------------------------------------
     // Scenario tests against the real installed lexicon. These carry the
     // observed live-corpus behavior; they run once scripts/fetch-lexicon.sh
-    // has populated data/en-35.txt (always the case in CI).
+    // has installed the archive (always the case in CI).
     // ------------------------------------------------------------------
 
     #[test]

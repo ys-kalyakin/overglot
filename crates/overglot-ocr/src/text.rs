@@ -837,13 +837,13 @@ mod tests {
         );
     }
 
-    /// Skips English lexical scenario tests when the list was not fetched
-    /// before building; CI and prepared checkouts always embed it.
+    /// Skips English lexical scenario tests when the dictionary was not
+    /// fetched before building; CI and prepared checkouts always install it.
     fn require_lexicon() -> bool {
         if lexicon::lexicon_available() {
             return true;
         }
-        eprintln!("skipping: lexicon not embedded; run scripts/fetch-lexicon.sh");
+        eprintln!("skipping: lexicon not installed; run scripts/fetch-lexicon.sh");
         false
     }
 

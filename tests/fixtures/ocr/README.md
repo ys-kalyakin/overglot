@@ -29,9 +29,10 @@ frame.
   <https://www.rpgfan.com/gallery/persona-5-royal-screenshots/>
   (originals `Persona-5-Royal-Screenshot-139.jpg`, `-140.jpg`, `-138.jpg`).
 
-The screenshots are copyrighted game material. They are committed only as
-local verification fixtures and must not be used in marketing or redistributed
-separately from this repository.
+The screenshots are copyrighted game material and are excluded from the
+project's MIT/Apache-2.0 license. They are committed only as local verification
+fixtures; no permission is granted to use them in marketing or to redistribute
+them separately. See [`NOTICE.md`](../../../NOTICE.md).
 
 ## Notes
 
