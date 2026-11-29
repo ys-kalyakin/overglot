@@ -62,6 +62,83 @@ pub(super) fn collapse_adjacent_duplicate_entries(
     kept
 }
 
+/// OCR often changes only the word spacing of the same subtitle, joining or
+/// splitting words while keeping the same visible characters. Those variants
+/// are one dialogue line, not a new occurrence.
+pub(super) fn same_text_ignoring_whitespace(left: &str, right: &str) -> bool {
+    left.chars()
+        .filter(|character| !character.is_whitespace())
+        .eq(right.chars().filter(|character| !character.is_whitespace()))
+}
+
+/// The shortest echoed translation that is treated as stale context. Short
+/// interjections can legitimately share a translation with another line.
+const MIN_ECHO_CHARS: usize = 8;
+
+/// Removes leading lines that the translation model echoed from the previous
+/// dialogue context. While a stream is arriving, a partial line that is still
+/// a prefix of a context line is held back until it diverges or completes.
+///
+/// A repeated translation is kept when the current source is similar to the
+/// context source: two different but similar dialogue lines may legitimately
+/// translate to the same text.
+pub(super) fn strip_leading_context_echo(
+    text: &str,
+    source_text: &str,
+    context: &[(String, String)],
+    hold_prefix: bool,
+) -> String {
+    let mut echoes: Vec<(String, &str)> = Vec::new();
+    for (source, translation) in context {
+        for line in translation.lines() {
+            let key = echo_key(line);
+            if key.chars().count() >= MIN_ECHO_CHARS {
+                echoes.push((key, source.as_str()));
+            }
+        }
+    }
+    if echoes.is_empty() {
+        return text.trim().to_owned();
+    }
+
+    let mut lines: Vec<&str> = text.lines().collect();
+    while let Some(first) = lines.first() {
+        let key = echo_key(first);
+        if key.is_empty() {
+            break;
+        }
+        let matching_source = echoes
+            .iter()
+            .find(|(context, _)| *context == key)
+            .map(|(_, source)| *source);
+        if let Some(context_source) = matching_source {
+            if text_similarity(source_text, context_source) >= 0.6 {
+                break;
+            }
+            lines.remove(0);
+            continue;
+        }
+        let is_prefix = echoes.iter().any(|(context, _)| context.starts_with(&key));
+        if is_prefix && (hold_prefix || lines.len() == 1) {
+            let related = echoes.iter().any(|(context, source)| {
+                context.starts_with(&key) && text_similarity(source_text, source) >= 0.6
+            });
+            if !related {
+                return String::new();
+            }
+        }
+        break;
+    }
+    lines.join("\n").trim().to_owned()
+}
+
+fn echo_key(text: &str) -> String {
+    let trimmed = text.trim().trim_matches(|character: char| {
+        matches!(character, '"' | '\'' | '«' | '»' | '“' | '”' | '‘' | '’')
+    });
+    collapse_whitespace(trimmed)
+}
+
 pub(super) fn is_truncation(previous: &str, current: &str) -> bool {
     let previous = collapse_whitespace(previous);
     let current = collapse_whitespace(current);
@@ -146,6 +223,22 @@ mod tests {
         let collapsed = collapse_adjacent_duplicate_entries(entries, PlaceholderMode::Source);
         assert_eq!(collapsed.len(), 1);
         assert_eq!(collapsed[0].text(), "Одинаковая  строка");
+    }
+
+    #[test]
+    fn whitespace_only_variants_share_one_line_identity() {
+        assert!(same_text_ignoring_whitespace(
+            "Collectsixhookers and take them tothepicketlineatPortland Docks.",
+            "Collectsix hookers and take them to the picketlineatPortland Docks."
+        ));
+        assert!(same_text_ignoring_whitespace(
+            "Collectsix hookers and take them to the picketlineatPortland Docks.",
+            "Collect six hookers and take them to the picketline atPortland Docks."
+        ));
+        assert!(!same_text_ignoring_whitespace(
+            "Collect six hookers.",
+            "Collect seven hookers."
+        ));
     }
 
     #[test]

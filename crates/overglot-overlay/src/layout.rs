@@ -148,6 +148,11 @@ pub struct PanelRender {
     pub lines: u32,
     pub text_width: f32,
     pub damage: RenderDamage,
+    /// Identifies the content written into the scratch by this render. The
+    /// value changes only when the rendered panel changes.
+    pub content_version: u64,
+    /// The content version of the panel this render was compared against.
+    pub previous_content_version: u64,
 }
 
 /// A pixel rectangle that must be copied and damaged after an incremental
@@ -177,6 +182,7 @@ pub struct PanelScratch {
     layout: Option<PanelLayout>,
     fingerprints: Vec<SlotFingerprint>,
     background_renders: u64,
+    content_version: u64,
 }
 
 impl PanelScratch {
@@ -411,6 +417,7 @@ impl TextRenderer {
         if panel.is_empty() {
             return Err(OverlayError::Render("empty panel".into()));
         }
+        let previous_content_version = scratch.content_version;
         let entries = panel.entries();
         let visible = entries.len().min(maximum.slots as usize);
         let first_entry = entries.len() - visible;
@@ -543,6 +550,9 @@ impl TextRenderer {
         scratch.signature = Some(signature);
         scratch.layout = Some(layout.clone());
         scratch.fingerprints = fingerprints;
+        if full || !dirty_slots.is_empty() {
+            scratch.content_version = scratch.content_version.saturating_add(1);
+        }
 
         Ok(PanelRender {
             width: layout.width,
@@ -554,6 +564,8 @@ impl TextRenderer {
             } else {
                 RenderDamage::Slots(dirty_slots)
             },
+            content_version: scratch.content_version,
+            previous_content_version,
         })
     }
 
@@ -1069,6 +1081,35 @@ mod tests {
             .unwrap();
         assert_eq!(again.damage, RenderDamage::Slots(Vec::new()));
         assert_eq!(scratch.background_renders, 1);
+    }
+
+    #[test]
+    fn content_version_advances_only_when_the_panel_changes() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let style = test_style();
+        let first_panel = panel(vec![PanelEntry::current("Первая")]);
+        let first = renderer
+            .render_panel_into(&first_panel, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(first.damage, RenderDamage::Full);
+        assert_eq!(first.previous_content_version, 0);
+        assert_eq!(first.content_version, 1);
+
+        let same = renderer
+            .render_panel_into(&first_panel, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(same.damage, RenderDamage::Slots(Vec::new()));
+        assert_eq!(same.previous_content_version, 1);
+        assert_eq!(same.content_version, 1);
+
+        let second_panel = panel(vec![PanelEntry::current("Вторая")]);
+        let second = renderer
+            .render_panel_into(&second_panel, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(second.damage, RenderDamage::Slots(vec![0]));
+        assert_eq!(second.previous_content_version, 1);
+        assert_eq!(second.content_version, 2);
     }
 
     fn assert_incremental_matches_full(

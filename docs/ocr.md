@@ -51,8 +51,9 @@ plausible subtitle content:
   Latin, digits, and common punctuation for English);
 - too few letters, kana, or ideographs (a line dominated by symbols) is
   rejected;
-- long runs or very low character diversity are treated as degenerate
-  repetition;
+- long runs are rejected, and sequences built from at most three distinct
+  characters are treated as degenerate repetition. Natural long prose is not
+  rejected merely because its alphabet is small;
 - recognized silence, hesitation, and emphasis patterns made only of dialogue
   punctuation are preserved. NFKC normalization still applies, so `……`
   becomes `......` in the output.

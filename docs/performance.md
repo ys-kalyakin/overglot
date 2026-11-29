@@ -145,7 +145,8 @@ The first update pays the cold shaping and rasterization cost (0.46-6.64 ms in
 the full runs; 0.49-6.51 ms in the incremental runs). At 2x and five slots the
 incremental path is about eight times cheaper than a full redraw in steady
 state. The benchmark copies the whole panel; the production backend copies only
-the dirty slot rectangles into a reusable buffer.
+the dirty slot rectangles when the writable buffer holds the immediately
+previous content version, and falls back to a full panel copy otherwise.
 
 These are synthetic render numbers. Live overlay latency, compositor commit
 timing, and idle CPU are still recorded by the manual KDE check; the earlier

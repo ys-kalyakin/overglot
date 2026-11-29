@@ -243,8 +243,11 @@ fn is_plausible_line(text: &str, language: Language) -> bool {
         return false;
     }
 
+    // A long English sentence naturally uses a small alphabet (roughly two
+    // dozen distinct characters). Only reject sequences built from a tiny
+    // set, which are genuinely degenerate rather than natural prose.
     let distinct: HashSet<char> = chars.iter().copied().collect();
-    !(chars.len() >= 8 && distinct.len() * 3 < chars.len())
+    !(chars.len() >= 8 && distinct.len() <= 3 && distinct.len() * 3 < chars.len())
 }
 
 fn is_dialogue_pattern(text: &str) -> bool {
@@ -395,6 +398,22 @@ pub fn infer_language(text: &str) -> Language {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_english_dialogue_line_is_not_dropped_as_degenerate() {
+        let text =
+            "If I can't get that bitchof a union boss on my side, I can sure as shit get her";
+        let outcome = assemble(
+            vec![TextLine::new(text, 0.97, 81.0, 153.0).with_box(2107.0, 74.0)],
+            &TextOptions {
+                confidence_threshold: 0.5,
+                min_chars: 3,
+                source_language: SourceLanguage::En,
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.text(), Some(text));
+    }
 
     #[test]
     fn two_line_subtitle_is_assembled_top_to_bottom() {
@@ -598,7 +617,7 @@ mod tests {
 
     #[test]
     fn degenerate_repetition_is_rejected() {
-        for text in ["ああああああ", "kkkkkk"] {
+        for text in ["ああああああ", "kkkkkk", "ababababab", "abcabcabcabc"] {
             assert_eq!(
                 assemble(
                     vec![TextLine::new(text, 0.9, 10.0, 10.0)],

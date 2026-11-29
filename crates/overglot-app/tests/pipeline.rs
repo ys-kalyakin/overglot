@@ -700,6 +700,159 @@ fn pending_lines_are_not_hidden_by_linger() {
 }
 
 #[test]
+fn a_displayed_pending_dots_slot_survives_linger_and_fills_in_place() {
+    let mut h = Harness::with_config(PipelineConfig {
+        placeholder: PlaceholderMode::Dots,
+        linger_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    let panel = h.panel(&actions).expect("pending panel");
+    assert_eq!(panel.len(), 1);
+    assert!(panel.current().unwrap().is_placeholder());
+    let tag = h.last_tag();
+
+    assert!(!has_hide(&h.ocr(Ok(OcrOutcome::NoText))));
+    assert!(!has_hide(&h.tick(1000)));
+
+    // Streamed updates for the same line keep one reserved slot.
+    let actions = h.translation_delta(tag, "При");
+    assert!(h.panel(&actions).is_none_or(|panel| panel.len() == 1));
+    let actions = h.translation_delta(tag, "вет");
+    assert!(h.panel(&actions).is_none_or(|panel| panel.len() == 1));
+
+    let actions = h.translation_ok(tag, "Привет");
+    let panel = h.panel(&actions).expect("translated panel");
+    assert_eq!(panel.len(), 1);
+    assert_eq!(panel.current().unwrap().text(), "Привет");
+    assert!(!panel.current().unwrap().is_placeholder());
+}
+
+#[test]
+fn a_failed_displayed_pending_line_replaces_its_placeholder_in_place() {
+    let mut h = Harness::with_config(PipelineConfig {
+        placeholder: PlaceholderMode::Dots,
+        ..config()
+    });
+    h.frame(0);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    let panel = h.panel(&actions).expect("pending panel");
+    assert_eq!(panel.len(), 1);
+    assert!(panel.current().unwrap().is_placeholder());
+    let tag = h.last_tag();
+
+    let actions = h.translation_failed(tag, TranslationError::Timeout);
+    let panel = h.panel(&actions).expect("failed panel");
+    assert_eq!(panel.len(), 1);
+    assert_eq!(panel.current().unwrap().text(), "⚠");
+    assert!(!panel.current().unwrap().is_placeholder());
+}
+
+#[test]
+fn ocr_spacing_variants_stay_one_dialogue_line() {
+    let mut h = Harness::with_config(PipelineConfig {
+        settle_ms: 0,
+        min_visible_ms: 0,
+        ..config()
+    });
+    let variants = [
+        "Collectsixhookers and take them tothepicketlineatPortland Docks.",
+        "Collectsix hookers and take them to the picketlineatPortland Docks.",
+        "Collect six hookers and take them to the picketline atPortland Docks.",
+    ];
+
+    h.frame(0);
+    h.text(variants[0]);
+    h.tick(0);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    let requests = h.tags.len();
+
+    for variant in &variants[1..] {
+        h.text(variant);
+        h.tick(0);
+        assert_eq!(
+            h.pipeline.diagnostics().lines_recognized,
+            1,
+            "OCR spacing variants must not create another dialogue line"
+        );
+        assert_eq!(
+            h.tags.len(),
+            requests,
+            "OCR spacing variants must not start another translation"
+        );
+    }
+
+    let actions = h.tick(1);
+    if let Some(panel) = h.panel(&actions) {
+        assert_eq!(panel.len(), 1, "one line identity must occupy one slot");
+    }
+}
+
+#[test]
+fn a_translation_that_echoes_context_is_not_shown_as_the_new_line() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("I'm glad you showed up.I want you to do something for me..");
+    h.tick(500);
+    let first = h.last_tag();
+    let old_translation = "Рад, что ты пришёл. Хочу, чтобы ты сделал кое-что для меня.";
+    h.translation_ok(first, old_translation);
+
+    h.frame(10);
+    h.text("LC9020");
+    h.tick(500);
+    let second = h.last_tag();
+
+    let actions = h.translation_delta(second, "Рад, что");
+    if let Some(panel) = h.panel(&actions) {
+        assert_ne!(
+            panel.current().map(|entry| entry.text()),
+            Some("Рад, что"),
+            "a context echo must not be shown as the new line"
+        );
+    }
+
+    let actions = h.translation_ok(second, old_translation);
+    let panel = h.panel(&actions).expect("panel after the echoed result");
+    assert!(
+        panel.entries().iter().all(|entry| entry.text() != "⚠"),
+        "an echoed line must be dropped instead of showing a warning marker"
+    );
+    assert_eq!(
+        panel.len(),
+        1,
+        "only the already-displayed line should remain"
+    );
+    assert_eq!(h.pipeline.diagnostics().context_echo_dropped, 1);
+}
+
+#[test]
+fn a_context_echo_prefix_is_stripped_from_a_valid_translation() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("I'm glad you showed up.I want you to do something for me..");
+    h.tick(500);
+    let first = h.last_tag();
+    let old_translation = "Рад, что ты пришёл. Хочу, чтобы ты сделал кое-что для меня.";
+    h.translation_ok(first, old_translation);
+
+    h.frame(10);
+    h.text("LC9020");
+    h.tick(500);
+    let second = h.last_tag();
+    let actions = h.translation_ok(second, &format!("{old_translation}\nLC9020"));
+    let panel = h.panel(&actions).expect("panel after the echoed result");
+    assert_eq!(
+        panel.current().map(|entry| entry.text()),
+        Some("LC9020"),
+        "only the current line translation should remain"
+    );
+}
+
+#[test]
 fn duplicate_text_reuses_the_last_translation_without_a_request() {
     let mut h = Harness::new();
     h.frame(0);

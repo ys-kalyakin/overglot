@@ -49,8 +49,15 @@ with their tag.
 Each recognized line is a `Line` keyed by `seq` (recognition order) and
 `revision` (bumped on typewriter growth). A line carries its source text,
 optional translation or error, pending/ready/failed state, settle deadline,
-first-seen and ready timestamps, whether it is confirmed, and whether it is
-currently visible. A new line is provisional until its settle deadline expires.
+first-seen and ready timestamps, whether it is confirmed, whether it has ever
+entered the visible history (`displayed`), and whether it is currently visible.
+A new line is provisional until its settle deadline expires.
+
+A line is marked `displayed` exactly when it is pushed into the visible history.
+The marker survives source growth, makes `enqueue_display` reject a second
+entry, and makes queue draining skip an already displayed sequence. Removing a
+line purges its visible and queued entries as well as its line-table row, so a
+removed line cannot leave a ghost slot that blocks capacity.
 
 The session `generation` changes only on pause, resume, region change, settings
 change, source end, and shutdown. A new line or a different current line does
@@ -63,7 +70,10 @@ Actions on OCR text:
    0 disables) is treated as absent source. It does not create or update a
    line, request a translation, or reserve a slot, and it starts the normal
    history linger. `short_text_ignored` records the decision.
-2. **Same text**: keep the line, refresh its last-changed time.
+2. **Same text**: keep the line, refresh its last-changed time. A variant
+   with the same visible characters but different word spacing is also the
+   same line: OCR joining or splitting words must not create a second
+   subtitle or a second translation request.
 3. **Growth**: a longer text that shares at least half of the previous prefix
    is a typewriter continuation, even when OCR noise changes a prefix
    character. Update the source in place, bump the revision, cancel only that
@@ -137,9 +147,16 @@ enqueued for display immediately, even before its translation exists.
 - The visible history is the newest `history_slots + 1` lines.
 - The newest visible line is the current slot; older visible lines fill previous
   slots above it.
-- A pending line stays in its slot with the configured placeholder.
+- A line that entered the visible history is marked `displayed` and owns one
+  slot. A queue drain, duplicate refresh, or growth update cannot add a second
+  slot for it.
+- A pending line stays in its slot with the configured placeholder. Linger
+  expiry does not clear it; the translation or the failure marker replaces the
+  placeholder in the same slot.
 - A line already in the visible history keeps its position when its
   translation arrives; the translation fills the same slot.
+- Removing an evicted or dropped line also removes its visible slot, so the
+  history capacity is freed for later queue draining.
 - When the visible history is full, the oldest visible line can be evicted only
   when it is ready (or failed). A pending oldest line blocks the queue, so a
   line is never silently skipped.
@@ -278,7 +295,8 @@ not block others.
 - `ocr_runs`, `ocr_errors`, `last_ocr_ms`;
 - `translation_requests`, `translation_errors`, `last_translation_ms`;
 - `cache_hits`, `disk_cache_hits`, `fuzzy_cache_hits`, `fuzzy_cache_misses`,
-  `last_fuzzy_similarity`, `late_results`, `no_text`;
+  `last_fuzzy_similarity`, `late_results`, `no_text`,
+  `context_echo_dropped`;
 - `lines_recognized`, `transient_lines_dropped`, `duplicate_lines_suppressed`,
   `short_text_ignored`, `truncated_variants_suppressed`, `lines_translated`,
   `lines_displayed`;

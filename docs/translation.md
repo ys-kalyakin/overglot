@@ -478,6 +478,11 @@ completion tokens per request. The one no-context cold/network outlier was
 - Output hygiene strips code fences, labels (`Translation:`, `RU:`, `Перевод:`),
   an echoed `<subtitle>` wrapper, wrapping quotes/guillemets, and trailing
   explanations. Empty output is a failure, not a blank overlay.
+- A provider may echo a translation from the request's previous-line context.
+  Leading lines that exactly match those context translations are stripped;
+  while streaming, a partial that is still a prefix of one is withheld. A line
+  whose output consists only of the echo is discarded silently, without
+  showing the old phrase or a warning marker.
 - Timeout defaults to 5 seconds. On timeout, network error, 429, 5xx, malformed
   JSON, or empty output the engine attempt fails; the chain falls through when
   a fallback is enabled, and the pipeline reports the failing stage when the

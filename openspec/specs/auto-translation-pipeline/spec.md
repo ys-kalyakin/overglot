@@ -99,7 +99,7 @@ The pipeline SHALL treat a different text as OCR jitter only when the difference
 - **THEN** it is treated as growth, the slot's source text is updated, and the completed line is translated once
 
 ### Requirement: Stale translation policy
-The pipeline SHALL keep the current and previous translations in a dialogue history and SHALL NOT hide the previous translation when new source text is recognized. When a source line is recognized but not yet translated, the pipeline SHALL reserve its slot and keep previous lines visible. When source text disappears, the pipeline SHALL keep the panel for the configured history linger time, but SHALL NOT hide pending lines before their translations are displayed.
+The pipeline SHALL keep the current and previous translations in a dialogue history and SHALL NOT hide the previous translation when new source text is recognized. When a source line is recognized but not yet translated, the pipeline SHALL reserve its slot and keep previous lines visible. When source text disappears, the pipeline SHALL keep the panel for the configured history linger time, but SHALL NOT hide pending lines before their translations are displayed. A visible pending line SHALL keep the panel visible until its translation is displayed or its failure marker replaces the placeholder, and linger expiry SHALL NOT clear it.
 
 #### Scenario: New line replaces old
 - **WHEN** a new subtitle is recognized while an older translation is displayed
@@ -116,6 +116,14 @@ The pipeline SHALL keep the current and previous translations in a dialogue hist
 #### Scenario: Late translation after the source cleared
 - **WHEN** a translation arrives after its source line has disappeared but before the pending line is dropped
 - **THEN** it is displayed in its reserved slot before the panel hides
+
+#### Scenario: Placeholder-only panel is held
+- **WHEN** the visible history contains a pending line and OCR reports no text
+- **THEN** the panel stays visible with its placeholder after the linger time and the line is not cleared
+
+#### Scenario: Pending line failure resolves the placeholder
+- **WHEN** translation fails for a visible pending line
+- **THEN** the failure marker replaces the placeholder in the same slot and the panel follows the normal history and linger rules
 
 ### Requirement: Pause and resume
 Pausing SHALL stop frame sampling, OCR, and translation requests, hide the overlay, and preserve cached translations and context. Resuming SHALL continue without restarting the application.
@@ -183,7 +191,7 @@ The system SHALL use an explicitly configured advance mode for every game sessio
 - **THEN** the new mode applies to subsequent lines and survives a restart
 
 ### Requirement: Reserved source lines and display queue
-Every stable recognized source line SHALL receive a display slot at recognition time and SHALL be retained until it has been displayed for the required time or the panel is hidden. Lines that cannot enter the visible history yet SHALL be queued in recognition order. The pending queue SHALL be bounded; on overflow the system SHALL report an overflow and SHALL drop the oldest not-yet-displayed line, recording the drop in diagnostics, rather than dropping lines silently.
+Every stable recognized source line SHALL receive a display slot at recognition time and SHALL be retained until it has been displayed for the required time or the panel is hidden. Lines that cannot enter the visible history yet SHALL be queued in recognition order. The pending queue SHALL be bounded; on overflow the system SHALL report an overflow and SHALL drop the oldest not-yet-displayed line, recording the drop in diagnostics, rather than dropping lines silently. When a line enters the visible history it SHALL be marked as displayed and SHALL remain the only owner of its slot until eviction, pause, or a session reset. A displayed line SHALL NOT be re-enqueued or re-added by duplicate or growth handling, and removing a line SHALL remove its visible slot as well as its queued entry.
 
 #### Scenario: Translation slower than OCR
 - **WHEN** OCR recognizes several lines before their translations complete
@@ -204,6 +212,22 @@ Every stable recognized source line SHALL receive a display slot at recognition 
 #### Scenario: Pause clears the queue
 - **WHEN** the user pauses translation
 - **THEN** pending display lines are cleared and the panel is hidden
+
+#### Scenario: Evicted line does not return
+- **WHEN** a line has left the visible history and a later tick or queue drain runs
+- **THEN** the evicted line is not re-enqueued or re-shown, and only the current history remains in the panel
+
+#### Scenario: Displayed line is never duplicated
+- **WHEN** a line has already entered the visible history and later panels are built
+- **THEN** that line identity appears in only one slot and is not duplicated by a queue drain, duplicate refresh, or growth update
+
+#### Scenario: Pending placeholder resolves in place
+- **WHEN** a visible pending line receives its translation
+- **THEN** the translation replaces the placeholder in the same slot without removing and re-adding the line
+
+#### Scenario: Removing a line frees its slot
+- **WHEN** a visible line is evicted or a queued line is dropped
+- **THEN** its identity no longer occupies visible history capacity and cannot block later queue draining
 
 ### Requirement: Parallel translation scheduling
 The pipeline SHALL issue translation requests for queued lines concurrently up to a configured limit and SHALL tag each request with the line's recognition sequence. It SHALL accept results in any order and assign each result to its line's reserved slot. A request SHALL NOT be cancelled solely because a different line became current; it SHALL be cancelled only when its own source text grows, or on pause, shutdown, or configuration reset.
@@ -477,3 +501,17 @@ When the static-content idle mode is enabled and frames show no significant chan
 #### Scenario: Fixed cadence when disabled
 - **WHEN** the static-content idle mode is disabled
 - **THEN** the sampling interval stays at the active cadence
+
+### Requirement: Whitespace-insensitive OCR line identity
+
+When OCR re-reports the same visible characters with different word spacing, the pipeline SHALL treat the variant as the same dialogue line. It SHALL NOT allocate another visible slot or start another translation request for that variant.
+
+#### Scenario: OCR joins or splits words
+
+- **WHEN** OCR first reports `Collectsixhookers...` and then reports `Collectsix hookers...` or `Collect six hookers...`
+- **THEN** the pipeline keeps one dialogue line, one slot, and the existing translation request
+
+#### Scenario: Spacing variant is not a new history occurrence
+
+- **WHEN** a spacing-only variant arrives after the line is already displayed
+- **THEN** the line is refreshed in place and does not appear twice in the panel

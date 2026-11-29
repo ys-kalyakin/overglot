@@ -15,7 +15,7 @@ use crate::translation_service::EngineFailure;
 
 use super::heuristics::{
     collapse_adjacent_duplicate_entries, ends_sentence, is_growth, is_jitter, is_truncation,
-    line_visible_since,
+    line_visible_since, same_text_ignoring_whitespace, strip_leading_context_echo,
 };
 
 /// Identifies one translation request: the session epoch plus the line's
@@ -210,6 +210,8 @@ pub struct Diagnostics {
     pub last_ocr_ms: Option<u64>,
     pub translation_requests: u64,
     pub translation_errors: u64,
+    /// Lines dropped because the provider returned only previous-line context.
+    pub context_echo_dropped: u64,
     /// How many lines each engine served, including cache hits.
     pub served_by: HashMap<EngineKind, u64>,
     /// Fallback attempts made after a primary failure.
@@ -281,6 +283,9 @@ pub(super) struct Line {
     settle_deadline: Option<u64>,
     stable: bool,
     confirmed: bool,
+    /// Set exactly when this line enters the visible history. A displayed line
+    /// owns one slot until eviction and cannot be enqueued again.
+    displayed: bool,
     growing: bool,
     sentence_end: bool,
     pub(super) ready_since_ms: Option<u64>,
@@ -290,6 +295,13 @@ pub(super) struct Line {
 #[derive(Clone, Debug)]
 struct PendingRequest {
     keys: Box<[CacheKey]>,
+    /// The source line this request translates.
+    source_text: String,
+    /// Previous-line source/translation pairs included in this request. The
+    /// provider may echo them; they must never be shown as the current line.
+    context_pairs: Vec<(String, String)>,
+    /// Raw streamed text used to sanitize partials while they arrive.
+    raw_partial: String,
 }
 
 pub struct Pipeline {
@@ -631,6 +643,16 @@ impl Pipeline {
                 return;
             }
 
+            if same_text_ignoring_whitespace(&newest.source, &text) {
+                let seq = newest.seq;
+                if let Some(line) = self.line_mut(seq) {
+                    line.last_changed_ms = now_ms;
+                }
+                self.update_state();
+                self.refresh_panel(actions);
+                return;
+            }
+
             let growth = is_growth(&newest.source, &text);
             if growth {
                 self.apply_growth(now_ms, text, confidence, language, actions);
@@ -760,6 +782,7 @@ impl Pipeline {
             settle_deadline: Some(now_ms.saturating_add(delay)),
             stable: false,
             confirmed: false,
+            displayed: false,
             growing: false,
             sentence_end,
             ready_since_ms: None,
@@ -876,7 +899,7 @@ impl Pipeline {
         }
         if !self
             .line(seq)
-            .is_some_and(|line| line.stable && line.state == LineState::Pending)
+            .is_some_and(|line| !line.displayed && line.stable && line.state == LineState::Pending)
         {
             return;
         }
@@ -912,12 +935,19 @@ impl Pipeline {
                 let Some(seq) = self.display_queue.pop_front() else {
                     break;
                 };
+                let Some(line) = self.line(seq) else {
+                    continue;
+                };
+                if line.displayed {
+                    continue;
+                }
+                let wait = now_ms.saturating_sub(line.first_seen_ms);
                 if let Some(line) = self.line_mut(seq) {
                     line.visible_since_ms = Some(now_ms);
-                    let wait = now_ms.saturating_sub(line.first_seen_ms);
-                    self.diagnostics.display_wait_ms = wait;
+                    line.displayed = true;
                 }
                 self.visible.push_back(seq);
+                self.diagnostics.display_wait_ms = wait;
                 self.diagnostics.lines_displayed += 1;
                 changed = true;
                 continue;
@@ -1094,6 +1124,11 @@ impl Pipeline {
                     continue;
                 }
             };
+            let context_pairs = context
+                .previous_lines()
+                .iter()
+                .map(|line| (line.source().to_owned(), line.translation().to_owned()))
+                .collect();
             let request =
                 match TranslationRequest::new(source_text.clone(), context, self.generation) {
                     Ok(request) => request,
@@ -1119,8 +1154,15 @@ impl Pipeline {
                 self.diagnostics.fuzzy_cache_misses += 1;
             }
             self.diagnostics.translation_requests += 1;
-            self.pending_requests
-                .insert((seq, revision), PendingRequest { keys });
+            self.pending_requests.insert(
+                (seq, revision),
+                PendingRequest {
+                    keys,
+                    source_text: source_text.clone(),
+                    context_pairs,
+                    raw_partial: String::new(),
+                },
+            );
             let tag = TranslationTag {
                 generation: self.generation,
                 seq,
@@ -1212,13 +1254,28 @@ impl Pipeline {
         if tag.generation != self.generation {
             return;
         }
-        let Some(line) = self.line_mut(tag.seq) else {
+        let Some((revision, state)) = self.line(tag.seq).map(|line| (line.revision, line.state))
+        else {
             return;
         };
-        if line.revision != tag.revision || line.state != LineState::Pending {
+        if revision != tag.revision || state != LineState::Pending {
             return;
         }
-        line.partial.get_or_insert_with(String::new).push_str(&text);
+        let visible = {
+            let Some(pending) = self.pending_requests.get_mut(&(tag.seq, tag.revision)) else {
+                return;
+            };
+            pending.raw_partial.push_str(&text);
+            strip_leading_context_echo(
+                &pending.raw_partial,
+                &pending.source_text,
+                &pending.context_pairs,
+                true,
+            )
+        };
+        if let Some(line) = self.line_mut(tag.seq) {
+            line.partial = (!visible.is_empty()).then_some(visible);
+        }
         self.diagnostics.translation_partial_updates += 1;
         if self.diagnostics.translation_ttft_ms.is_none() {
             self.diagnostics.translation_ttft_ms = Some(elapsed_ms);
@@ -1253,18 +1310,41 @@ impl Pipeline {
 
         match result {
             Ok(text) => {
-                if let Some(pending) = pending
-                    && let Some(key) = self.serving_key(&pending.keys, engine)
-                {
-                    self.cache.store(key, text.clone());
-                }
-                let matches = self
-                    .line(tag.seq)
-                    .is_some_and(|line| line.revision == tag.revision);
-                if matches {
-                    self.fill_line(tag.seq, tag.revision, text, now_ms, actions);
+                let text = match pending.as_ref() {
+                    Some(pending) => strip_leading_context_echo(
+                        &text,
+                        &pending.source_text,
+                        &pending.context_pairs,
+                        false,
+                    ),
+                    None => text,
+                };
+                if text.is_empty() {
+                    self.diagnostics.context_echo_dropped += 1;
+                    let matches = self
+                        .line(tag.seq)
+                        .is_some_and(|line| line.revision == tag.revision);
+                    if matches {
+                        self.remove_line(tag.seq);
+                        self.update_state();
+                        self.refresh_panel(actions);
+                    } else {
+                        self.diagnostics.late_results += 1;
+                    }
                 } else {
-                    self.diagnostics.late_results += 1;
+                    if let Some(pending) = pending
+                        && let Some(key) = self.serving_key(&pending.keys, engine)
+                    {
+                        self.cache.store(key, text.clone());
+                    }
+                    let matches = self
+                        .line(tag.seq)
+                        .is_some_and(|line| line.revision == tag.revision);
+                    if matches {
+                        self.fill_line(tag.seq, tag.revision, text, now_ms, actions);
+                    } else {
+                        self.diagnostics.late_results += 1;
+                    }
                 }
             }
             Err(error) => {
@@ -1550,11 +1630,19 @@ impl Pipeline {
     fn panel_content(&self) -> Option<PanelContent> {
         let mut entries = Vec::with_capacity(self.visible.len());
         let mut renderable = false;
-        let newest = self.visible.back().copied();
+        let newest = self
+            .visible
+            .iter()
+            .rev()
+            .copied()
+            .find(|seq| self.line(*seq).is_some_and(|line| line.displayed));
         for &seq in &self.visible {
             let Some(line) = self.line(seq) else {
                 continue;
             };
+            if !line.displayed {
+                continue;
+            }
             let is_current = newest == Some(seq);
             let entry = match line.state {
                 LineState::Ready => {
@@ -1669,6 +1757,7 @@ impl Pipeline {
 
     fn remove_line(&mut self, seq: u64) {
         self.lines.retain(|line| line.seq != seq);
+        self.visible.retain(|queued| *queued != seq);
         self.display_queue.retain(|queued| *queued != seq);
     }
 }
@@ -1676,5 +1765,86 @@ impl Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         self.cache.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> PipelineConfig {
+        PipelineConfig {
+            settle_ms: 0,
+            min_text_chars: 0,
+            history_slots: 2,
+            min_visible_ms: 0,
+            linger_ms: 0,
+            ..PipelineConfig::default()
+        }
+    }
+
+    fn started() -> Pipeline {
+        let mut pipeline = Pipeline::new(config());
+        let _ = pipeline.start();
+        pipeline
+    }
+
+    fn display_one(pipeline: &mut Pipeline, text: &str, now_ms: u64) -> u64 {
+        let mut actions = Vec::new();
+        pipeline.handle_text(now_ms, text.to_owned(), 0.9, Language::Ja, &mut actions);
+        let seq = pipeline.lines.back().expect("the new line").seq;
+        pipeline.on_tick(now_ms, &mut actions);
+        seq
+    }
+
+    #[test]
+    fn a_visible_line_is_marked_displayed_and_cannot_be_reenqueued() {
+        let mut pipeline = started();
+        let seq = display_one(&mut pipeline, "Первая длинная строка", 0);
+        assert!(pipeline.visible.contains(&seq));
+        assert!(pipeline.line(seq).is_some_and(|line| line.displayed));
+
+        pipeline.visible.clear();
+        let mut actions = Vec::new();
+        pipeline.enqueue_display(seq, 1, &mut actions);
+
+        assert!(!pipeline.visible.contains(&seq));
+        assert!(!pipeline.display_queue.contains(&seq));
+    }
+
+    #[test]
+    fn draining_skips_an_already_displayed_sequence() {
+        let mut pipeline = started();
+        let seq = display_one(&mut pipeline, "Первая длинная строка", 0);
+        pipeline.visible.clear();
+        pipeline.display_queue.push_back(seq);
+
+        let mut actions = Vec::new();
+        pipeline.pump_display(0, &mut actions);
+
+        assert!(!pipeline.visible.contains(&seq));
+    }
+
+    #[test]
+    fn removing_a_line_purges_its_visible_slot() {
+        let mut pipeline = started();
+        let seq = display_one(&mut pipeline, "Первая длинная строка", 0);
+        assert!(pipeline.visible.contains(&seq));
+
+        pipeline.remove_line(seq);
+
+        assert!(!pipeline.visible.contains(&seq));
+        assert!(pipeline.line(seq).is_none());
+    }
+
+    #[test]
+    fn a_visible_entry_without_the_displayed_marker_is_not_rendered() {
+        let mut pipeline = started();
+        let seq = display_one(&mut pipeline, "Первая длинная строка", 0);
+        if let Some(line) = pipeline.line_mut(seq) {
+            line.displayed = false;
+        }
+
+        assert!(pipeline.panel_content().is_none());
     }
 }

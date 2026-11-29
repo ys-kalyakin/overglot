@@ -684,6 +684,7 @@ impl Runtime {
                 recognized = diagnostics.lines_recognized,
                 translated = diagnostics.lines_translated,
                 displayed = diagnostics.lines_displayed,
+                context_echo = diagnostics.context_echo_dropped,
                 served_by = ?diagnostics.served_by,
                 fallback_attempts = diagnostics.fallback_attempts,
                 fallback_served = diagnostics.fallback_served,

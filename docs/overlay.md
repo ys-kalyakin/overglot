@@ -61,9 +61,15 @@ A closed handle or a finished overlay thread makes the next `show` return
 
 Each commit uses a small ring of `wl_shm` buffers keyed by panel size. A buffer
 is reused only when the compositor has released it (`Buffer::canvas` reports it
-writable); otherwise a new buffer is allocated. Reusing a buffer copies and
-damages only the dirty slot rectangles; a new buffer, a geometry change, or a
-style change copies the whole panel and damages the whole surface.
+writable); otherwise a new buffer is allocated. Every rendered panel carries a
+content version that advances only when the rendered pixels change, and the
+ring records the version written into each buffer. A reused buffer receives an
+incremental copy only when it holds the immediately previous content version,
+because that is the only case where the scratch damage describes the complete
+delta. A buffer that already holds the current version needs no copy. A new
+buffer, a buffer from an older update, a size change, or a style change copies
+the whole panel and damages the whole surface, so a stale slot from an earlier
+history update can never survive into the committed frame.
 
 After a commit the surface requests a `wl_surface.frame` callback. While a
 frame is outstanding, a newer prepared panel normally waits and is drawn on
@@ -219,7 +225,10 @@ out-of-bounds region.
   the new buffer. At the same height it only replaces the buffer.
 - `hide()` attaches a fully transparent buffer at the current size. The surface
   remains at the current geometry, invisible and input-transparent. A hide that
-  arrives during a pending resize is completed from the configure handler.
+  arrives during a pending resize is completed from the configure handler. Hide
+  invalidates the buffer content versions and forces the next show to copy the
+  whole panel, so showing the same panel again repaints it instead of leaving
+  the transparent hidden buffer attached.
 - `destroy()` sends `Shutdown`, stops the event loop, destroys the layer role,
   and joins the thread. `Drop` does the same.
 - Compositor-initiated close stops the thread; later commands return

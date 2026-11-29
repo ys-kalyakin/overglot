@@ -286,10 +286,44 @@ fn choose_buffer(size_matches: bool, writable: &[bool]) -> BufferChoice {
     BufferChoice::Allocate
 }
 
+/// How the accepted panel must be copied into a writable buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferCopy {
+    /// The buffer already contains the accepted panel.
+    None,
+    /// The buffer contains the immediately preceding panel, so the scratch
+    /// damage describes the complete delta.
+    Incremental,
+    /// The buffer content is unknown, older, or invalidated.
+    Full,
+}
+
+fn copy_plan(
+    force_full: bool,
+    buffer_version: Option<u64>,
+    content_version: u64,
+    previous_content_version: u64,
+) -> BufferCopy {
+    if force_full {
+        return BufferCopy::Full;
+    }
+    if buffer_version == Some(content_version) {
+        BufferCopy::None
+    } else if buffer_version == Some(previous_content_version) {
+        BufferCopy::Incremental
+    } else {
+        BufferCopy::Full
+    }
+}
+
+fn repaint_required(damage: &RenderDamage, force_full: bool) -> bool {
+    force_full || !matches!(damage, RenderDamage::Slots(slots) if slots.is_empty())
+}
+
 struct BufferRing<B> {
     size: Option<(u32, u32)>,
     buffers: Vec<B>,
-    valid: Vec<bool>,
+    versions: Vec<Option<u64>>,
 }
 
 /// Limits commits to one per compositor frame, but never blocks longer than
@@ -340,7 +374,7 @@ impl<B> Default for BufferRing<B> {
         Self {
             size: None,
             buffers: Vec::new(),
-            valid: Vec::new(),
+            versions: Vec::new(),
         }
     }
 }
@@ -351,7 +385,7 @@ impl<B> BufferRing<B> {
         if self.size != Some((width, height)) {
             self.size = Some((width, height));
             self.buffers.clear();
-            self.valid.clear();
+            self.versions.clear();
             true
         } else {
             false
@@ -361,19 +395,29 @@ impl<B> BufferRing<B> {
     /// Marks every buffer as lacking a complete panel, so the next draw copies
     /// the whole scratch instead of reusing partial content.
     fn invalidate(&mut self) {
-        self.valid.fill(false);
+        self.versions.fill(None);
+    }
+
+    fn version(&self, index: usize) -> Option<u64> {
+        self.versions.get(index).copied().flatten()
+    }
+
+    fn record_version(&mut self, index: usize, version: u64) {
+        if let Some(stored) = self.versions.get_mut(index) {
+            *stored = Some(version);
+        }
     }
 }
 
 impl BufferRing<Buffer> {
-    /// Selects a reusable buffer or allocates one. The returned flag is true
-    /// when the buffer already contains the previous frame.
+    /// Selects a reusable buffer or allocates one. The returned content version
+    /// is `None` for a buffer that has never held a panel.
     fn acquire(
         &mut self,
         pool: &mut SlotPool,
         width: u32,
         height: u32,
-    ) -> Result<(usize, bool), OverlayError> {
+    ) -> Result<(usize, Option<u64>), OverlayError> {
         let resized = self.prepare(width, height);
         let writable: Vec<bool> = self
             .buffers
@@ -382,13 +426,13 @@ impl BufferRing<Buffer> {
             .collect();
         match choose_buffer(!resized, &writable) {
             BufferChoice::Reuse(index) => {
-                let reused = self.valid.get(index).copied().unwrap_or(false);
-                Ok((index, reused))
+                let version = self.version(index);
+                Ok((index, version))
             }
             BufferChoice::Allocate => {
                 if self.buffers.len() >= BUFFER_RING_CAPACITY {
                     self.buffers.remove(0);
-                    self.valid.remove(0);
+                    self.versions.remove(0);
                 }
                 let stride = width as i32 * 4;
                 let (buffer, _) = pool
@@ -400,15 +444,9 @@ impl BufferRing<Buffer> {
                     )
                     .map_err(|error| OverlayError::Render(error.to_string()))?;
                 self.buffers.push(buffer);
-                self.valid.push(false);
-                Ok((self.buffers.len() - 1, false))
+                self.versions.push(None);
+                Ok((self.buffers.len() - 1, None))
             }
-        }
-    }
-
-    fn mark_valid(&mut self, index: usize) {
-        if let Some(valid) = self.valid.get_mut(index) {
-            *valid = true;
         }
     }
 
@@ -762,7 +800,9 @@ impl State {
     fn hide(&mut self) -> Result<(), OverlayError> {
         self.prepared = None;
         self.pacer.hide();
-        self.force_full = false;
+        // The attached buffer is cleared, so the next show must repaint even
+        // when the accepted panel is identical to the last one.
+        self.force_full = true;
         self.committed_panel = None;
         if self.layer.is_none() {
             return Ok(());
@@ -782,9 +822,7 @@ impl State {
             return Ok(());
         };
         let render = &prepared.render;
-        if matches!(&render.damage, RenderDamage::Slots(slots) if slots.is_empty())
-            && !self.force_full
-        {
+        if !repaint_required(&render.damage, self.force_full) {
             return Ok(());
         }
         if self.hidden {
@@ -797,7 +835,7 @@ impl State {
         }
         let width = render.width;
         let height = render.height;
-        let (buffer, reused) = self.buffers.acquire(&mut self.pool, width, height)?;
+        let (buffer, buffer_version) = self.buffers.acquire(&mut self.pool, width, height)?;
         let canvas = self
             .buffers
             .canvas(buffer, &mut self.pool)
@@ -808,18 +846,30 @@ impl State {
             .ok_or_else(|| OverlayError::Render("panel pixels are missing".into()))?;
         let surface = layer.wl_surface();
         surface.set_buffer_scale(self.geometry.scale as i32);
-        if needs_full_copy(self.force_full, reused, &render.damage) {
-            copy_argb(pixels, canvas);
-            surface.damage_buffer(0, 0, width as i32, height as i32);
-        } else if let RenderDamage::Slots(slots) = &render.damage {
-            for rect in self.scratch.damage_rects(slots) {
-                copy_argb_rect(pixels, width, canvas, rect);
-                surface.damage_buffer(
-                    rect.x as i32,
-                    rect.y as i32,
-                    rect.width as i32,
-                    rect.height as i32,
-                );
+        let damage_rects = match &render.damage {
+            RenderDamage::Slots(slots) => self.scratch.damage_rects(slots),
+            RenderDamage::Full => Vec::new(),
+        };
+        let force_full = self.force_full || matches!(render.damage, RenderDamage::Full);
+        let plan = copy_plan(
+            force_full,
+            buffer_version,
+            render.content_version,
+            render.previous_content_version,
+        );
+        copy_panel_with_plan(pixels, width, canvas, plan, &damage_rects);
+        match plan {
+            BufferCopy::None => {}
+            BufferCopy::Full => surface.damage_buffer(0, 0, width as i32, height as i32),
+            BufferCopy::Incremental => {
+                for rect in &damage_rects {
+                    surface.damage_buffer(
+                        rect.x as i32,
+                        rect.y as i32,
+                        rect.width as i32,
+                        rect.height as i32,
+                    );
+                }
             }
         }
         if !epoch.is_current(&self.epoch) {
@@ -827,7 +877,7 @@ impl State {
         }
         self.buffers.attach(buffer, surface)?;
         layer.commit();
-        self.buffers.mark_valid(buffer);
+        self.buffers.record_version(buffer, render.content_version);
         let entry_texts = prepared.entry_texts.clone();
         if self.committed_panel.as_ref() != Some(&entry_texts) {
             tracing::debug!(panel = ?entry_texts, "overlay committed panel");
@@ -849,7 +899,7 @@ impl State {
         };
         let width = current.physical_width;
         let height = current.physical_height;
-        let (buffer, _reused) = self.buffers.acquire(&mut self.pool, width, height)?;
+        let (buffer, _buffer_version) = self.buffers.acquire(&mut self.pool, width, height)?;
         let canvas = self
             .buffers
             .canvas(buffer, &mut self.pool)
@@ -1003,10 +1053,6 @@ pub fn copy_argb(rgba: &[u8], canvas: &mut [u8]) {
 }
 
 /// Copies one rectangle from the premultiplied RGBA panel to the ARGB canvas.
-fn needs_full_copy(force_full: bool, reused: bool, damage: &RenderDamage) -> bool {
-    force_full || !reused || matches!(damage, RenderDamage::Full)
-}
-
 fn copy_argb_rect(rgba: &[u8], width: u32, canvas: &mut [u8], rect: DamageRect) {
     let stride = width as usize * 4;
     for y in rect.y..rect.y.saturating_add(rect.height) {
@@ -1016,6 +1062,24 @@ fn copy_argb_rect(rgba: &[u8], width: u32, canvas: &mut [u8], rect: DamageRect) 
             (rgba.get(start..end), canvas.get_mut(start..end))
         {
             copy_argb(source, destination);
+        }
+    }
+}
+
+fn copy_panel_with_plan(
+    pixels: &[u8],
+    width: u32,
+    canvas: &mut [u8],
+    plan: BufferCopy,
+    damage_rects: &[DamageRect],
+) {
+    match plan {
+        BufferCopy::None => {}
+        BufferCopy::Full => copy_argb(pixels, canvas),
+        BufferCopy::Incremental => {
+            for &rect in damage_rects {
+                copy_argb_rect(pixels, width, canvas, rect);
+            }
         }
     }
 }
@@ -1370,12 +1434,12 @@ mod tests {
         let mut ring = BufferRing::<()> {
             size: Some((10, 10)),
             buffers: vec![(), ()],
-            valid: vec![true, true],
+            versions: vec![Some(1), Some(2)],
         };
 
         assert!(ring.prepare(20, 20));
         assert!(ring.buffers.is_empty());
-        assert!(ring.valid.is_empty());
+        assert!(ring.versions.is_empty());
         assert!(!ring.prepare(20, 20));
         assert_eq!(ring.size, Some((20, 20)));
     }
@@ -1385,11 +1449,11 @@ mod tests {
         let mut ring = BufferRing::<()> {
             size: Some((10, 10)),
             buffers: vec![(), ()],
-            valid: vec![true, true],
+            versions: vec![Some(1), Some(2)],
         };
 
         ring.invalidate();
-        assert_eq!(ring.valid, vec![false, false]);
+        assert_eq!(ring.versions, vec![None, None]);
     }
 
     #[test]
@@ -1465,10 +1529,128 @@ mod tests {
     }
 
     #[test]
-    fn full_copy_is_required_after_a_defer_or_for_a_new_buffer() {
-        assert!(needs_full_copy(true, true, &RenderDamage::Slots(vec![1])));
-        assert!(needs_full_copy(false, false, &RenderDamage::Slots(vec![1])));
-        assert!(needs_full_copy(false, true, &RenderDamage::Full));
-        assert!(!needs_full_copy(false, true, &RenderDamage::Slots(vec![1])));
+    fn empty_damage_is_repainted_after_hide() {
+        let no_damage = RenderDamage::Slots(Vec::new());
+        assert!(!repaint_required(&no_damage, false));
+        assert!(
+            repaint_required(&no_damage, true),
+            "hide must force a draw even when the panel content is unchanged"
+        );
+        assert_eq!(
+            copy_plan(true, Some(7), 7, 7),
+            BufferCopy::Full,
+            "hide must copy the whole panel, not reuse stale pixels"
+        );
+    }
+
+    #[test]
+    fn copy_plan_skips_a_buffer_that_already_has_the_current_content() {
+        assert_eq!(copy_plan(false, Some(7), 7, 7), BufferCopy::None);
+    }
+
+    #[test]
+    fn copy_plan_copies_only_damage_from_the_immediate_predecessor() {
+        assert_eq!(copy_plan(false, Some(6), 7, 6), BufferCopy::Incremental);
+    }
+
+    #[test]
+    fn copy_plan_forces_a_full_copy_for_an_older_buffer() {
+        assert_eq!(copy_plan(false, Some(4), 7, 6), BufferCopy::Full);
+    }
+
+    #[test]
+    fn copy_plan_forces_a_full_copy_for_a_new_buffer() {
+        assert_eq!(copy_plan(false, None, 7, 6), BufferCopy::Full);
+    }
+
+    #[test]
+    fn copy_plan_forces_a_full_copy_after_a_defer_or_hide() {
+        assert_eq!(copy_plan(true, Some(6), 7, 6), BufferCopy::Full);
+        assert_eq!(copy_plan(true, Some(7), 7, 7), BufferCopy::Full);
+    }
+
+    #[test]
+    fn a_buffer_from_an_older_panel_is_fully_copied() {
+        let style = OverlayStyle {
+            history_slots: 1,
+            ..OverlayStyle::default()
+        };
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let first = PanelContent::new(vec![
+            overglot_core::PanelEntry::previous("Старая строка"),
+            overglot_core::PanelEntry::current("Первая"),
+        ]);
+        let a = renderer
+            .render_panel_into(&first, &style, 1920, &mut scratch)
+            .unwrap();
+        let a_pixels = scratch.pixels().unwrap().to_vec();
+
+        let second = PanelContent::new(vec![
+            overglot_core::PanelEntry::previous("Средняя строка"),
+            overglot_core::PanelEntry::current("Вторая"),
+        ]);
+        renderer
+            .render_panel_into(&second, &style, 1920, &mut scratch)
+            .unwrap();
+
+        let third = PanelContent::new(vec![
+            overglot_core::PanelEntry::previous("Средняя строка"),
+            overglot_core::PanelEntry::current("Третья"),
+        ]);
+        let c = renderer
+            .render_panel_into(&third, &style, 1920, &mut scratch)
+            .unwrap();
+        assert_eq!(c.damage, RenderDamage::Slots(vec![1]));
+        let c_pixels = scratch.pixels().unwrap().to_vec();
+        let full = renderer.render_panel(&third, &style, 1920).unwrap();
+        let mut expected = vec![0u8; full.pixels.len()];
+        copy_argb(&full.pixels, &mut expected);
+
+        let rects = scratch.damage_rects(&[1]);
+        let mut stale = vec![0u8; a_pixels.len()];
+        copy_argb(&a_pixels, &mut stale);
+        copy_panel_with_plan(
+            &c_pixels,
+            c.width,
+            &mut stale,
+            BufferCopy::Incremental,
+            &rects,
+        );
+        assert_ne!(
+            stale, expected,
+            "the legacy incremental copy must leave the old first slot visible"
+        );
+
+        let plan = copy_plan(
+            false,
+            Some(a.content_version),
+            c.content_version,
+            c.previous_content_version,
+        );
+        assert_eq!(plan, BufferCopy::Full);
+        let mut fixed = vec![0u8; a_pixels.len()];
+        copy_argb(&a_pixels, &mut fixed);
+        copy_panel_with_plan(&c_pixels, c.width, &mut fixed, plan, &rects);
+        assert_eq!(
+            fixed, expected,
+            "a buffer from an older panel must receive the full current panel"
+        );
+    }
+
+    #[test]
+    fn buffer_ring_tracks_content_versions_per_buffer() {
+        let mut ring = BufferRing::<()> {
+            size: Some((10, 10)),
+            buffers: vec![(), ()],
+            versions: vec![Some(1), None],
+        };
+
+        assert_eq!(ring.version(1), None);
+        ring.record_version(1, 2);
+        assert_eq!(ring.version(1), Some(2));
+        ring.invalidate();
+        assert_eq!(ring.version(0), None);
+        assert_eq!(ring.version(1), None);
     }
 }
