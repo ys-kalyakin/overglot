@@ -14,6 +14,32 @@ use overglot_settings::{
 use super::{SettingsApp, SettingsPage, UiCommand, theme};
 use crate::bergamot_ui::{EngineUiState, plan_rows};
 
+const TARGET_LANGUAGES: &[(&str, &str)] = &[
+    ("ru", "Русский"),
+    ("en", "Английский"),
+    ("ja", "Японский"),
+    ("de", "Немецкий"),
+    ("fr", "Французский"),
+    ("es", "Испанский"),
+    ("zh", "Китайский"),
+    ("ko", "Корейский"),
+    ("uk", "Украинский"),
+];
+
+fn target_language_label(code: &str) -> Option<&'static str> {
+    TARGET_LANGUAGES
+        .iter()
+        .find_map(|(option, label)| (*option == code).then_some(*label))
+}
+
+fn target_language_selected_text(code: &str, custom: bool) -> String {
+    match (target_language_label(code), custom) {
+        (Some(label), false) => format!("{label} ({code})"),
+        _ if code.trim().is_empty() => "Другой код…".to_owned(),
+        _ => code.to_owned(),
+    }
+}
+
 impl SettingsApp {
     pub(super) fn overview_page(&mut self, ui: &mut egui::Ui) {
         let status = self.status_badge();
@@ -102,14 +128,14 @@ impl SettingsApp {
             .unwrap_or("Авто")
             .to_owned();
         let region = format!(
-            "x {:.2}, y {:.2}, {:.2}×{:.2}",
+            "x {:.2}, y {:.2}, {:.2}x{:.2}",
             config.region.x(),
             config.region.y(),
             config.region.width(),
             config.region.height()
         );
         let languages = format!(
-            "{} → {}",
+            "{} в {}",
             config.general.source_language.as_str(),
             config.general.target_language
         );
@@ -165,15 +191,42 @@ impl SettingsApp {
                     .edit(|config| config.general.source_language = source);
             }
             ui.add_space(10.0);
-            ui.label(RichText::new("Целевой язык").color(theme::MUTED));
-            if ui
-                .add(
+            let current_target = target.clone();
+            let known_label = target_language_label(&target);
+            let mut target_custom = self.target_language_custom;
+            let custom_mode = target_custom || known_label.is_none();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Целевой язык").color(theme::MUTED));
+                let selected_text = target_language_selected_text(&target, custom_mode);
+                egui::ComboBox::from_id_salt("target_language")
+                    .selected_text(selected_text)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for (code, label) in TARGET_LANGUAGES {
+                            let selected = !custom_mode && target == *code;
+                            if ui
+                                .selectable_label(selected, format!("{label} ({code})"))
+                                .clicked()
+                            {
+                                target = (*code).to_owned();
+                                target_custom = false;
+                            }
+                        }
+                        ui.separator();
+                        if ui.selectable_label(custom_mode, "Другой код…").clicked() {
+                            target_custom = true;
+                        }
+                    });
+            });
+            if custom_mode {
+                ui.add(
                     TextEdit::singleline(&mut target)
-                        .desired_width(220.0)
-                        .hint_text("ru"),
-                )
-                .changed()
-            {
+                        .desired_width(260.0)
+                        .hint_text("код языка, например pt"),
+                );
+            }
+            self.target_language_custom = target_custom;
+            if target != current_target {
                 self.draft.edit(|config| {
                     config.general.target_language = target.trim().to_owned();
                 });
@@ -314,12 +367,18 @@ impl SettingsApp {
                             .color(theme::TEXT),
                     );
                     ui.add_enabled_ui(index > 0, |ui| {
-                        if theme::ghost_button(ui, "↑").clicked() {
+                        if theme::ghost_button(ui, "Выше")
+                            .on_hover_text("Переместить движок выше")
+                            .clicked()
+                        {
                             moves.push((*kind, true));
                         }
                     });
                     ui.add_enabled_ui(index + 1 < chain.len(), |ui| {
-                        if theme::ghost_button(ui, "↓").clicked() {
+                        if theme::ghost_button(ui, "Ниже")
+                            .on_hover_text("Переместить движок ниже")
+                            .clicked()
+                        {
                             moves.push((*kind, false));
                         }
                     });
@@ -897,7 +956,7 @@ impl SettingsApp {
                         ui.selectable_value(&mut source, "ja".into(), "Японский");
                         ui.selectable_value(&mut source, "en".into(), "Английский");
                     });
-                ui.label(RichText::new(format!("→ {target}")).color(theme::MUTED));
+                ui.label(RichText::new(format!("Цель: {target}")).color(theme::MUTED));
             });
             if format!("{source}-{target}") != pair {
                 self.bergamot_pair = format!("{source}-{target}");
@@ -1059,7 +1118,7 @@ impl SettingsApp {
                 ui,
                 "Сохранённая область",
                 format!(
-                    "x {:.3}, y {:.3}, {:.3}×{:.3}",
+                    "x {:.3}, y {:.3}, {:.3}x{:.3}",
                     saved.x(),
                     saved.y(),
                     saved.width(),
@@ -1511,12 +1570,7 @@ impl SettingsApp {
             );
             for summary in &summaries {
                 ui.horizontal(|ui| {
-                    let marker = if summary.active { "●" } else { "○" };
-                    ui.label(RichText::new(marker).color(if summary.active {
-                        theme::ACCENT
-                    } else {
-                        theme::MUTED
-                    }));
+                    theme::profile_marker(ui, summary.active);
                     ui.label(RichText::new(&summary.name).strong().color(theme::TEXT));
                     ui.label(
                         RichText::new(format!("({})", summary.slug))
@@ -1646,6 +1700,7 @@ impl SettingsApp {
 
     fn after_profile_change(&mut self, message: &str) {
         self.draft = SettingsDraft::new(self.controller.config());
+        self.target_language_custom = false;
         self.profile_rename_input = self.controller.active_profile_name().to_owned();
         self.profile_name_input.clear();
         self.profile_delete = None;
@@ -1732,6 +1787,7 @@ impl SettingsApp {
     fn reload_after_external_profile_change(&mut self) {
         self.controller.reload();
         self.draft = SettingsDraft::new(self.controller.config());
+        self.target_language_custom = false;
         self.profile_rename_input = self.controller.active_profile_name().to_owned();
         self.profile_delete = None;
         self.profile_error = None;
@@ -1983,5 +2039,37 @@ mod style_tests {
     fn style_labels_are_unique() {
         let labels: HashSet<&str> = TranslationStyle::ALL.into_iter().map(style_label).collect();
         assert_eq!(labels.len(), TranslationStyle::ALL.len());
+    }
+
+    #[test]
+    fn target_language_labels_cover_the_common_codes() {
+        for code in ["ru", "en", "ja", "de", "fr", "es", "zh", "ko", "uk"] {
+            assert!(
+                target_language_label(code).is_some(),
+                "missing label for {code}"
+            );
+        }
+        assert_eq!(target_language_label("ru"), Some("Русский"));
+        assert_eq!(target_language_label("pt"), None);
+    }
+
+    #[test]
+    fn target_language_picker_text_reflects_known_custom_and_empty_values() {
+        assert_eq!(target_language_selected_text("ru", false), "Русский (ru)");
+        assert_eq!(target_language_selected_text("pt", false), "pt");
+        assert_eq!(target_language_selected_text("ru", true), "ru");
+        assert_eq!(target_language_selected_text("", true), "Другой код…");
+    }
+
+    #[test]
+    fn target_language_codes_and_labels_are_unique_and_non_empty() {
+        let codes: HashSet<&str> = TARGET_LANGUAGES.iter().map(|(code, _)| *code).collect();
+        let labels: HashSet<&str> = TARGET_LANGUAGES.iter().map(|(_, label)| *label).collect();
+        assert_eq!(codes.len(), TARGET_LANGUAGES.len());
+        assert_eq!(labels.len(), TARGET_LANGUAGES.len());
+        for (code, label) in TARGET_LANGUAGES {
+            assert!(!code.trim().is_empty());
+            assert!(!label.trim().is_empty());
+        }
     }
 }

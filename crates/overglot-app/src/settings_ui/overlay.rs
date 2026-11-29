@@ -10,6 +10,9 @@ use overglot_core::{
 use super::presets::{self, OverlayGroup, OverlayPreset};
 use super::{SettingsApp, theme};
 
+const HISTORY_SLOTS_LABEL: &str = "Предыдущих реплик";
+const HISTORY_LINES_LABEL: &str = "Строк в реплике";
+
 impl SettingsApp {
     pub(super) fn overlay_page(&mut self, ui: &mut egui::Ui) {
         if use_wide_layout(ui.available_width()) {
@@ -34,8 +37,10 @@ impl SettingsApp {
                     |ui| {
                         ScrollArea::vertical()
                             .id_salt("overlay_inspector")
+                            .scroll_bar_visibility(theme::SCROLL_BAR_VISIBILITY)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                theme::handle_page_keys(ui);
                                 self.overlay_inspector(ui);
                             });
                     },
@@ -44,8 +49,10 @@ impl SettingsApp {
         } else {
             ScrollArea::vertical()
                 .id_salt("overlay_narrow")
+                .scroll_bar_visibility(theme::SCROLL_BAR_VISIBILITY)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    theme::handle_page_keys(ui);
                     self.preview_card(ui);
                     ui.add_space(12.0);
                     self.overlay_inspector(ui);
@@ -242,10 +249,13 @@ impl SettingsApp {
             theme::section_title(
                 ui,
                 "История",
-                Some("Сколько предыдущих реплик остаётся на экране."),
+                Some(
+                    "Сколько прошлых реплик остаётся на экране и сколько строк помещается в каждой.",
+                ),
             );
             self.draft.edit_if_changed(|config| {
                 let mut changed = false;
+                ui.label(RichText::new(HISTORY_SLOTS_LABEL).color(theme::MUTED));
                 let mut slots = config.overlay.style.history_slots;
                 if theme::segmented(
                     ui,
@@ -255,7 +265,8 @@ impl SettingsApp {
                     config.overlay.style.history_slots = slots;
                     changed = true;
                 }
-                ui.add_space(6.0);
+                ui.add_space(10.0);
+                ui.label(RichText::new(HISTORY_LINES_LABEL).color(theme::MUTED));
                 let mut lines = config.overlay.style.slot_lines;
                 if theme::segmented(ui, &mut lines, &[(1, "1"), (2, "2"), (3, "3"), (4, "4")]) {
                     config.overlay.style.slot_lines = lines;
@@ -269,7 +280,7 @@ impl SettingsApp {
                 }
                 theme::help_text(
                     ui,
-                    "«Предыдущие строки» и «Строк на субтитр» задают размер панели.",
+                    "«Предыдущих реплик» — сколько прошлых реплик остаётся на экране. «Строк в реплике» — сколько строк текста помещается в одной реплике. Оба значения задают высоту панели.",
                 );
                 changed
             });
@@ -536,6 +547,12 @@ mod tests {
         assert!(!use_wide_layout(536.0));
         assert!(use_wide_layout(820.0));
         assert!(use_wide_layout(900.0));
+    }
+
+    #[test]
+    fn history_controls_have_user_facing_labels() {
+        assert_eq!(HISTORY_SLOTS_LABEL, "Предыдущих реплик");
+        assert_eq!(HISTORY_LINES_LABEL, "Строк в реплике");
     }
 
     #[test]

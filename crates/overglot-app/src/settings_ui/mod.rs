@@ -387,6 +387,8 @@ struct SettingsApp {
     runtime_status: Arc<Mutex<String>>,
     api_key_input: String,
     deepl_key_input: String,
+    /// Whether the target-language picker shows the custom-code field.
+    target_language_custom: bool,
     /// Which engine's settings panel is shown on the Translation page.
     translation_panel: EngineKind,
     /// The last Ollama reachability result from the manual probe.
@@ -455,6 +457,7 @@ impl SettingsApp {
             runtime_status: handles.runtime_status,
             api_key_input: String::new(),
             deepl_key_input: String::new(),
+            target_language_custom: false,
             translation_panel: EngineKind::OpenAi,
             ollama_probe: None,
             bergamot_pair: String::new(),
@@ -1041,6 +1044,7 @@ impl SettingsApp {
                 );
             } else {
                 self.draft = SettingsDraft::new(self.controller.config());
+                self.target_language_custom = false;
                 self.profile_rename_input = self.controller.active_profile_name().to_owned();
                 self.status = Some("Активный профиль изменён".into());
             }
@@ -1280,15 +1284,19 @@ impl SettingsApp {
             _ => {
                 ScrollArea::vertical()
                     .id_salt(page.label())
+                    .scroll_bar_visibility(theme::SCROLL_BAR_VISIBILITY)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match page {
-                        SettingsPage::Overview => self.overview_page(ui),
-                        SettingsPage::Profiles => self.profiles_page(ui),
-                        SettingsPage::Translation => self.translation_page(ui),
-                        SettingsPage::Capture => self.capture_page(ui),
-                        SettingsPage::Advanced => self.advanced_page(ui),
-                        SettingsPage::Setup => self.setup_page(ui),
-                        SettingsPage::Overlay => {}
+                    .show(ui, |ui| {
+                        theme::handle_page_keys(ui);
+                        match page {
+                            SettingsPage::Overview => self.overview_page(ui),
+                            SettingsPage::Profiles => self.profiles_page(ui),
+                            SettingsPage::Translation => self.translation_page(ui),
+                            SettingsPage::Capture => self.capture_page(ui),
+                            SettingsPage::Advanced => self.advanced_page(ui),
+                            SettingsPage::Setup => self.setup_page(ui),
+                            SettingsPage::Overlay => {}
+                        }
                     });
             }
         }

@@ -4,7 +4,7 @@ use std::ops::RangeInclusive;
 
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Response, RichText,
-    Stroke, TextStyle, Ui, Vec2,
+    Sense, Stroke, TextStyle, Ui, Vec2,
 };
 
 pub const BG: Color32 = Color32::from_rgb(0x0F, 0x13, 0x1A);
@@ -27,6 +27,32 @@ pub const SIDEBAR_WIDTH: f32 = 188.0;
 pub const PAGE_PADDING: f32 = 28.0;
 pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1280.0, 860.0];
 pub const MIN_WINDOW_SIZE: [f32; 2] = [860.0, 620.0];
+/// Settings pages deliberately scroll without a visible track. Wheel,
+/// trackpad, drag, and the page keys below remain available.
+pub const SCROLL_BAR_VISIBILITY: egui::scroll_area::ScrollBarVisibility =
+    egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
+
+/// Handles Page Up/Page Down for the scroll area that contains `ui`.
+///
+/// Text fields keep their keyboard focus: paging is ignored while egui is
+/// listening for text input.
+pub fn handle_page_keys(ui: &Ui) {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let page = ui.clip_rect().height() * 0.9;
+    if page <= 0.0 {
+        return;
+    }
+    let delta = if ui.input(|input| input.key_pressed(egui::Key::PageDown)) {
+        -page
+    } else if ui.input(|input| input.key_pressed(egui::Key::PageUp)) {
+        page
+    } else {
+        return;
+    };
+    ui.scroll_with_delta_animation(Vec2::new(0.0, delta), egui::style::ScrollAnimation::none());
+}
 
 pub fn configure(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -114,6 +140,24 @@ pub fn card_frame() -> Frame {
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::same(18))
+}
+
+/// Paints the active/inactive profile marker instead of relying on a font
+/// glyph that the bundled fonts may not contain.
+pub fn profile_marker(ui: &mut Ui, active: bool) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    if active {
+        painter.circle_filled(center, 4.5, ACCENT);
+    } else {
+        painter.circle_stroke(center, 4.5, Stroke::new(1.0, MUTED));
+    }
+    let _ = response.on_hover_text(if active {
+        "Активный профиль"
+    } else {
+        "Неактивный профиль"
+    });
 }
 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -284,7 +328,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::assertions_on_constants)]
-    fn theme_keeps_text_legible_and_scrollbars_out_of_the_content() {
+    fn theme_keeps_text_legible_and_scrollbars_hidden() {
         let ctx = egui::Context::default();
         configure(&ctx);
         let style = ctx.style_of(egui::Theme::Dark);
@@ -317,11 +361,85 @@ mod tests {
         assert!(DEFAULT_WINDOW_SIZE[0] > MIN_WINDOW_SIZE[0]);
         assert!(DEFAULT_WINDOW_SIZE[1] > MIN_WINDOW_SIZE[1]);
 
-        let scroll = style.spacing.scroll;
-        assert!(!scroll.floating);
-        assert!(scroll.bar_width >= 12.0);
-        assert!(scroll.bar_inner_margin >= 4.0);
-        assert!(scroll.bar_outer_margin >= 4.0);
-        assert!(scroll.allocated_width() >= 20.0);
+        assert_eq!(
+            SCROLL_BAR_VISIBILITY,
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        );
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    fn run_scroll_frame(ctx: &egui::Context, events: Vec<egui::Event>) -> f32 {
+        let mut offset = 0.0;
+        for pass in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events: if pass == 0 {
+                    events.clone()
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt("page_key_test")
+                    .show(ui, |ui| {
+                        handle_page_keys(ui);
+                        for index in 0..80 {
+                            ui.label(format!("Строка {index}"));
+                        }
+                    });
+                offset = scroll.state.clamped_offset().y;
+            });
+            output.textures_delta.clear();
+        }
+        offset
+    }
+
+    #[test]
+    fn profile_marker_paints_circles_instead_of_text_glyphs() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            profile_marker(ui, true);
+            profile_marker(ui, false);
+        });
+        output.textures_delta.clear();
+        let circles = output
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(clipped.shape, egui::Shape::Circle(_)))
+            .count();
+        assert!(
+            circles >= 2,
+            "expected two painted profile markers, got {circles}"
+        );
+    }
+
+    #[test]
+    fn page_keys_scroll_the_scroll_area() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+
+        assert_eq!(run_scroll_frame(&ctx, vec![]), 0.0);
+        let down = run_scroll_frame(&ctx, vec![key_event(egui::Key::PageDown)]);
+        assert!(down > 0.0, "Page Down should scroll down, got {down}");
+        let up = run_scroll_frame(&ctx, vec![key_event(egui::Key::PageUp)]);
+        assert!(
+            up < down,
+            "Page Up should scroll back towards the top, got {up} after {down}"
+        );
     }
 }

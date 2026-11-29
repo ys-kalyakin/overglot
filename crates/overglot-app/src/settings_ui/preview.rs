@@ -276,7 +276,7 @@ impl OverlayPreview {
 
 fn caption(output: &OutputInfo, scale: f32) -> String {
     format!(
-        "Фрагмент {}×{} · {:.0}%",
+        "Фрагмент {}x{} · {:.0}%",
         output.logical_width(),
         output.logical_height(),
         scale * 100.0

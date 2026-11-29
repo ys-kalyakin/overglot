@@ -57,10 +57,10 @@ the preview and the page scrolls as one column. The setup entry disappears once
 setup is complete; Overview then reports that setup is complete.
 
 The window opens at 1280×860 logical pixels and can be resized down to 860×620.
-Vertical scrollbars reserve their own layout space instead of floating over the
-content, so right-aligned numeric readouts stay fully visible and keep a clear
-gap to the bar. The pages keep the enlarged base type scale at every supported
-window size.
+Settings pages scroll without a visible scrollbar track: use the mouse wheel, a
+trackpad, or Page Up / Page Down. No column is reserved for a bar, so
+right-aligned numeric readouts stay fully visible. The pages keep the enlarged
+base type scale at every supported window size.
 
 ## Config file
 
@@ -209,7 +209,11 @@ The language, context, game-information, and engine controls are on the
 Translation page.
 
 - Source mode: `auto`, `ja`, or `en` (per profile).
-- Target language: free text, default `ru` (per profile).
+- Target language: a picker with **Русский**, **Английский**, **Японский**,
+  **Немецкий**, **Французский**, **Испанский**, **Китайский**, **Корейский**,
+  and **Украинский** (per profile; default `ru`). **Другой код…** reveals a
+  text field for any other non-empty language code; an existing custom code
+  stays selected.
 - Translation style: a preset selector on the **Стиль перевода** card
   (per profile). Options are **Нейтральный** (default), **Гангстерский**,
   **Фэнтези**, **Sci-fi / киберпанк**, **Хоррор**, **Военный**,
@@ -324,8 +328,10 @@ The panel has one current slot plus `overlay.history_slots` previous slots
 (0–4, default 2). Each slot holds up to `overlay.slot_lines` text lines (1–4,
 default 2). Panel width and height are computed once from these values, the
 font size, padding, and `max_width_px`; line content never resizes or moves it.
-The History, Pending, and Behavior groups on the Overlay page expose these
-controls; the queue bound and concurrency are on the Advanced page.
+The History card labels the first value **Предыдущих реплик** and the second
+**Строк в реплике**. The History, Pending, and Behavior groups on the Overlay
+page expose these controls; the queue bound and concurrency are on the Advanced
+page.
 
 - **Advance mode** (`dialogue.advance_mode`, default `auto`, per profile) tells the pipeline
   whether the game waits for the player (`manual`) or advances on its own
@@ -459,8 +465,8 @@ actions, and the control socket protocol/permissions. Settings tests also
 cover page availability and default pages, save-state derivation, error-field
 mapping, preview content and rendering, preset values and matching, group and
 section resets, preview placement/focus, opacity conversion, manual-mode
-disabling, the readable type scale, the reserved non-floating scrollbar, and the
-default/minimum window sizes. The KDE visual checks (tray menu, settings
+disabling, the readable type scale, the hidden scrollbar with page-key
+scrolling, and the default/minimum window sizes. The KDE visual checks (tray menu, settings
 navigation, live preview, presets and resets, inline errors, narrow layout, live
 picker over a fullscreen game, focus return, credential masking, model
 download/remove, and a live overlay update after auto-save) are part of the
