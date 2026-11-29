@@ -267,17 +267,43 @@ impl DragState {
     }
 }
 
-/// The panel at its maximum configured footprint, filling missing history
-/// slots with representative text.
+/// The panel at its maximum configured footprint, filling every slot to
+/// `slot_lines` with representative text.
 pub fn maximum_panel(style: &OverlayStyle, panel: &PanelContent) -> PanelContent {
     let total = style.history_slots.saturating_add(1) as usize;
-    let mut entries: Vec<PanelEntry> = panel.entries().iter().rev().take(total).cloned().collect();
-    let mut sample = SAMPLE_LINES.iter().cycle();
+    let slot_lines = style.slot_lines.max(1) as usize;
+    let mut entries: Vec<PanelEntry> = panel
+        .entries()
+        .iter()
+        .rev()
+        .take(total)
+        .cloned()
+        .map(|entry| pad_entry(entry, slot_lines))
+        .collect();
     while entries.len() < total {
-        let text = sample.next().copied().unwrap_or("Строка перевода.");
-        entries.insert(0, PanelEntry::previous(text));
+        entries.insert(0, PanelEntry::previous(sample_text(slot_lines)));
     }
     PanelContent::new(entries)
+}
+
+fn pad_entry(entry: PanelEntry, slot_lines: usize) -> PanelEntry {
+    let existing = entry.text().lines().count().max(1);
+    if existing >= slot_lines {
+        return entry;
+    }
+    let mut text = entry.text().to_owned();
+    for index in existing..slot_lines {
+        text.push('\n');
+        text.push_str(SAMPLE_LINES[index % SAMPLE_LINES.len()]);
+    }
+    PanelEntry::new(text, entry.kind(), entry.is_placeholder())
+}
+
+fn sample_text(lines: usize) -> String {
+    (0..lines)
+        .map(|index| SAMPLE_LINES[index % SAMPLE_LINES.len()])
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn scaled_style(style: &OverlayStyle, scale: f32) -> OverlayStyle {
@@ -361,10 +387,11 @@ pub fn render_positioner_frame(
             FOOTPRINT_WORD,
         );
     }
+    let panel_y = frame_y.saturating_add(frame_height.saturating_sub(panel.height));
     blit_rgba(
         &mut frame,
         frame_x,
-        frame_y,
+        panel_y,
         &panel.pixels,
         panel.width,
         panel.height,
@@ -683,7 +710,12 @@ fn setup(
     let panel_content = maximum_panel(request.style(), request.panel());
     let mut renderer = TextRenderer::new();
     let panel = renderer
-        .render_panel(&panel_content, &scaled, physical_output_width)
+        .render_panel_bounded(
+            &panel_content,
+            &scaled,
+            physical_output_width,
+            maximum.height,
+        )
         .map_err(|error| PositionerError::Render(error.to_string()))?;
     let fallback_width = request.output().logical_width();
     let fallback_height = request.output().logical_height();
@@ -1375,28 +1407,53 @@ mod tests {
     fn maximum_panel_fills_every_slot() {
         let style = OverlayStyle {
             history_slots: 3,
+            slot_lines: 2,
             ..OverlayStyle::default()
         };
         let panel = PanelContent::new(vec![PanelEntry::current("current")]);
         let maximum = maximum_panel(&style, &panel);
         assert_eq!(maximum.len(), 4);
-        assert_eq!(maximum.current().unwrap().text(), "current");
+        assert!(
+            maximum
+                .entries()
+                .iter()
+                .all(|entry| entry.text().lines().count() == 2)
+        );
+        assert_eq!(
+            maximum.current().unwrap().text().lines().next(),
+            Some("current")
+        );
     }
 
     #[test]
-    fn frame_places_the_panel_at_the_requested_position() {
+    fn preview_panel_fills_the_maximum_footprint() {
+        let style = OverlayStyle::default();
+        let scaled = scaled_style(&style, 1.0);
+        let output_width = output().logical_width();
+        let maximum = PanelLayout::new(&scaled, output_width).unwrap();
+        let content = maximum_panel(
+            &scaled,
+            &PanelContent::new(vec![PanelEntry::current("current")]),
+        );
+        let mut renderer = TextRenderer::new();
+        let rendered = renderer
+            .render_panel_bounded(&content, &scaled, output_width, maximum.height)
+            .unwrap();
+        assert_eq!(rendered.height, maximum.height);
+    }
+
+    #[test]
+    fn frame_bottom_aligns_the_panel_inside_the_footprint() {
         let panel = RenderedOverlay {
             width: 4,
             height: 4,
-            pixels: [255, 0, 0, 255].repeat(16),
+            pixels: [255, 255, 255, 255].repeat(16),
             lines: 1,
             text_width: 4.0,
         };
         let frame = render_positioner_frame(20, 20, 1, &panel, 4, 6, 4, 8, None);
-        let pixel = frame.pixel(5, 7).unwrap();
-        assert_eq!(pixel[0], 0);
-        assert_eq!(pixel[1], 0);
-        assert_eq!(pixel[2], 255);
+        assert_eq!(frame.pixel(5, 7).unwrap(), [0, 0, 0, 140]);
+        assert_eq!(frame.pixel(5, 11).unwrap(), [255, 255, 255, 255]);
     }
 
     #[test]

@@ -486,6 +486,11 @@ The system SHALL provide a fullscreen positioning session on the game output tha
 - **WHEN** the user opens the positioning session and the active profile has no manual position
 - **THEN** the maximum footprint starts at the position the current placement mode would use
 
+#### Scenario: Preview fills the maximum footprint
+- **WHEN** the positioning session draws its representative panel
+- **THEN** every sample slot SHALL contain `slot_lines` representative lines so the rendered panel fills the outlined maximum footprint instead of only its top portion
+- **AND** the rendered panel's bottom edge SHALL coincide with the footprint's bottom edge
+
 #### Scenario: Drag and confirm
 - **WHEN** the user drags the panel and presses Enter or double-clicks
 - **THEN** the top-left coordinate is saved to the active profile, the profile switches to `manual`, and the overlay immediately uses the new position

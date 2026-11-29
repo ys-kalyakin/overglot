@@ -209,6 +209,18 @@ bottom-slot placement, upward fill, previous-line dimming, all placeholder
 modes, output-width capping, intentional line breaks, rounded corners, empty
 content, and renderer reuse.
 
+## Positioning preview
+
+`crates/overglot-overlay/src/positioner.rs`:
+
+- The fullscreen positioning session builds a representative panel with every
+  slot filled to `slot_lines`; existing entries keep their text and receive
+  sample continuation lines when they are shorter.
+- The panel is rendered with the maximum footprint height as its budget and
+  blitted bottom-aligned inside the footprint outline. The preview therefore
+  matches the live `manual` anchor, which keeps the panel's bottom edge at the
+  footprint's bottom.
+
 ## Placement
 
 `crates/overglot-overlay/src/placement.rs`:

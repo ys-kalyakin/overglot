@@ -6,7 +6,7 @@ use overglot_core::{
     TranslationError, TranslationRequest, TranslationStyle,
 };
 use overglot_translation::cache::{CacheKey, TranslationCache, cache_key, plain_cache_key};
-use overglot_translation::hygiene::visible_partial_translation;
+use overglot_translation::hygiene::{decode_html_entities, visible_partial_translation};
 use overglot_translation::prompt::PromptBuilder;
 use regex::Regex;
 
@@ -1175,7 +1175,13 @@ impl Pipeline {
             }
             self.diagnostics.cache_hits += 1;
             self.record_fuzzy_hit(fuzzy_hits_before);
-            self.fill_line(seq, revision, cached, now_ms, actions);
+            self.fill_line(
+                seq,
+                revision,
+                decode_html_entities(&cached),
+                now_ms,
+                actions,
+            );
             return;
         }
         self.translation_queue.push_back((seq, revision));
@@ -1289,7 +1295,13 @@ impl Pipeline {
                 }
                 self.diagnostics.cache_hits += 1;
                 self.record_fuzzy_hit(fuzzy_hits_before);
-                self.fill_line(seq, revision, cached, now_ms, actions);
+                self.fill_line(
+                    seq,
+                    revision,
+                    decode_html_entities(&cached),
+                    now_ms,
+                    actions,
+                );
                 continue;
             }
             if self.cache.fuzzy_misses() > fuzzy_misses_before {

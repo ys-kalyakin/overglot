@@ -4,6 +4,7 @@ use overglot_core::TranslationError;
 /// explanations. Empty output becomes `EmptyOutput`.
 pub fn clean_output(raw: &str) -> Result<String, TranslationError> {
     let mut text = extract_fence(raw).unwrap_or_else(|| raw.trim().to_owned());
+    text = decode_html_entities(&text);
     for _ in 0..4 {
         let before = text.clone();
         text = strip_subtitle_tags(&text);
@@ -64,6 +65,85 @@ fn extract_fence(text: &str) -> Option<String> {
     None
 }
 
+/// Named HTML character references that appear in dialogue text. Numeric
+/// references are handled separately.
+const HTML_ENTITIES: &[(&str, char)] = &[
+    ("amp", '&'),
+    ("apos", '\''),
+    ("gt", '>'),
+    ("hellip", '…'),
+    ("laquo", '«'),
+    ("ldquo", '“'),
+    ("lsquo", '‘'),
+    ("lt", '<'),
+    ("mdash", '—'),
+    ("nbsp", '\u{a0}'),
+    ("ndash", '–'),
+    ("quot", '"'),
+    ("raquo", '»'),
+    ("rdquo", '”'),
+    ("rsquo", '’'),
+];
+
+/// Replaces HTML character references with the characters they represent.
+/// Unknown or malformed references are left untouched. Decoding repeats to a
+/// fixed point so a double-escaped answer matches a cache hit over the text
+/// once it has already been cleaned.
+pub fn decode_html_entities(text: &str) -> String {
+    let mut current = text.to_owned();
+    for _ in 0..3 {
+        let decoded = decode_once(&current);
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+    current
+}
+
+fn decode_once(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        match decode_reference(after) {
+            Some((decoded, consumed)) => {
+                out.push(decoded);
+                rest = &after[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_reference(after: &str) -> Option<(char, usize)> {
+    let end = after.find(';').filter(|end| *end <= 32)?;
+    let name = &after[..end];
+    let decoded = if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)?
+    } else if let Some(decimal) = name.strip_prefix('#') {
+        if decimal.is_empty() || !decimal.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        decimal.parse::<u32>().ok().and_then(char::from_u32)?
+    } else {
+        HTML_ENTITIES
+            .iter()
+            .find(|(entity, _)| entity.eq_ignore_ascii_case(name))
+            .map(|(_, character)| *character)?
+    };
+    Some((decoded, end + 1))
+}
+
 const LABELS: &[&str] = &[
     "translation",
     "translated text",
@@ -87,9 +167,32 @@ pub fn visible_partial_translation(raw: &str) -> String {
         .strip_prefix("<subtitle>")
         .unwrap_or(trimmed)
         .trim_start();
-    hide_partial_suffix(text, "</subtitle>")
+    let text = hide_partial_suffix(text, "</subtitle>");
+    decode_html_entities(hide_incomplete_reference(text))
         .trim_end()
         .to_owned()
+}
+
+fn hide_incomplete_reference(text: &str) -> &str {
+    let Some(amp) = text.rfind('&') else {
+        return text;
+    };
+    let tail = &text[amp + 1..];
+    if tail.len() > 32 || tail.contains(';') {
+        return text;
+    }
+    let incomplete = if tail.is_empty() {
+        true
+    } else if let Some(digits) = tail.strip_prefix('#') {
+        let digits = digits.strip_prefix(['x', 'X']).unwrap_or(digits);
+        digits.chars().all(|c| c.is_ascii_hexdigit())
+    } else {
+        tail.chars().all(|c| c.is_ascii_alphabetic())
+            && HTML_ENTITIES
+                .iter()
+                .any(|(name, _)| name.starts_with(&tail.to_ascii_lowercase()))
+    };
+    if incomplete { &text[..amp] } else { text }
 }
 
 fn hide_partial_suffix<'a>(text: &'a str, tag: &str) -> &'a str {
@@ -153,7 +256,7 @@ fn strip_quotes(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_output, visible_partial_translation};
+    use super::{clean_output, decode_html_entities, visible_partial_translation};
 
     #[test]
     fn a_subtitle_wrapper_is_stripped_from_the_translation() {
@@ -204,5 +307,63 @@ mod tests {
     #[test]
     fn plain_streamed_text_is_unchanged() {
         assert_eq!(visible_partial_translation("Привет."), "Привет.");
+        assert_eq!(visible_partial_translation("R&D"), "R&D");
+        assert_eq!(visible_partial_translation("Fish & Chips"), "Fish & Chips");
+    }
+
+    #[test]
+    fn html_references_are_decoded_in_final_output() {
+        assert_eq!(
+            clean_output("Нажми &lt;Enter&gt;").unwrap(),
+            "Нажми <Enter>"
+        );
+        assert_eq!(
+            clean_output("Том &amp; Джерри сказал &quot;привет&quot;").unwrap(),
+            "Том & Джерри сказал \"привет\""
+        );
+        assert_eq!(
+            clean_output("Стоп&hellip; &laquo;уходи&raquo;").unwrap(),
+            "Стоп… «уходи»"
+        );
+        assert_eq!(clean_output("It&#39;s here").unwrap(), "It's here");
+        assert_eq!(clean_output("It&#x27;s here").unwrap(), "It's here");
+    }
+
+    #[test]
+    fn unknown_and_malformed_html_references_are_preserved() {
+        assert_eq!(
+            decode_html_entities("&foo; & &unknown;"),
+            "&foo; & &unknown;"
+        );
+        assert_eq!(clean_output("AT&T and R&D").unwrap(), "AT&T and R&D");
+    }
+
+    #[test]
+    fn nested_html_references_reach_a_fixed_point() {
+        assert_eq!(decode_html_entities("&amp;lt;"), "<");
+        assert_eq!(decode_html_entities("&amp;amp;"), "&");
+    }
+
+    #[test]
+    fn an_escaped_subtitle_wrapper_is_still_stripped() {
+        assert_eq!(
+            clean_output("&lt;subtitle&gt;Привет.&lt;/subtitle&gt;").unwrap(),
+            "Привет."
+        );
+    }
+
+    #[test]
+    fn partial_streams_decode_complete_references() {
+        assert_eq!(visible_partial_translation("Стоп &gt;"), "Стоп >");
+        assert_eq!(visible_partial_translation("Том &amp;"), "Том &");
+    }
+
+    #[test]
+    fn partial_streams_hide_an_incomplete_trailing_reference() {
+        assert_eq!(visible_partial_translation("Стоп &"), "Стоп");
+        assert_eq!(visible_partial_translation("Стоп &g"), "Стоп");
+        assert_eq!(visible_partial_translation("Стоп &#3"), "Стоп");
+        assert_eq!(visible_partial_translation("Стоп &#x2"), "Стоп");
+        assert_eq!(visible_partial_translation("Стоп &gt"), "Стоп");
     }
 }

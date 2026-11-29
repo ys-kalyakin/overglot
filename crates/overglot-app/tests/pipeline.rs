@@ -2187,6 +2187,36 @@ fn a_repeated_line_is_served_from_disk_after_reopening_the_pipeline() {
 }
 
 #[test]
+fn a_legacy_cached_translation_with_html_entities_is_decoded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overglot").join("translations.redb");
+    let cache_config = PersistentCacheConfig {
+        hot_capacity: 4,
+        max_entries: 100,
+    };
+
+    let key = {
+        let mut h = Harness::with_cache(config(), TranslationCache::open(&path, cache_config));
+        h.frame(0);
+        h.text("こんにちは世界です");
+        first_cache_key(&h.tick(500))
+    };
+    let mut cache = TranslationCache::open(&path, cache_config);
+    cache.store(key, "Том &gt; Джерри &amp; друзья".to_owned());
+
+    let mut h = Harness::with_cache(config(), cache);
+    h.frame(10);
+    h.text("こんにちは世界です");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 0, "the cache serves the line");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Том > Джерри & друзья".to_owned()])
+    );
+    assert_eq!(h.pipeline.diagnostics().cache_hits, 1);
+}
+
+#[test]
 fn a_near_duplicate_line_is_served_fuzzily_in_a_new_session() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("overglot").join("translations.redb");
@@ -3156,7 +3186,7 @@ fn assemble_outcome(lines: &[(&str, f64)]) -> Result<OcrOutcome, OcrError> {
 #[test]
 fn lexical_garbage_never_reaches_translation_or_the_panel() {
     if !overglot_ocr::lexicon::lexicon_available() {
-        eprintln!("skipping: lexicon not embedded; run scripts/fetch-lexicon.sh");
+        eprintln!("skipping: lexicon not installed; run scripts/fetch-lexicon.sh");
         return;
     }
     let mut h = Harness::new();

@@ -483,7 +483,14 @@ completion tokens per request. The one no-context cold/network outlier was
   parallel.
 - Output hygiene strips code fences, labels (`Translation:`, `RU:`, `Перевод:`),
   an echoed `<subtitle>` wrapper, wrapping quotes/guillemets, and trailing
-  explanations. Empty output is a failure, not a blank overlay.
+  explanations, and decodes HTML character references (`&lt;`, `&gt;`,
+  `&amp;`, `&quot;`, numeric forms) so the panel shows the character instead
+  of the entity; unknown references are left unchanged. Empty output is a
+  failure, not a blank overlay.
+- While streaming, complete references are decoded and a trailing incomplete
+  reference is withheld until it completes. Cache hits are normalized the same
+  way, so entries written by earlier versions display decoded text without a
+  provider request.
 - A provider may echo a translation from the request's previous-line context.
   Leading lines that exactly match those context translations are stripped;
   while streaming, a partial that is still a prefix of one is withheld. A line

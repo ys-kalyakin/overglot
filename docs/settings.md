@@ -273,10 +273,12 @@ frame or a portal permission grant. The game monitor and **Выбрать на
 **Разместить на экране…** on the Overlay page, or **Position overlay…** in the
 tray, opens a fullscreen layer-shell session on the game monitor.
 
-- Drag the panel with the left mouse button. The panel is drawn at its maximum
-  history footprint and clamped to the output. The saved top-left identifies
-  that footprint, while the live panel keeps its bottom edge fixed at the
-  footprint's bottom and grows upward as history is added.
+- Drag the panel with the left mouse button. The representative panel fills its
+  maximum history footprint, with every slot at its configured line capacity,
+  and is clamped to the output. Its bottom edge stays at the footprint's bottom,
+  matching the live panel: the saved top-left identifies that footprint, while
+  the live panel keeps its bottom edge fixed there and grows upward as history
+  is added.
 - Enter or a double-click saves the footprint's top-left coordinate to the
   active profile and selects **Вручную**. Esc or a right-click leaves the
   previous mode and position unchanged.
@@ -437,10 +439,11 @@ capture permission, a region, or a running pipeline exists.
   returns to **Снизу** and clears the manual coordinates.
 - **Разместить на экране…** opens a fullscreen positioning session on the game
   monitor. Drag the panel with the left mouse button; Enter or a double-click
-  saves, Esc or a right-click cancels. The session draws the panel at its
-  maximum history footprint, clamps it to the output, and pauses OCR frame
-  forwarding. With a running instance the request goes through the control
-  channel; without one the settings process opens the session itself.
+  saves, Esc or a right-click cancels. The representative panel fills the
+  maximum history footprint and is bottom-aligned with its live anchor; the
+  session clamps it to the output and pauses OCR frame forwarding. With a
+  running instance the request goes through the control channel; without one
+  the settings process opens the session itself.
 - Overlapping placement requires KWin capture exclusion. The app marks the
   overlay surface with `excludeFromCapture` before its first visible draw; if
   KWin scripting or the property is unavailable, **Поверх** and an overlapping

@@ -52,3 +52,39 @@ fn wrapped_translation_with_explanation_is_cleaned() {
         "Привет"
     );
 }
+
+#[test]
+fn decodes_html_character_references() {
+    assert_eq!(
+        clean_output("Нажми &lt;Enter&gt;").unwrap(),
+        "Нажми <Enter>"
+    );
+    assert_eq!(
+        clean_output("Том &amp; Джерри сказал &quot;привет&quot;").unwrap(),
+        "Том & Джерри сказал \"привет\""
+    );
+    assert_eq!(
+        clean_output("It&#39;s here и It&#x27;s там").unwrap(),
+        "It's here и It's там"
+    );
+    assert_eq!(
+        clean_output("Стоп&hellip; &laquo;уходи&raquo;").unwrap(),
+        "Стоп… «уходи»"
+    );
+}
+
+#[test]
+fn an_escaped_subtitle_wrapper_is_still_stripped() {
+    assert_eq!(
+        clean_output("&lt;subtitle&gt;Привет.&lt;/subtitle&gt;").unwrap(),
+        "Привет."
+    );
+}
+
+#[test]
+fn unknown_html_references_are_preserved() {
+    assert_eq!(
+        clean_output("AT&T use &foo; here").unwrap(),
+        "AT&T use &foo; here"
+    );
+}
