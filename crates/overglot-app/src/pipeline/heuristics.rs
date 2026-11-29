@@ -146,9 +146,9 @@ pub(super) fn collapse_adjacent_duplicate_entries(
     let mut previous: Option<String> = None;
     for entry in entries.into_iter().rev() {
         let meaningful = if entry.is_placeholder() {
-            (placeholder == PlaceholderMode::Source).then(|| collapse_whitespace(entry.text()))
+            (placeholder == PlaceholderMode::Source).then(|| rendered_text_key(entry.text()))
         } else {
-            Some(collapse_whitespace(entry.text()))
+            Some(rendered_text_key(entry.text()))
         };
         if let Some(text) = meaningful {
             if previous.as_deref() == Some(text.as_str()) {
@@ -236,7 +236,7 @@ fn echo_key(text: &str) -> String {
     let trimmed = text.trim().trim_matches(|character: char| {
         matches!(character, '"' | '\'' | '«' | '»' | '“' | '”' | '‘' | '’')
     });
-    collapse_whitespace(trimmed)
+    rendered_text_key(trimmed)
 }
 
 /// Removes the union of all custom filter matches from `text` and returns the
@@ -296,8 +296,33 @@ pub(super) fn is_truncation(previous: &str, current: &str) -> bool {
         && previous.starts_with(&current)
 }
 
-fn collapse_whitespace(text: &str) -> String {
+/// Normalizes text the way the overlay renders it: every whitespace run,
+/// including a physical line break, becomes one space. Word boundaries stay
+/// distinct, unlike `identity_key`, which removes whitespace entirely.
+pub(super) fn rendered_text_key(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Drops rendered physical lines whose whitespace-insensitive identity matches
+/// the previous line or an adjacent duplicate inside the same text. The kept
+/// lines preserve their original spacing and punctuation. Returns `None` when
+/// no line remains.
+pub(super) fn filter_rendered_lines(text: &str, previous: Option<&str>) -> Option<String> {
+    let mut previous = previous.map(identity_key);
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let key = identity_key(line);
+        if previous.as_deref() == Some(key.as_str()) {
+            continue;
+        }
+        kept.push(line);
+        previous = Some(key);
+    }
+    (!kept.is_empty()).then(|| kept.join("\n"))
 }
 
 pub(super) fn is_jitter(previous: &str, current: &str, similarity: f32) -> bool {
@@ -536,6 +561,59 @@ mod tests {
         assert_eq!(
             flatten_source("  First physical line\nSecond   physical line  "),
             "First physical line Second physical line"
+        );
+    }
+
+    #[test]
+    fn rendered_text_key_collapses_all_whitespace_runs() {
+        assert_eq!(
+            rendered_text_key("  First\t line\nSecond   physical line  "),
+            "First line Second physical line"
+        );
+    }
+
+    #[test]
+    fn rendered_text_key_keeps_word_boundaries() {
+        assert_ne!(rendered_text_key("a b"), rendered_text_key("ab"));
+    }
+
+    #[test]
+    fn filter_rendered_lines_collapses_adjacent_duplicates() {
+        assert_eq!(
+            filter_rendered_lines("Одинаковая строка\nОдинаковая строка", None),
+            Some("Одинаковая строка".to_owned())
+        );
+    }
+
+    #[test]
+    fn filter_rendered_lines_drops_the_previous_displayed_line() {
+        assert_eq!(
+            filter_rendered_lines("Одинаковая строка\nНовая строка", Some("Одинаковая строка")),
+            Some("Новая строка".to_owned())
+        );
+        assert_eq!(
+            filter_rendered_lines("Одинаковая строка", Some("Одинаковая строка")),
+            None
+        );
+    }
+
+    #[test]
+    fn filter_rendered_lines_keeps_distinct_lines() {
+        assert_eq!(
+            filter_rendered_lines("Первая строка\nВторая строка", None),
+            Some("Первая строка\nВторая строка".to_owned())
+        );
+    }
+
+    #[test]
+    fn filter_rendered_lines_ignores_whitespace_in_line_identity() {
+        assert_eq!(
+            filter_rendered_lines("- Нет, нет...", Some("-Нет, нет...")),
+            None
+        );
+        assert_eq!(
+            filter_rendered_lines("- Нет, нет...\n-Нет, нет...", None),
+            Some("- Нет, нет...".to_owned())
         );
     }
 

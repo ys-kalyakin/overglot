@@ -755,6 +755,7 @@ impl Runtime {
                 short = diagnostics.short_text_ignored,
                 non_dialogue = diagnostics.non_dialogue_ignored,
                 duplicates = diagnostics.duplicate_lines_suppressed,
+                duplicate_outputs_suppressed = diagnostics.duplicate_outputs_suppressed,
                 transient = diagnostics.transient_lines_dropped,
                 truncated = diagnostics.truncated_variants_suppressed,
                 multiline_blocks = diagnostics.multiline_blocks,

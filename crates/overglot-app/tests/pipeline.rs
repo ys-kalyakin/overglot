@@ -1142,7 +1142,7 @@ fn a_different_shorter_line_is_still_a_new_subtitle() {
 }
 
 #[test]
-fn adjacent_rows_with_the_same_translation_keep_only_the_newest() {
+fn a_repeat_of_the_current_translation_is_not_added() {
     let mut h = Harness::new();
     h.frame(0);
     h.text("Первая длинная строка");
@@ -1160,10 +1160,15 @@ fn adjacent_rows_with_the_same_translation_keep_only_the_newest() {
         panel.current().map(|entry| entry.kind()),
         Some(overglot_core::PanelEntryKind::Current)
     );
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 1);
+    assert_eq!(
+        h.pipeline.diagnostics().last_skip_reason,
+        Some("duplicate-output")
+    );
 }
 
 #[test]
-fn collapsed_duplicate_rows_reduce_the_rendered_panel_height() {
+fn a_suppressed_repeat_keeps_the_one_row_panel_height() {
     let mut h = Harness::new();
     h.frame(0);
     h.text("Первая длинная строка");
@@ -1187,6 +1192,7 @@ fn collapsed_duplicate_rows_reduce_the_rendered_panel_height() {
     let two = PanelLayout::with_slot_lines(&style, 1920, &[1, 1]).unwrap();
     assert_eq!(rendered.height, one.height);
     assert_ne!(rendered.height, two.height);
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 1);
 }
 
 #[test]
@@ -1212,7 +1218,238 @@ fn different_adjacent_translations_are_both_preserved() {
 }
 
 #[test]
-fn a_pending_row_between_equal_translations_keeps_them_separate() {
+fn a_provider_repeat_is_suppressed_and_removes_its_placeholder() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Одинаковый перевод");
+
+    h.frame(10);
+    h.text("Вторая длинная строка");
+    h.tick(500);
+
+    h.frame(11);
+    h.text("Третья длинная строка");
+    let actions = h.tick(500);
+    let third = h.last_tag();
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec![
+            "Одинаковый перевод".to_owned(),
+            "Вторая длинная строка".to_owned(),
+            "Третья длинная строка".to_owned()
+        ]),
+        "the repeat occupies a placeholder before its translation arrives"
+    );
+
+    let actions = h.translation_ok(third, "Одинаковый перевод");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec![
+            "Одинаковый перевод".to_owned(),
+            "Вторая длинная строка".to_owned()
+        ]),
+        "the duplicate placeholder is removed and the unrelated pending row stays"
+    );
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.duplicate_outputs_suppressed, 1);
+    assert_eq!(diagnostics.last_skip_reason, Some("duplicate-output"));
+    assert_eq!(diagnostics.lines_displayed, 3);
+}
+
+#[test]
+fn a_multi_line_repeat_block_is_suppressed() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Одинаковый перевод");
+
+    h.frame(10);
+    h.text("Вторая длинная строка");
+    h.tick(500);
+    let second = h.last_tag();
+
+    let actions = h.translation_ok(second, "Одинаковый перевод\nОдинаковый перевод");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Одинаковый перевод".to_owned()]),
+        "a block made only of the displayed line must not add a row"
+    );
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 1);
+}
+
+#[test]
+fn an_internal_duplicate_in_the_first_translation_is_collapsed() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let tag = h.last_tag();
+
+    let actions = h.translation_ok(tag, "Одинаковый перевод\nОдинаковый перевод");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Одинаковый перевод".to_owned()]),
+        "adjacent identical translation lines must render once"
+    );
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 0);
+}
+
+#[test]
+fn a_spacing_variant_of_the_displayed_line_is_suppressed() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(
+        first,
+        "-Нет, нет... Видишь, у меня такого добра слишком много...",
+    );
+
+    h.frame(10);
+    h.text("Вторая длинная строка");
+    h.tick(500);
+    let second = h.last_tag();
+
+    let actions = h.translation_ok(
+        second,
+        "- Нет, нет... Видишь, у меня такого добра слишком много...",
+    );
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec![
+            "-Нет, нет... Видишь, у меня такого добра слишком много...".to_owned()
+        ]),
+        "a whitespace-only variant of the displayed line is a duplicate"
+    );
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 1);
+}
+
+#[test]
+fn a_mixed_repeated_and_new_block_keeps_only_the_new_lines() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Одинаковый перевод");
+
+    h.frame(10);
+    h.text("Вторая длинная строка");
+    h.tick(500);
+    let second = h.last_tag();
+
+    let actions = h.translation_ok(second, "Одинаковый перевод\nНовая строка");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec![
+            "Одинаковый перевод".to_owned(),
+            "Новая строка".to_owned()
+        ])
+    );
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 0);
+}
+
+#[test]
+fn a_distinct_multi_line_translation_is_preserved() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Первый перевод");
+
+    h.frame(10);
+    h.text("Вторая длинная строка");
+    h.tick(500);
+    let second = h.last_tag();
+
+    let actions = h.translation_ok(second, "Второй перевод\nТретий перевод");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec![
+            "Первый перевод".to_owned(),
+            "Второй перевод\nТретий перевод".to_owned()
+        ])
+    );
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 0);
+}
+
+#[test]
+fn a_cached_repeat_of_the_newest_visible_translation_is_suppressed() {
+    let mut h = Harness::with_config(PipelineConfig {
+        context_lines: 0,
+        ..config()
+    });
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Одинаковый перевод");
+
+    h.frame(10);
+    h.text("Вторая длинная строка");
+    let actions = h.tick(500);
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec![
+            "Одинаковый перевод".to_owned(),
+            "Вторая длинная строка".to_owned()
+        ])
+    );
+
+    h.frame(11);
+    h.text("Первая длинная строка");
+    let actions = h.tick(500);
+    assert_eq!(
+        translate_actions(&actions),
+        0,
+        "the repeat is served from the cache"
+    );
+    assert!(
+        h.panel(&actions).is_none(),
+        "a cached repeat must not add a placeholder or panel update: {actions:?}"
+    );
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.duplicate_outputs_suppressed, 1);
+    assert_eq!(diagnostics.last_skip_reason, Some("duplicate-output"));
+    assert_eq!(diagnostics.lines_displayed, 2);
+}
+
+#[test]
+fn a_pending_source_block_with_repeated_lines_renders_one_copy() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Одинаковая строка\nОдинаковая строка");
+
+    let actions = h.tick(500);
+    let panel = h.panel(&actions).expect("pending panel");
+    assert_eq!(
+        panel_texts(panel),
+        ["Одинаковая строка"],
+        "the pending source placeholder must not repeat the same physical line"
+    );
+
+    let style = OverlayStyle {
+        history_slots: 2,
+        slot_lines: 2,
+        ..OverlayStyle::default()
+    };
+    let rendered = render_panel(panel, &style, 1920).unwrap();
+    let one = PanelLayout::with_slot_lines(&style, 1920, &[1]).unwrap();
+    assert_eq!(
+        rendered.height, one.height,
+        "the collapsed placeholder must occupy one rendered line"
+    );
+}
+
+#[test]
+fn a_pending_row_between_equal_translations_keeps_only_the_existing_row() {
     let mut h = Harness::new();
     h.frame(0);
     h.text("Первая длинная строка");
@@ -1231,9 +1468,14 @@ fn a_pending_row_between_equal_translations_keeps_them_separate() {
         h.panel(&actions).map(panel_texts),
         Some(vec![
             "Одинаковый перевод".to_owned(),
-            "Вторая длинная строка".to_owned(),
-            "Одинаковый перевод".to_owned()
-        ])
+            "Вторая длинная строка".to_owned()
+        ]),
+        "the repeated third translation is dropped and the middle pending row stays"
+    );
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 1);
+    assert_eq!(
+        h.pipeline.diagnostics().last_skip_reason,
+        Some("duplicate-output")
     );
 }
 
@@ -1250,6 +1492,92 @@ fn dots_placeholders_keep_their_reserved_slots() {
     let actions = [actions, h.tick(500)].concat();
     let panel = h.panel(&actions).expect("panel");
     assert_eq!(panel.entries().len(), 2);
+}
+
+#[test]
+fn a_streamed_partial_internal_duplicate_is_collapsed() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Первый перевод");
+
+    h.frame(10);
+    h.text("Вторая длинная строка");
+    h.tick(500);
+    let second = h.last_tag();
+
+    let actions = h.translation_delta(second, "Одинаковый\nОдинаковый");
+    let panel = h
+        .panel(&actions)
+        .expect("panel after the duplicate partial lines");
+    assert_eq!(
+        panel_texts(panel),
+        ["Первый перевод", "Одинаковый"],
+        "adjacent identical partial lines render once"
+    );
+    assert!(panel.current().is_some_and(|entry| !entry.is_placeholder()));
+}
+
+#[test]
+fn a_streamed_partial_repeat_is_withheld_until_it_diverges_or_finishes() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Первая длинная строка");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Одинаковый перевод");
+
+    h.frame(10);
+    h.text("Вторая длинная строка");
+    h.tick(500);
+    let second = h.last_tag();
+
+    let actions = h.translation_delta(second, "Одинаковый перевод");
+    assert!(
+        h.panel(&actions).is_none(),
+        "a partial that repeats the displayed translation must not replace the placeholder"
+    );
+
+    h.tick(50);
+    let actions = h.translation_delta(second, " и еще");
+    let panel = h
+        .panel(&actions)
+        .expect("panel after the divergent partial");
+    assert_eq!(
+        panel_texts(panel),
+        ["Одинаковый перевод", "Одинаковый перевод и еще"]
+    );
+    assert!(panel.current().is_some_and(|entry| !entry.is_placeholder()));
+
+    let actions = h.translation_ok(second, "Одинаковый перевод");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Одинаковый перевод".to_owned()]),
+        "the final repeat is removed instead of added"
+    );
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 1);
+}
+
+#[test]
+fn a_finished_translation_is_shown_when_no_translated_row_is_visible() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    h.tick(500);
+    let tag = h.last_tag();
+
+    let actions = h.translation_ok(tag, "Привет");
+    assert_eq!(
+        h.panel(&actions).map(panel_texts),
+        Some(vec!["Привет".to_owned()])
+    );
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 0);
+    assert_ne!(
+        h.pipeline.diagnostics().last_skip_reason,
+        Some("duplicate-output")
+    );
 }
 
 #[test]
@@ -1279,6 +1607,7 @@ fn repeat_after_a_confirmed_line_is_a_new_occurrence() {
     );
     assert_eq!(h.pipeline.diagnostics().lines_recognized, 3);
     assert_eq!(h.pipeline.diagnostics().duplicate_lines_suppressed, 0);
+    assert_eq!(h.pipeline.diagnostics().duplicate_outputs_suppressed, 0);
     assert_eq!(h.pipeline.diagnostics().transient_lines_dropped, 0);
 }
 
@@ -1650,6 +1979,7 @@ fn diagnostics_defaults_are_empty() {
     assert_eq!(diagnostics.lines_displayed, 0);
     assert_eq!(diagnostics.transient_lines_dropped, 0);
     assert_eq!(diagnostics.duplicate_lines_suppressed, 0);
+    assert_eq!(diagnostics.duplicate_outputs_suppressed, 0);
     assert_eq!(diagnostics.short_text_ignored, 0);
     assert_eq!(diagnostics.truncated_variants_suppressed, 0);
     assert_eq!(diagnostics.frames_skipped_idle, 0);

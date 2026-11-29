@@ -103,8 +103,13 @@ are global.
   final translation replaces it.
 - Duplicate OCR detections are collapsed, and a line must survive the settle
   time before it is translated. A one-frame OCR false positive is discarded
-  instead of entering the dialogue history. Truncated OCR suffixes are jitter,
-  and adjacent rows that would render the same translation are shown once.
+  instead of entering the dialogue history. Truncated OCR suffixes are jitter.
+  A finished translation that repeats the newest visible translation is not
+  added as a second row: the older row stays, and the duplicate is dropped even
+  when a pending row sits between them. Translations are compared line by line:
+  an `A\nA` block renders one `A`, and spacing variants such as `-Нет` / `- Нет`
+  count as the same line. A repeat after a different finished translation
+  (`A → B (ready) → A`) is still shown.
 - Recognized text shorter than `pipeline.min_text_chars` (default 15) is treated
   as noise and never reaches translation or the panel. Lower it to 0 on the
   Advanced page when a game has legitimate short interjections.
@@ -296,17 +301,25 @@ for the exact thresholds and provenance.
 
 If garbage still appears, tighten the subtitle region so it contains only the
 dialogue box, and check the diagnostics counters `transient_lines_dropped`,
-`duplicate_lines_suppressed`, `short_text_ignored`,
-`truncated_variants_suppressed`, `filter_fragments_removed`, and
-`filtered_text_ignored`. A recognition emptied by a custom filter reports the
-skip reason `filtered`. Raising `ocr.confidence` can remove weak fragments, but
+`duplicate_lines_suppressed`, `duplicate_outputs_suppressed`,
+`short_text_ignored`, `truncated_variants_suppressed`,
+`filter_fragments_removed`, and `filtered_text_ignored`. A recognition emptied
+by a custom filter reports the skip reason `filtered`. Raising `ocr.confidence` can remove weak fragments, but
 may also drop valid short interjections. Text that looks like real words but is
 not a subtitle (for example a HUD label or plate) should be handled with a
 custom filter or by moving the region away from it. To see exactly what a
 custom filter removed, run `RUST_LOG=debug overglot` and look for
 `custom OCR filter removed a fragment` lines with the pattern and matched text.
 
-
+If the panel appears to lag one repeated line behind the source, this is
+intentional. When a finished translation repeats the last displayed rendered
+line, the panel keeps the existing row instead of adding a second copy;
+`duplicate_outputs_suppressed` counts fully removed lines. Adjacent identical
+lines inside a multi-line translation are collapsed before display, and
+whitespace-only variants count as the same line. A cached repeat is removed
+before it is displayed, while an uncached provider repeat may show its
+placeholder briefly before the duplicate is removed. A repeat after a different
+finished translation (`A → B (ready) → A`) is still displayed.
 
 - `OVERGLOT_TRANSLATION_API_KEY` overrides the config key; `DEEPSEEK_API_KEY`
   is the legacy fallback. A key set in the environment makes the config key

@@ -15,8 +15,11 @@ the pipeline, settings, and the tray are implemented. OCR output is filtered for
 duplicate detections and implausible text, and a line that disappears before the
 settle time is not translated. Live end-to-end verification on the KDE target
 machine is the remaining validation step; see `docs/usage.md` for the checklist
-and current limitations. Diagnostics expose `transient_lines_dropped`,
-`duplicate_lines_suppressed`, `short_text_ignored`, and
+and current limitations. A finished translation that repeats the last displayed
+rendered line is not added as a second row, and adjacent identical lines inside
+a multi-line translation render once. Diagnostics expose
+`transient_lines_dropped`, `duplicate_lines_suppressed`,
+`duplicate_outputs_suppressed`, `short_text_ignored`, and
 `truncated_variants_suppressed` for tuning.
 
 ## Target environment

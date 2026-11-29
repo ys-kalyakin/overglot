@@ -16,9 +16,9 @@ use crate::translation_service::EngineFailure;
 
 use super::heuristics::{
     FRAGMENT_MERGE_WINDOW_MS, FragmentMerge, collapse_adjacent_duplicate_entries, ends_sentence,
-    identity_key, is_growth, is_jitter, is_truncation, line_visible_since, looks_like_dialogue,
-    merge_fragment, remove_custom_filter_matches, same_text_ignoring_whitespace,
-    strip_leading_context_echo,
+    filter_rendered_lines, identity_key, is_growth, is_jitter, is_truncation, line_visible_since,
+    looks_like_dialogue, merge_fragment, remove_custom_filter_matches,
+    same_text_ignoring_whitespace, strip_leading_context_echo,
 };
 
 /// Identifies one translation request: the session epoch plus the line's
@@ -267,6 +267,9 @@ pub struct Diagnostics {
     pub lines_recognized: u64,
     pub transient_lines_dropped: u64,
     pub duplicate_lines_suppressed: u64,
+    /// Finished translations dropped because they repeat the newest visible
+    /// translated row.
+    pub duplicate_outputs_suppressed: u64,
     pub short_text_ignored: u64,
     /// Fragments removed by custom filter patterns.
     pub filter_fragments_removed: u64,
@@ -1376,8 +1379,14 @@ impl Pipeline {
                 true,
             )
         };
+        let filtered = if visible.is_empty() {
+            None
+        } else {
+            let previous = self.newest_visible_translation_line_except(tag.seq);
+            filter_rendered_lines(&visible, previous)
+        };
         if let Some(line) = self.line_mut(tag.seq) {
-            line.partial = (!visible.is_empty()).then_some(visible);
+            line.partial = filtered;
         }
         self.diagnostics.translation_partial_updates += 1;
         if self.diagnostics.translation_ttft_ms.is_none() {
@@ -1495,12 +1504,27 @@ impl Pipeline {
         now_ms: u64,
         actions: &mut Vec<PipelineAction>,
     ) {
+        let filtered = {
+            let Some(line) = self.line(seq) else {
+                return;
+            };
+            if line.revision != revision || line.state == LineState::Ready {
+                return;
+            }
+            let previous = self.newest_visible_translation_line_except(seq);
+            filter_rendered_lines(&text, previous)
+        };
+        let Some(text) = filtered else {
+            self.diagnostics.duplicate_outputs_suppressed += 1;
+            self.diagnostics.last_skip_reason = Some("duplicate-output");
+            self.remove_line(seq);
+            self.update_state();
+            self.refresh_panel(actions);
+            return;
+        };
         let Some(line) = self.line_mut(seq) else {
             return;
         };
-        if line.revision != revision || line.state == LineState::Ready {
-            return;
-        }
         let source = line.source.clone();
         line.state = LineState::Ready;
         line.translation = Some(text.clone());
@@ -1803,10 +1827,35 @@ impl Pipeline {
         if entries.is_empty() || !renderable {
             return None;
         }
+        let entries = entries
+            .into_iter()
+            .map(|entry| {
+                let text = filter_rendered_lines(entry.text(), None).unwrap_or_default();
+                PanelEntry::new(text, entry.kind(), entry.is_placeholder())
+            })
+            .collect();
         Some(PanelContent::new(collapse_adjacent_duplicate_entries(
             entries,
             self.config.placeholder,
         )))
+    }
+
+    fn newest_visible_translation_line_except(&self, seq: u64) -> Option<&str> {
+        self.visible
+            .iter()
+            .rev()
+            .filter(|visible_seq| **visible_seq != seq)
+            .filter_map(|visible_seq| self.line(*visible_seq))
+            .find(|line| {
+                line.displayed
+                    && line.state == LineState::Ready
+                    && line
+                        .translation
+                        .as_deref()
+                        .is_some_and(|text| !text.is_empty())
+            })
+            .and_then(|line| line.translation.as_deref())
+            .and_then(|text| text.lines().rev().find(|line| !line.trim().is_empty()))
     }
 
     fn recent_duplicate(&self, text: &str) -> Option<u64> {
