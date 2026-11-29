@@ -130,7 +130,7 @@ it.
 - `PanelLayout::new` computes the maximum width and height used for placement.
   It reserves `slot_lines` for every possible slot. `PanelLayout::with_slot_lines`
   computes the compact layout from the actual rendered lines of each populated
-  slot:
+  slot; only the newest slot may exceed `slot_lines`:
 
   ```text
   line_height = font_size * 1.25
@@ -142,36 +142,45 @@ it.
                 + slot_gap * (populated_slots - 1)
   ```
 
-- `render_panel` keeps the newest `max_slots` entries, shapes each one first,
-  and renders only the lines that actually contain text. A blank placeholder
-  still reserves one line. There is no trailing slot gap and no unused line
-  capacity below the bottom line.
+- The renderer keeps the newest `max_slots` entries, shapes previous entries
+  at `slot_lines` and then the newest entry at the remaining budget, and draws
+  only the lines that actually contain text. A blank placeholder still reserves
+  one line. There is no trailing slot gap and no unused line capacity below the
+  bottom line.
 - The newest entry stays in the bottom slot; empty history slots are not part
   of the pixmap.
 - Each entry is shaped independently inside `available_width = width -
-  2 * padding`, with at most `slot_lines` lines.
-- Text that exceeds the slot is truncated with an ellipsis; overflow never adds
-  a dialogue slot or changes the width. The truncation point is found by binary
-  search over character prefixes.
+  2 * padding`. Previous entries are limited to `slot_lines` lines.
+- The newest entry uses the remaining output-space budget instead of
+  `slot_lines`: it wraps to its full text and grows the panel. The backend
+  passes a physical height budget derived from the placement anchor and the
+  output (and, for `manual`, the OCR region boundary), so the panel never leaves
+  the screen. Only when the full text cannot fit does the newest entry truncate
+  with an ellipsis.
+- Previous text that exceeds the slot is truncated with an ellipsis; overflow
+  never adds a dialogue slot or changes the width. The truncation point is
+  found by binary search over character prefixes.
 - Current entries use the full text alpha. Previous entries use
   `previous_alpha`. Pending placeholders use a lower alpha derived from
   `previous_alpha` (at least 0.35) so they read as provisional.
 - `placeholder = source` draws the recognized source text, `dots` draws an
   ellipsis, and `none` draws nothing in the reserved slot.
 - Intentional line breaks are preserved: a two-line source renders as two text
-  lines inside one dialogue slot, and those lines count against `slot_lines`.
-  When the block needs more lines than the slot allows, it is truncated as a
-  whole; it never consumes a second dialogue slot.
+  lines inside one dialogue slot. For previous entries those lines count
+  against `slot_lines`; the newest entry may use all the lines it needs within
+  the output budget. A multi-line block never consumes a second dialogue slot.
 - The background is one rounded rectangle for the whole panel; text is blended
-  as premultiplied RGBA. The returned `RenderedOverlay` always has the fixed
-  panel dimensions.
+  as premultiplied RGBA. The panel width is fixed, while the height follows the
+  rendered lines, including the grown newest entry.
 
 ### Incremental rendering
 
 `TextRenderer` keeps its shaped layouts in a bounded LRU cache (32 entries)
-keyed by text. The cache is cleared when the font family, font size, available
-text width, or per-slot line limit changes. A repeated line therefore reuses
-its shaped buffer instead of shaping it again.
+keyed by text and the effective line cap. The same text can therefore coexist
+at `slot_lines` for a previous entry and at the current budget for the newest
+entry. The cache is cleared when the font family, font size, or available text
+width changes. A repeated line reuses its shaped buffer instead of shaping it
+again.
 
 The backend renders through `render_panel_into` with a reusable `PanelScratch`.
 The scratch keeps:
@@ -190,13 +199,15 @@ convenience wrapper used by the settings preview and tests and always renders
 into a fresh scratch, so it always takes the full path.
 
 Tests cover cache hits, cache invalidation, per-slot damage, history
-reordering, height and style changes, no-op updates, and pixel equality between
-an incremental sequence and a full redraw.
+reordering, height and style changes, current-entry growth and shrinkage,
+no-op updates, and pixel equality between an incremental sequence and a full
+redraw.
 
-Tests cover fixed dimensions for one-line and three-line content, bottom-slot
-placement, upward fill, previous-line dimming, all placeholder modes,
-long-text truncation without resizing, output-width capping, intentional line
-breaks, rounded corners, empty content, and renderer reuse.
+Tests cover one-line and three-line history layouts, current-entry growth
+beyond `slot_lines`, previous-entry truncation, output-budget truncation,
+bottom-slot placement, upward fill, previous-line dimming, all placeholder
+modes, output-width capping, intentional line breaks, rounded corners, empty
+content, and renderer reuse.
 
 ## Placement
 
@@ -213,18 +224,30 @@ breaks, rounded corners, empty content, and renderer reuse.
    anchored to that footprint.
 5. `anchored_rect` places the actual height against that anchor: the top edge is
    fixed for `below`, the bottom edge is fixed for `above` and `manual`, and the
-   panel grows symmetrically for `overlay`. A manual panel therefore keeps the
-   newest line at the footprint's bottom and grows upward as history is added.
+   panel grows symmetrically for `overlay`. The newest entry may wrap beyond the
+   maximum footprint, so the live panel can be taller than the footprint: it
+   grows downward for `below`, upward for `above` and `manual`, and symmetrically
+   for `overlay`.
 6. Adjacent modes reject a rectangle that intersects the OCR region. `overlay`
-   and `manual` allow it only when capture exclusion is active.
+   and `manual` allow it only when capture exclusion is active. The exclusion
+   decision uses the maximum footprint. For `manual`, when the footprint is
+   below a horizontally overlapping region, the render height budget stops at
+   `region.bottom`, so a growing newest entry cannot enter the region without
+   exclusion; a footprint that already overlaps is covered by the exclusion
+   decision.
 
 The anchor is chosen from the maximum height, so a small panel cannot flip to
-another side or drift when the history grows. A zero gap still produces
+another side or drift when the history grows. The actual panel may still exceed
+the footprint when the newest entry wraps: `below` can use the space to the
+output bottom, `above` to the top, `overlay` the full output height, and
+`manual` the space above its fixed bottom edge (reduced to `region.bottom` for
+a below-region footprint as described above). A zero gap still produces
 adjacent, non-overlapping rectangles. Tests cover fitting, fallback, growth in
 both directions from a stable edge, maximum-height side selection, edge
 clamping, overlay centering and symmetric growth, manual clamping and upward
-growth, impossible placement, overlay wider than the output, zero gap, and an
-out-of-bounds region.
+growth, current-entry growth beyond the footprint, manual growth stopping at
+the region edge, impossible placement, overlay wider than the output, zero gap,
+and an out-of-bounds region.
 
 ## Lifecycle
 
@@ -292,11 +315,14 @@ out-of-bounds region.
 - **Capture exclusion:** overlapping panels require KWin scripting and
   `Window.excludeFromCapture`. While the exclusion is active the panel is also
   absent from other KWin screencasts and screenshots; adjacent modes do not
-  start the integration and remain visible to recordings.
+  start the integration and remain visible to recordings. The overlap decision
+  uses the maximum footprint, and manual growth is bounded so a panel below the
+  region cannot create an overlap that the decision did not cover.
 - **Manual coordinates:** `manual_x`/`manual_y` are the absolute logical
   top-left of the maximum footprint and are clamped, not scaled, after a
   resolution change. The live panel keeps its bottom edge at the footprint's
-  bottom and grows upward.
+  bottom and grows upward. When the footprint is below a horizontally
+  overlapping OCR region, growth stops at the region's bottom.
 - **Fonts:** the panel uses the system sans-serif family. Cyrillic renders with
   the installed fonts; Japanese target output relies on the system CJK
   fallback.

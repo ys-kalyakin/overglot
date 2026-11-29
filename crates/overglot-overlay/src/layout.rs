@@ -17,6 +17,10 @@ pub const SLOT_GAP_RATIO: f32 = 0.3;
 /// Maximum number of shaped entries kept by one renderer.
 const SHAPE_CACHE_CAPACITY: usize = 32;
 
+/// Current-entry line allowance used by convenience renders that have no
+/// output-space budget. It is a safety bound, not a layout limit.
+const DEFAULT_CURRENT_SLOT_LINES: usize = 64;
+
 /// Translation lines allowed for one history row.
 const HISTORY_TRANSLATION_LINES: usize = 4;
 /// Source lines allowed below a history translation.
@@ -29,7 +33,6 @@ struct ShapeSignature {
     font_size_bits: u32,
     font_family: Option<String>,
     available_width_bits: u32,
-    slot_lines: u32,
 }
 
 #[derive(Clone)]
@@ -41,8 +44,8 @@ struct CachedShape {
 
 #[derive(Default)]
 struct ShapedCache {
-    entries: HashMap<String, CachedShape>,
-    order: VecDeque<String>,
+    entries: HashMap<(String, usize), CachedShape>,
+    order: VecDeque<(String, usize)>,
     hits: u64,
     misses: u64,
 }
@@ -58,30 +61,32 @@ impl ShapedCache {
         self.order.clear();
     }
 
-    fn get(&mut self, text: &str) -> Option<CachedShape> {
-        let shape = self.entries.get(text)?.clone();
+    fn get(&mut self, text: &str, max_lines: usize) -> Option<CachedShape> {
+        let key = (text.to_owned(), max_lines);
+        let shape = self.entries.get(&key)?.clone();
         self.hits += 1;
-        self.touch(text);
+        self.touch(&key);
         Some(shape)
     }
 
-    fn insert(&mut self, text: String, shape: CachedShape) {
+    fn insert(&mut self, text: String, max_lines: usize, shape: CachedShape) {
         self.misses += 1;
-        if !self.entries.contains_key(&text)
+        let key = (text, max_lines);
+        if !self.entries.contains_key(&key)
             && self.entries.len() >= SHAPE_CACHE_CAPACITY
             && let Some(oldest) = self.order.pop_front()
         {
             self.entries.remove(&oldest);
         }
-        self.entries.insert(text.clone(), shape);
-        self.touch(&text);
+        self.entries.insert(key.clone(), shape);
+        self.touch(&key);
     }
 
-    fn touch(&mut self, text: &str) {
-        if let Some(position) = self.order.iter().position(|entry| entry == text) {
+    fn touch(&mut self, key: &(String, usize)) {
+        if let Some(position) = self.order.iter().position(|entry| entry == key) {
             self.order.remove(position);
         }
-        self.order.push_back(text.to_owned());
+        self.order.push_back(key.clone());
     }
 }
 
@@ -285,6 +290,8 @@ impl PanelLayout {
 
     /// Layout for the actual rendered line count of each populated slot.
     ///
+    /// Previous slots are limited to `style.slot_lines`; the last (newest)
+    /// slot may exceed that limit because the current entry grows the panel.
     /// A slot with no text still reserves one line. The panel has no trailing
     /// slot gap and no unused line capacity below the last text line.
     pub fn with_slot_lines(
@@ -300,12 +307,14 @@ impl PanelLayout {
                 lines_per_slot.len()
             )));
         }
+        let previous_slots = lines_per_slot.len().saturating_sub(1);
         if lines_per_slot
             .iter()
+            .take(previous_slots)
             .any(|&lines| lines > style.slot_lines as usize)
         {
             return Err(OverlayError::Render(format!(
-                "a slot needs more than {} lines",
+                "a previous slot needs more than {} lines",
                 style.slot_lines
             )));
         }
@@ -387,7 +396,8 @@ impl TextRenderer {
         }
     }
 
-    /// Renders a single current line as a one-entry panel.
+    /// Renders a single current line as a one-entry panel bounded by
+    /// `slot_lines`.
     pub fn render(
         &mut self,
         text: &str,
@@ -398,23 +408,39 @@ impl TextRenderer {
             return Err(OverlayError::Render("empty translation".into()));
         }
         let panel = PanelContent::new(vec![PanelEntry::current(text)]);
-        self.render_panel(&panel, style, output_width)
+        let max_height =
+            PanelLayout::with_slot_lines(style, output_width, &[style.slot_lines.max(1) as usize])?
+                .height;
+        self.render_panel_bounded(&panel, style, output_width, max_height)
     }
 
     /// Lays out every entry in its fixed slot and rasterizes the panel.
     ///
     /// Entries run from oldest to newest; the newest is drawn in the bottom
-    /// slot and older entries fill upward. Missing entries leave their slots
-    /// empty, and an entry that exceeds `slot_lines` is truncated with an
-    /// ellipsis without changing the panel dimensions.
+    /// slot and older entries fill upward. Previous entries that exceed
+    /// `slot_lines` are truncated with an ellipsis; the newest entry grows
+    /// within the default safety allowance.
     pub fn render_panel(
         &mut self,
         panel: &PanelContent,
         style: &OverlayStyle,
         output_width: u32,
     ) -> Result<RenderedOverlay, OverlayError> {
+        let max_height = default_render_height(style, output_width)?;
+        self.render_panel_bounded(panel, style, output_width, max_height)
+    }
+
+    /// Renders a panel bounded to `max_height` physical pixels.
+    pub fn render_panel_bounded(
+        &mut self,
+        panel: &PanelContent,
+        style: &OverlayStyle,
+        output_width: u32,
+        max_height: u32,
+    ) -> Result<RenderedOverlay, OverlayError> {
         let mut scratch = PanelScratch::default();
-        let rendered = self.render_panel_into(panel, style, output_width, &mut scratch)?;
+        let rendered =
+            self.render_panel_into_bounded(panel, style, output_width, max_height, &mut scratch)?;
         let pixmap = scratch
             .panel
             .as_ref()
@@ -428,8 +454,7 @@ impl TextRenderer {
         })
     }
 
-    /// Rasterizes a panel into reusable scratch state and reports which slots
-    /// changed since the previous render.
+    /// Rasterizes a panel with the default current-entry safety allowance.
     pub fn render_panel_into(
         &mut self,
         panel: &PanelContent,
@@ -437,9 +462,29 @@ impl TextRenderer {
         output_width: u32,
         scratch: &mut PanelScratch,
     ) -> Result<PanelRender, OverlayError> {
+        let max_height = default_render_height(style, output_width)?;
+        self.render_panel_into_bounded(panel, style, output_width, max_height, scratch)
+    }
+
+    /// Rasterizes a panel into reusable scratch state and reports which slots
+    /// changed since the previous render.
+    ///
+    /// The newest entry grows within `max_height`; previous entries are
+    /// limited to `slot_lines`.
+    pub fn render_panel_into_bounded(
+        &mut self,
+        panel: &PanelContent,
+        style: &OverlayStyle,
+        output_width: u32,
+        max_height: u32,
+        scratch: &mut PanelScratch,
+    ) -> Result<PanelRender, OverlayError> {
         let maximum = PanelLayout::new(style, output_width)?;
         if panel.is_empty() {
             return Err(OverlayError::Render("empty panel".into()));
+        }
+        if max_height == 0 {
+            return Err(OverlayError::Render("panel height is zero".into()));
         }
         let previous_content_version = scratch.content_version;
         let entries = panel.entries();
@@ -450,9 +495,9 @@ impl TextRenderer {
         let mut shaped_slots = Vec::with_capacity(visible);
         let mut fingerprints = Vec::with_capacity(visible);
         let mut lines_per_slot = Vec::with_capacity(visible);
-        let mut max_lines = 0;
         let mut max_width = 0.0f32;
-        for entry in entries.iter().skip(first_entry) {
+        let mut current = None;
+        for (slot, entry) in entries.iter().skip(first_entry).enumerate() {
             let factor = match entry.kind() {
                 PanelEntryKind::Current => 1.0,
                 PanelEntryKind::Previous => style.previous_alpha,
@@ -472,13 +517,19 @@ impl TextRenderer {
                 lines_per_slot.push(0);
                 continue;
             }
+            if slot + 1 == visible {
+                current = Some((text, alpha));
+                shaped_slots.push(None);
+                fingerprints.push(SlotFingerprint::default());
+                lines_per_slot.push(0);
+                continue;
+            }
             let (buffer, lines, width) = self.shape_fitted(
                 text,
                 style,
                 maximum.available_width,
                 style.slot_lines.max(1) as usize,
             )?;
-            max_lines = max_lines.max(lines as u32);
             max_width = max_width.max(width);
             lines_per_slot.push(lines);
             fingerprints.push(SlotFingerprint {
@@ -488,7 +539,46 @@ impl TextRenderer {
             shaped_slots.push(Some(ShapedText { buffer, alpha }));
         }
 
-        let layout = PanelLayout::with_slot_lines(style, output_width, &lines_per_slot)?;
+        let previous_slots = visible.saturating_sub(1);
+        let previous_max_width = max_width;
+        if let Some((text, alpha)) = current {
+            let padding = style.padding.max(0.0);
+            let line_height = style.font_size * 1.25;
+            let slot_gap = style.font_size * SLOT_GAP_RATIO;
+            let fixed = 2.0 * padding
+                + lines_per_slot[..previous_slots]
+                    .iter()
+                    .map(|&lines| lines.max(1) as f32 * line_height)
+                    .sum::<f32>()
+                + slot_gap * previous_slots as f32;
+            let cap = ((max_height as f32 - fixed) / line_height).floor().max(1.0) as usize;
+            let (buffer, lines, width) =
+                self.shape_fitted(text, style, maximum.available_width, cap)?;
+            let slot = visible - 1;
+            lines_per_slot[slot] = lines;
+            fingerprints[slot] = SlotFingerprint {
+                text: Some(text.to_owned()),
+                alpha,
+            };
+            shaped_slots[slot] = Some(ShapedText { buffer, alpha });
+            max_width = previous_max_width.max(width);
+        }
+
+        let mut layout = PanelLayout::with_slot_lines(style, output_width, &lines_per_slot)?;
+        if layout.height > max_height
+            && let Some((text, alpha)) = current
+            && lines_per_slot[visible - 1] > 1
+        {
+            let cap = lines_per_slot[visible - 1] - 1;
+            let (buffer, lines, width) =
+                self.shape_fitted(text, style, maximum.available_width, cap)?;
+            let slot = visible - 1;
+            lines_per_slot[slot] = lines;
+            shaped_slots[slot] = Some(ShapedText { buffer, alpha });
+            max_width = previous_max_width.max(width);
+            layout = PanelLayout::with_slot_lines(style, output_width, &lines_per_slot)?;
+        }
+        let max_lines = lines_per_slot.iter().copied().max().unwrap_or(0) as u32;
         let signature = (style.clone(), output_width);
         let style_changed = scratch.signature.as_ref() != Some(&signature);
         let geometry_changed = scratch.layout.as_ref() != Some(&layout);
@@ -602,8 +692,8 @@ impl TextRenderer {
         available_width: f32,
         max_lines: usize,
     ) -> Result<(Buffer, usize, f32), OverlayError> {
-        self.ensure_shape_signature(style, available_width, max_lines);
-        if let Some(cached) = self.shapes.get(text) {
+        self.ensure_shape_signature(style, available_width);
+        if let Some(cached) = self.shapes.get(text, max_lines) {
             return Ok((cached.buffer, cached.lines, cached.width));
         }
 
@@ -638,6 +728,7 @@ impl TextRenderer {
 
         self.shapes.insert(
             text.to_owned(),
+            max_lines,
             CachedShape {
                 buffer: buffer.clone(),
                 lines,
@@ -685,17 +776,11 @@ impl TextRenderer {
         Ok(lines as u32)
     }
 
-    fn ensure_shape_signature(
-        &mut self,
-        style: &OverlayStyle,
-        available_width: f32,
-        max_lines: usize,
-    ) {
+    fn ensure_shape_signature(&mut self, style: &OverlayStyle, available_width: f32) {
         let signature = ShapeSignature {
             font_size_bits: style.font_size.to_bits(),
             font_family: style.font_family.clone(),
             available_width_bits: available_width.to_bits(),
-            slot_lines: max_lines as u32,
         };
         if self.shape_signature.as_ref() != Some(&signature) {
             self.shapes.clear();
@@ -1200,6 +1285,14 @@ pub fn render_panel(
     TextRenderer::new().render_panel(panel, style, output_width)
 }
 
+fn default_render_height(style: &OverlayStyle, output_width: u32) -> Result<u32, OverlayError> {
+    let maximum = PanelLayout::new(style, output_width)?;
+    let line_height = style.font_size * 1.25;
+    let extra_lines = DEFAULT_CURRENT_SLOT_LINES.saturating_sub(style.slot_lines.max(1) as usize);
+    let extra = (extra_lines as f32 * line_height).ceil() as u32;
+    Ok(maximum.height.saturating_add(extra).max(1))
+}
+
 fn rounded_rect(width: f32, height: f32, radius: f32) -> Option<tiny_skia::Path> {
     let radius = radius.max(0.0).min(width / 2.0).min(height / 2.0);
     if radius <= 0.0 {
@@ -1328,17 +1421,23 @@ mod tests {
     }
 
     #[test]
-    fn shaped_cache_invalidates_on_slot_line_change() {
+    fn shaped_cache_keeps_shapes_for_different_line_caps() {
         let mut renderer = TextRenderer::new();
-        let mut style = test_style();
-        renderer.render("Привет", &style, 1920).unwrap();
+        let style = test_style();
+        let text = "Слово ".repeat(40);
+        let width = style.max_width_px as f32 - 2.0 * style.padding;
+
+        let (_, one_line, _) = renderer.shape_fitted(&text, &style, width, 1).unwrap();
+        let (_, three_lines, _) = renderer.shape_fitted(&text, &style, width, 3).unwrap();
+        assert_eq!(one_line, 1);
+        assert_eq!(three_lines, 3);
+
         let hits = renderer.shapes.hits;
+        let (_, one_line_again, _) = renderer.shape_fitted(&text, &style, width, 1).unwrap();
 
-        style.slot_lines = 1;
-        renderer.render("Привет", &style, 1920).unwrap();
-
-        assert_eq!(renderer.shapes.hits, hits);
-        assert_eq!(renderer.shapes.len(), 1);
+        assert_eq!(one_line_again, 1);
+        assert_eq!(renderer.shapes.hits, hits + 1);
+        assert_eq!(renderer.shapes.len(), 2);
     }
 
     #[test]
@@ -1352,7 +1451,12 @@ mod tests {
         }
 
         assert_eq!(renderer.shapes.len(), SHAPE_CACHE_CAPACITY);
-        assert!(!renderer.shapes.entries.contains_key("Строка 0"));
+        assert!(
+            !renderer
+                .shapes
+                .entries
+                .contains_key(&("Строка 0".to_owned(), 2))
+        );
 
         let hits = renderer.shapes.hits;
         renderer.render("Строка 0", &style, 1920).unwrap();
@@ -1517,17 +1621,107 @@ mod tests {
     }
 
     #[test]
-    fn slot_lines_one_truncates_a_multiline_block_to_one_line() {
+    fn current_entry_wraps_beyond_slot_lines_and_grows_the_panel() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let text = "Слово ".repeat(40);
+        let rendered = renderer
+            .render_panel(&panel(vec![PanelEntry::current(&text)]), &style, 1920)
+            .unwrap();
+        let expected =
+            PanelLayout::with_slot_lines(&style, 1920, &[rendered.lines as usize]).unwrap();
+
+        assert!(rendered.lines > style.slot_lines as u32);
+        assert_eq!(rendered.height, expected.height);
+    }
+
+    #[test]
+    fn previous_entry_stays_capped_when_the_current_entry_grows() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let text = "Слово ".repeat(40);
+        let current = renderer
+            .render_panel(&panel(vec![PanelEntry::current(&text)]), &style, 1920)
+            .unwrap();
+        let rendered = renderer
+            .render_panel(
+                &panel(vec![
+                    PanelEntry::previous(&text),
+                    PanelEntry::current(&text),
+                ]),
+                &style,
+                1920,
+            )
+            .unwrap();
+        let expected = PanelLayout::with_slot_lines(
+            &style,
+            1920,
+            &[style.slot_lines as usize, current.lines as usize],
+        )
+        .unwrap();
+
+        assert!(current.lines > style.slot_lines as u32);
+        assert_eq!(rendered.height, expected.height);
+        assert_eq!(rendered.lines, current.lines);
+    }
+
+    #[test]
+    fn pending_newest_entry_grows_like_a_ready_one() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let text = "Слово ".repeat(40);
+        let rendered = renderer
+            .render_panel(
+                &panel(vec![
+                    PanelEntry::previous("Короткая строка"),
+                    PanelEntry::provisional(&text),
+                ]),
+                &style,
+                1920,
+            )
+            .unwrap();
+
+        assert!(rendered.lines > style.slot_lines as u32);
+    }
+
+    #[test]
+    fn bounded_render_truncates_the_current_entry_to_the_height_budget() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let text = "Слово ".repeat(40);
+        let budget = PanelLayout::with_slot_lines(&style, 1920, &[3])
+            .unwrap()
+            .height;
+        let rendered = renderer
+            .render_panel_bounded(
+                &panel(vec![PanelEntry::current(&text)]),
+                &style,
+                1920,
+                budget,
+            )
+            .unwrap();
+
+        assert_eq!(rendered.lines, 3);
+        assert!(rendered.height <= budget);
+    }
+
+    #[test]
+    fn slot_lines_one_truncates_a_previous_multiline_block() {
         let mut renderer = TextRenderer::new();
         let mut style = test_style();
         style.slot_lines = 1;
         let rendered = renderer
             .render_panel(
-                &panel(vec![PanelEntry::current("Первая\nВторая")]),
+                &panel(vec![
+                    PanelEntry::previous("Первая\nВторая"),
+                    PanelEntry::current("Текущая"),
+                ]),
                 &style,
                 1920,
             )
             .unwrap();
+        let expected = PanelLayout::with_slot_lines(&style, 1920, &[1, 1]).unwrap();
+        assert_eq!(rendered.height, expected.height);
         assert_eq!(rendered.lines, 1);
     }
 
@@ -1591,6 +1785,26 @@ mod tests {
             panel(vec![
                 PanelEntry::previous("Первая"),
                 PanelEntry::current("Короткая"),
+            ]),
+            panel(vec![PanelEntry::current("Короткая")]),
+        ];
+        for panel in &sequence {
+            assert_incremental_matches_full(&mut renderer, &mut scratch, panel, &style);
+        }
+    }
+
+    #[test]
+    fn current_growth_and_shrink_match_a_full_redraw() {
+        let style = test_style();
+        let mut renderer = TextRenderer::new();
+        let mut scratch = PanelScratch::default();
+        let long = "Слово ".repeat(40);
+        let sequence = [
+            panel(vec![PanelEntry::current("Короткая")]),
+            panel(vec![PanelEntry::current(&long)]),
+            panel(vec![
+                PanelEntry::previous("Первая"),
+                PanelEntry::current(&long),
             ]),
             panel(vec![PanelEntry::current("Короткая")]),
         ];

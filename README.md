@@ -7,8 +7,10 @@ or English subtitles locally with PP-OCRv6, translates the text through an
 OpenAI-compatible API (DeepSeek `deepseek-flash` by default), and draws a
 click-through dialogue panel above the game. Streamed replies can appear
 provisionally before the final translation arrives. The
-panel keeps a fixed size and position, reserves slots for lines that are still
-being translated, and retains previous lines instead of dropping late results.
+panel keeps a fixed width and placement anchor, lets the newest translation
+wrap fully and grow the panel within the output space, reserves slots for lines
+that are still being translated, and retains previous lines instead of dropping
+late results.
 
 **Status:** feature-complete for the MVP. Capture, OCR, translation, overlay,
 the pipeline, settings, and the tray are implemented. OCR output is filtered for
@@ -205,7 +207,7 @@ font_size = 28
 # font_family = "Noto Sans" # installed family; omit for the system default
 max_width_px = 900
 history_slots = 2          # previous lines above the current one; 0..=4
-slot_lines = 2             # text lines per slot; 1..=4
+slot_lines = 2             # previous-entry text lines; current wraps fully; 1..=4
 previous_alpha = 0.5       # previous-line dimming; 0..=1
 placeholder = "source"     # source | dots | none
 padding = 12

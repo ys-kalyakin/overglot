@@ -2228,9 +2228,8 @@ mod tests {
 
         let (mut runtime, shown, _hides) = crate::runtime::test_support::test_runtime();
         runtime.mapping = Some(test_mapping());
-        let panel = overglot_core::PanelContent::new(vec![
-            overglot_core::PanelEntry::current("перевод"),
-        ]);
+        let panel =
+            overglot_core::PanelContent::new(vec![overglot_core::PanelEntry::current("перевод")]);
         runtime.show_overlay(&panel);
         let shown_before = shown.lock().unwrap().len();
 

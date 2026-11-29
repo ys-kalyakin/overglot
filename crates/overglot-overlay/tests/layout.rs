@@ -144,7 +144,7 @@ fn panel_height_uses_only_rendered_lines() {
 }
 
 #[test]
-fn a_wrapped_line_grows_its_slot_without_adding_a_dialogue_slot() {
+fn a_long_current_line_grows_its_slot_without_adding_a_dialogue_slot() {
     let style = style();
     let text = "Слово ".repeat(40);
     let out = render_panel(&current(&text), &style, 1920).unwrap();
@@ -153,7 +153,7 @@ fn a_wrapped_line_grows_its_slot_without_adding_a_dialogue_slot() {
 
     assert_eq!(out.height, wrapped.height);
     assert!(out.height > single_line.height);
-    assert!(out.lines <= style.slot_lines);
+    assert!(out.lines > style.slot_lines);
 }
 
 #[test]
@@ -352,5 +352,9 @@ fn slot_count_is_bounded_by_the_configured_maximum() {
     assert!(PanelLayout::with_slots(&style, 1920, 3).is_ok());
     assert!(PanelLayout::with_slot_lines(&style, 1920, &[]).is_err());
     assert!(PanelLayout::with_slot_lines(&style, 1920, &[1, 1, 1, 1]).is_err());
-    assert!(PanelLayout::with_slot_lines(&style, 1920, &[3]).is_err());
+    assert!(PanelLayout::with_slot_lines(&style, 1920, &[3, 1]).is_err());
+
+    let current = PanelLayout::with_slot_lines(&style, 1920, &[3]).unwrap();
+    assert_eq!(current.slot_height(0), style.font_size * 1.25 * 3.0);
+    assert!(current.height > PanelLayout::with_slots(&style, 1920, 1).unwrap().height);
 }

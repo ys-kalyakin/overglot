@@ -51,6 +51,14 @@ fn idle_config() -> PipelineConfig {
     config
 }
 
+fn instant_config() -> PipelineConfig {
+    PipelineConfig {
+        settle_ms: 0,
+        growth_settle_ms: 0,
+        ..config()
+    }
+}
+
 fn frame(seed: u8) -> Frame {
     let mut bytes = vec![seed; 20 * 20 * 4];
     for (index, byte) in bytes.iter_mut().enumerate() {
@@ -570,7 +578,7 @@ fn typewriter_growth_translates_the_completed_line_once() {
     h.text("こんにちは、世界");
     total += translate_actions(&h.tick(600));
 
-    h.text("こんにちは、世界。");
+    h.text("こんにちは、世界です。");
     total += translate_actions(&h.tick(499));
     assert_eq!(total, 0, "prefixes must not be translated");
     assert_eq!(translate_actions(&h.tick(1)), 1);
@@ -797,6 +805,138 @@ fn ocr_spacing_variants_stay_one_dialogue_line() {
     if let Some(panel) = h.panel(&actions) {
         assert_eq!(panel.len(), 1, "one line identity must occupy one slot");
     }
+}
+
+#[test]
+fn punctuation_variant_reuses_the_line_and_request() {
+    let mut h = Harness::with_config(instant_config());
+    h.frame(0);
+    h.text("It's not good Sal.");
+    h.tick(0);
+    assert_eq!(h.tags.len(), 1);
+    let tag = h.last_tag();
+
+    let actions = h.text("It's not good Sal");
+    assert_eq!(
+        translate_actions(&actions),
+        0,
+        "a punctuation-only variant must not start another translation"
+    );
+    assert_eq!(h.tags.len(), 1);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    assert_eq!(h.pipeline.diagnostics().phrase_variants_suppressed, 1);
+    assert_eq!(h.pipeline.diagnostics().last_skip_reason, Some("phrase"));
+    let panel = h
+        .panel(&actions)
+        .expect("pending panel after phrase refresh");
+    assert_eq!(panel_texts(panel), ["It's not good Sal"]);
+
+    let actions = h.translation_ok(tag, "Плохо, Сэл.");
+    let panel = h.panel(&actions).expect("translated panel");
+    assert_eq!(panel_texts(panel), ["Плохо, Сэл."]);
+    assert_eq!(h.tags.len(), 1);
+}
+
+#[test]
+fn affix_variants_reuse_the_line_and_request() {
+    let mut h = Harness::with_config(instant_config());
+    h.frame(0);
+    let source = "Eliminate more than 8 targets for a new highscore!";
+    h.text(source);
+    h.tick(0);
+    assert_eq!(h.tags.len(), 1);
+    let tag = h.last_tag();
+
+    h.text(&format!("GIN {source}"));
+    h.tick(0);
+    assert_eq!(h.tags.len(), 1);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    assert_eq!(h.pipeline.diagnostics().phrase_variants_suppressed, 1);
+
+    h.text(&format!("{source} HUD"));
+    h.tick(0);
+    assert_eq!(h.tags.len(), 1);
+    assert_eq!(h.pipeline.diagnostics().phrase_variants_suppressed, 2);
+    assert_eq!(h.pipeline.diagnostics().last_skip_reason, Some("phrase"));
+
+    let actions = h.translation_ok(tag, "Убери больше 8 целей, чтобы побить рекорд!");
+    let panel = h.panel(&actions).expect("translated panel");
+    assert_eq!(
+        panel_texts(panel),
+        ["Убери больше 8 целей, чтобы побить рекорд!"]
+    );
+}
+
+#[test]
+fn digit_change_starts_a_new_translation() {
+    let mut h = Harness::with_config(instant_config());
+    h.frame(0);
+    h.text("Only 10");
+    h.tick(0);
+    assert_eq!(h.tags.len(), 1);
+    let first = h.last_tag();
+
+    h.text("Only 9");
+    h.tick(0);
+    assert_eq!(h.tags.len(), 2);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 2);
+    assert_eq!(h.pipeline.diagnostics().phrase_variants_suppressed, 0);
+    assert_ne!(h.last_tag().seq, first.seq);
+}
+
+#[test]
+fn genuine_growth_still_translates() {
+    let mut h = Harness::with_config(instant_config());
+    h.frame(0);
+    h.text("I don't know");
+    h.tick(0);
+    let first = h.last_tag();
+
+    h.text("I don't know why");
+    h.tick(0);
+    assert_eq!(h.tags.len(), 2);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+    assert_eq!(h.pipeline.diagnostics().phrase_variants_suppressed, 0);
+    let second = h.last_tag();
+    assert_eq!(second.seq, first.seq);
+    assert!(second.revision > first.revision);
+}
+
+#[test]
+fn interior_change_starts_a_new_line() {
+    let mut h = Harness::with_config(instant_config());
+    h.frame(0);
+    h.text("Open the door.");
+    h.tick(0);
+    let first = h.last_tag();
+
+    h.text("Close the window.");
+    h.tick(0);
+    assert_eq!(h.tags.len(), 2);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 2);
+    assert_eq!(h.pipeline.diagnostics().phrase_variants_suppressed, 0);
+    assert_ne!(h.last_tag().seq, first.seq);
+}
+
+#[test]
+fn short_core_with_affix_is_not_phrase_identity() {
+    let mut h = Harness::with_config(instant_config());
+    h.frame(0);
+    h.text("Hi!");
+    h.tick(0);
+    let first = h.last_tag();
+
+    h.text("GIN Hi!");
+    h.tick(0);
+    assert_eq!(h.pipeline.diagnostics().phrase_variants_suppressed, 0);
+    assert_eq!(
+        h.tags.len(),
+        2,
+        "a short core must still be translated again"
+    );
+    let second = h.last_tag();
+    assert_eq!(second.seq, first.seq);
+    assert!(second.revision > first.revision);
 }
 
 #[test]
@@ -1422,6 +1562,28 @@ fn a_cached_repeat_of_the_newest_visible_translation_is_suppressed() {
 }
 
 #[test]
+fn a_long_current_translation_grows_the_rendered_panel() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Короткая строка");
+    h.tick(500);
+    let first = h.last_tag();
+    let translation = "Это очень длинный перевод текущей реплики, который должен занять несколько строк и не обрезаться многоточием в текущем слоте панели, даже если предыдущие реплики остаются ограниченными.";
+    let actions = h.translation_ok(first, translation);
+    let panel = h.panel(&actions).expect("panel");
+
+    let style = OverlayStyle {
+        history_slots: 2,
+        slot_lines: 2,
+        ..OverlayStyle::default()
+    };
+    let rendered = render_panel(panel, &style, 1920).unwrap();
+    let capped = PanelLayout::with_slot_lines(&style, 1920, &[style.slot_lines as usize]).unwrap();
+    assert!(rendered.lines > style.slot_lines);
+    assert!(rendered.height > capped.height);
+}
+
+#[test]
 fn a_pending_source_block_with_repeated_lines_renders_one_copy() {
     let mut h = Harness::new();
     h.frame(0);
@@ -1982,6 +2144,7 @@ fn diagnostics_defaults_are_empty() {
     assert_eq!(diagnostics.duplicate_outputs_suppressed, 0);
     assert_eq!(diagnostics.short_text_ignored, 0);
     assert_eq!(diagnostics.truncated_variants_suppressed, 0);
+    assert_eq!(diagnostics.phrase_variants_suppressed, 0);
     assert_eq!(diagnostics.frames_skipped_idle, 0);
     assert_eq!(diagnostics.idle_lock_enters, 0);
     assert_eq!(diagnostics.idle_lock_exits, 0);
@@ -2410,7 +2573,7 @@ fn same_line_growth_cancels_only_its_request() {
     let first = h.last_tag();
     assert_eq!(first.revision, 1);
 
-    let actions = h.text("こんにちは世界です！");
+    let actions = h.text("こんにちは世界ですよ");
     assert!(cancel_for(&actions, first.seq, 1));
     assert_eq!(h.pipeline.diagnostics().requests_cancelled, 1);
     assert_eq!(h.pipeline.state(), PipelineState::Settling);

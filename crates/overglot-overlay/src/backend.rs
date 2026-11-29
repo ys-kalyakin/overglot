@@ -9,8 +9,8 @@ use std::{
 };
 
 use overglot_core::{
-    OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayRequest, OverlayStyle,
-    PanelContent, PixelRect,
+    OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayPlacement, OverlayRequest,
+    OverlayStyle, PanelContent, PixelRect,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
@@ -568,6 +568,32 @@ impl PanelGeometry {
         Ok(self.logical_height(layout.height))
     }
 
+    /// Physical height the live panel may use without leaving the output or
+    /// growing into an OCR region that the maximum footprint avoids.
+    fn render_height_budget(&self) -> u32 {
+        let output_height = i64::from(self.output.logical_height());
+        let region = self.avoid_region;
+        let panel_left = i64::from(self.anchor.x);
+        let panel_right = panel_left + i64::from(self.logical_width);
+        let overlaps_region_x =
+            panel_left < i64::from(region.right()) && i64::from(region.x()) < panel_right;
+        let logical = match self.anchor.side {
+            OverlayPlacement::Below => output_height - self.anchor.edge,
+            OverlayPlacement::Above => self.anchor.edge,
+            OverlayPlacement::Overlay => output_height,
+            OverlayPlacement::Manual => {
+                let footprint_top = self.anchor.edge - i64::from(self.max_logical_height);
+                if overlaps_region_x && footprint_top >= i64::from(region.bottom()) {
+                    self.anchor.edge - i64::from(region.bottom())
+                } else {
+                    self.anchor.edge
+                }
+            }
+        };
+        let logical = logical.clamp(0, output_height) as u32;
+        logical.saturating_mul(self.scale).max(1)
+    }
+
     fn placed(&self, logical_height: u32) -> Result<PixelRect, OverlayError> {
         anchored_rect(
             &self.output,
@@ -893,10 +919,12 @@ impl State {
             ));
         }
         let epoch = RenderEpoch::current(&self.epoch);
-        let render = self.renderer.render_panel_into(
+        let budget = self.geometry.render_height_budget();
+        let render = self.renderer.render_panel_into_bounded(
             panel,
             &self.geometry.scaled_style,
             self.geometry.physical_width,
+            budget,
             &mut self.scratch,
         )?;
         if !epoch.is_current(&self.epoch) {
@@ -1402,6 +1430,189 @@ mod tests {
         assert!(maximum.y() < two.y());
         assert!(two.y() < one.y());
         assert!(two.height() > one.height());
+    }
+
+    fn geometry(
+        output: overglot_core::OutputInfo,
+        avoid: PixelRect,
+        position: overglot_core::OverlayPosition,
+    ) -> PanelGeometry {
+        let request =
+            OverlayRequest::new(output, avoid, OverlayStyle::default(), position).unwrap();
+        PanelGeometry::new(&request).unwrap()
+    }
+
+    fn manual_position(x: i32, y: i32) -> overglot_core::OverlayPosition {
+        overglot_core::OverlayPosition {
+            placement: overglot_core::OverlayPlacement::Manual,
+            gap_px: 24,
+            manual: Some(overglot_core::ManualPosition { x, y }),
+        }
+    }
+
+    #[test]
+    fn panel_geometry_below_budget_reaches_the_output_bottom() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let geometry = geometry(
+            output,
+            PixelRect::new(100, 100, 800, 100).unwrap(),
+            overglot_core::OverlayPosition::default(),
+        );
+
+        assert_eq!(geometry.anchor.side, overglot_core::OverlayPlacement::Below);
+        assert_eq!(
+            geometry.render_height_budget(),
+            1080 - geometry.anchor.edge as u32
+        );
+        assert!(geometry.render_height_budget() >= geometry.max_logical_height);
+    }
+
+    #[test]
+    fn panel_geometry_above_budget_reaches_the_output_top() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let geometry = geometry(
+            output,
+            PixelRect::new(100, 900, 800, 100).unwrap(),
+            overglot_core::OverlayPosition::default(),
+        );
+
+        assert_eq!(geometry.anchor.side, overglot_core::OverlayPlacement::Above);
+        assert_eq!(geometry.render_height_budget(), geometry.anchor.edge as u32);
+        assert!(geometry.render_height_budget() >= geometry.max_logical_height);
+    }
+
+    #[test]
+    fn panel_geometry_overlay_budget_is_the_output_height() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let geometry = geometry(
+            output,
+            PixelRect::new(100, 400, 800, 100).unwrap(),
+            overglot_core::OverlayPosition {
+                placement: overglot_core::OverlayPlacement::Overlay,
+                gap_px: 24,
+                manual: None,
+            },
+        );
+
+        assert_eq!(geometry.render_height_budget(), 1080);
+    }
+
+    #[test]
+    fn panel_geometry_manual_budget_stops_at_the_region_bottom() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let region = PixelRect::new(100, 200, 800, 100).unwrap();
+        let geometry = geometry(output, region, manual_position(300, 700));
+        let budget = geometry.render_height_budget();
+
+        assert_eq!(
+            geometry.anchor.side,
+            overglot_core::OverlayPlacement::Manual
+        );
+        assert_eq!(budget, geometry.anchor.edge as u32 - region.bottom());
+        assert!(budget >= geometry.max_logical_height);
+        let placed = geometry.placed(geometry.logical_height(budget)).unwrap();
+        assert_eq!(placed.y(), region.bottom());
+        assert!(!placed.intersects(&region));
+    }
+
+    #[test]
+    fn panel_geometry_manual_budget_ignores_the_region_beside_it() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let region = PixelRect::new(100, 200, 800, 100).unwrap();
+        let geometry = geometry(output, region, manual_position(1000, 700));
+
+        assert_eq!(geometry.render_height_budget(), geometry.anchor.edge as u32);
+    }
+
+    #[test]
+    fn panel_geometry_manual_budget_ignores_the_region_above_it() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let region = PixelRect::new(100, 400, 800, 100).unwrap();
+        let geometry = geometry(output, region, manual_position(300, 50));
+
+        assert_eq!(geometry.render_height_budget(), geometry.anchor.edge as u32);
+        assert!(geometry.render_height_budget() < region.y());
+    }
+
+    #[test]
+    fn panel_geometry_manual_budget_does_not_restrict_an_overlapping_footprint() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let region = PixelRect::new(100, 700, 800, 100).unwrap();
+        let geometry = geometry(output, region, manual_position(300, 700));
+
+        assert_eq!(geometry.render_height_budget(), geometry.anchor.edge as u32);
+    }
+
+    #[test]
+    fn panel_geometry_budget_scales_with_the_output_scale() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 2.0).unwrap();
+        let geometry = geometry(
+            output,
+            PixelRect::new(100, 100, 800, 100).unwrap(),
+            overglot_core::OverlayPosition::default(),
+        );
+
+        assert_eq!(geometry.scale, 2);
+        assert_eq!(
+            geometry.render_height_budget(),
+            (1080 - geometry.anchor.edge as u32) * 2
+        );
+    }
+
+    #[test]
+    fn long_current_line_uses_the_below_budget_and_stays_inside_the_output() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let output_height = output.logical_height();
+        let region = PixelRect::new(100, 100, 800, 100).unwrap();
+        let geometry = geometry(output, region, overglot_core::OverlayPosition::default());
+        let maximum = PanelLayout::new(&geometry.scaled_style, geometry.physical_width).unwrap();
+        let mut renderer = TextRenderer::new();
+        let panel = test_panel(&"a long line ".repeat(80));
+
+        let rendered = renderer
+            .render_panel_bounded(
+                &panel,
+                &geometry.scaled_style,
+                geometry.physical_width,
+                geometry.render_height_budget(),
+            )
+            .unwrap();
+
+        assert!(rendered.height > maximum.height);
+        assert!(rendered.height <= geometry.render_height_budget());
+        let placed = geometry
+            .placed(geometry.logical_height(rendered.height))
+            .unwrap();
+        assert!(placed.bottom() <= output_height);
+        assert!(!placed.intersects(&region));
+    }
+
+    #[test]
+    fn long_current_line_manual_growth_stops_at_the_region_bottom() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let region = PixelRect::new(100, 200, 800, 100).unwrap();
+        let geometry = geometry(output, region, manual_position(300, 700));
+        let maximum = PanelLayout::new(&geometry.scaled_style, geometry.physical_width).unwrap();
+        let mut renderer = TextRenderer::new();
+        let panel = test_panel(&"a long line ".repeat(300));
+
+        let rendered = renderer
+            .render_panel_bounded(
+                &panel,
+                &geometry.scaled_style,
+                geometry.physical_width,
+                geometry.render_height_budget(),
+            )
+            .unwrap();
+        let placed = geometry
+            .placed(geometry.logical_height(rendered.height))
+            .unwrap();
+
+        assert!(rendered.height > maximum.height);
+        assert!(rendered.height <= geometry.render_height_budget());
+        assert!(placed.y() >= region.bottom());
+        assert_eq!(placed.bottom(), geometry.anchor.edge as u32);
+        assert!(!placed.intersects(&region));
     }
 
     fn test_panel(text: &str) -> PanelContent {

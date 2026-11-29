@@ -172,10 +172,11 @@ or ignore `profiles/`.
   translation cache and context are cleared, the overlay is recreated with the
   new style/region, and OCR or translation clients are reloaded when their
   settings change. Appearance changes recreate the overlay once; line updates
-  afterwards resize the existing surface only when the number of populated
-  slots changes.
+  afterwards resize the existing surface when the number of populated slots or
+  the current entry's wrapped line count changes.
 - The legacy `overlay.max_lines` key is ignored with a deprecation warning.
-  `overlay.slot_lines` sets the per-slot line capacity.
+  `overlay.slot_lines` sets the previous-entry line capacity; the current entry
+  wraps fully within output space.
 - `pipeline.min_text_chars` defaults to 15 and accepts `0..=100`. Recognized
   text shorter than the threshold is treated as noise: it is not translated and
   does not receive an overlay slot. Set it to 0 to restore the old behavior. A
@@ -462,9 +463,12 @@ capture permission, a region, or a running pipeline exists.
 ## Dialogue panel and pacing
 
 The panel has one current slot plus `overlay.history_slots` previous slots
-(0–4, default 2). Each slot holds up to `overlay.slot_lines` text lines (1–4,
-default 2). Panel width and height are computed once from these values, the
-font size, padding, and `max_width_px`; line content never resizes or moves it.
+(0–4, default 2). Each previous slot holds up to `overlay.slot_lines` text lines
+(1–4, default 2); the current slot wraps to its full translation and may make
+the panel taller. The panel width and maximum footprint are computed once from
+`history_slots`, `slot_lines`, the font size, padding, and `max_width_px`. Line
+content only changes the live height (within the output budget); it never
+changes the width or the placement anchor.
 The History card labels the first value **Предыдущих реплик** and the second
 **Строк в реплике**. The History, Pending, and Behavior groups on the Overlay
 page expose these controls; the queue bound and concurrency are on the Advanced

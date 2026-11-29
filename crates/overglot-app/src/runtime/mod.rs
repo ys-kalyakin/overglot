@@ -816,6 +816,7 @@ impl Runtime {
                 duplicate_outputs_suppressed = diagnostics.duplicate_outputs_suppressed,
                 transient = diagnostics.transient_lines_dropped,
                 truncated = diagnostics.truncated_variants_suppressed,
+                phrase = diagnostics.phrase_variants_suppressed,
                 multiline_blocks = diagnostics.multiline_blocks,
                 fragments_merged = diagnostics.line_fragments_merged,
                 fragments_unmatched = diagnostics.line_fragments_unmatched,

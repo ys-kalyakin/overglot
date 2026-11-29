@@ -164,11 +164,97 @@ pub(super) fn collapse_adjacent_duplicate_entries(
     kept
 }
 
-/// OCR often changes only the word spacing of the same subtitle, joining or
-/// splitting words while keeping the same visible characters. Those variants
-/// are one dialogue line, not a new occurrence.
-pub(super) fn same_text_ignoring_whitespace(left: &str, right: &str) -> bool {
-    identity_key(left) == identity_key(right)
+/// The alphanumeric core of a subtitle: punctuation, separators, and word
+/// spacing are ignored, but case and digits stay significant.
+pub(super) fn phrase_key(text: &str) -> String {
+    text.chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect()
+}
+
+/// Returns the source to keep when OCR re-reports the same phrase, or `None`
+/// for a different subtitle. Besides punctuation and whitespace variants, one
+/// short uppercase affix such as `GIN` or `HUD` is tolerated at either end.
+pub(super) fn phrase_identity(previous: &str, candidate: &str) -> Option<String> {
+    let previous_key = phrase_key(previous);
+    if previous_key.is_empty() {
+        return None;
+    }
+    if phrase_key(candidate) == previous_key {
+        return Some(candidate.to_owned());
+    }
+
+    if let Some(range) = first_alphanumeric_run(candidate) {
+        let affix = &candidate[range.clone()];
+        if is_short_uppercase_affix(affix) {
+            let core = candidate[range.end..]
+                .trim_start_matches(|character: char| !character.is_alphanumeric());
+            if is_same_phrase_core(&previous_key, core) {
+                return Some(core.to_owned());
+            }
+        }
+    }
+
+    if ends_sentence(previous) {
+        if let Some(range) = last_alphanumeric_run(candidate) {
+            let affix = &candidate[range.clone()];
+            if is_short_uppercase_affix(affix) {
+                let core = candidate[..range.start].trim_end_matches(char::is_whitespace);
+                if is_same_phrase_core(&previous_key, core) {
+                    return Some(core.to_owned());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn is_same_phrase_core(previous_key: &str, core: &str) -> bool {
+    let core_key = phrase_key(core);
+    core_key == previous_key && core_key.chars().count() >= 8
+}
+
+fn is_short_uppercase_affix(text: &str) -> bool {
+    let mut len = 0;
+    for character in text.chars() {
+        if !character.is_uppercase() || character.is_numeric() {
+            return false;
+        }
+        len += 1;
+        if len > 4 {
+            return false;
+        }
+    }
+    len > 0
+}
+
+fn first_alphanumeric_run(text: &str) -> Option<Range<usize>> {
+    let mut start = None;
+    for (index, character) in text.char_indices() {
+        if character.is_alphanumeric() {
+            if start.is_none() {
+                start = Some(index);
+            }
+        } else if let Some(start) = start {
+            return Some(start..index);
+        }
+    }
+    start.map(|start| start..text.len())
+}
+
+fn last_alphanumeric_run(text: &str) -> Option<Range<usize>> {
+    let mut end = None;
+    for (index, character) in text.char_indices().rev() {
+        if character.is_alphanumeric() {
+            if end.is_none() {
+                end = Some(index + character.len_utf8());
+            }
+        } else if let Some(end) = end {
+            return Some((index + character.len_utf8())..end);
+        }
+    }
+    end.map(|end| 0..end)
 }
 
 /// The shortest echoed translation that is treated as stale context. Short
@@ -443,23 +529,100 @@ mod tests {
     }
 
     #[test]
-    fn whitespace_only_variants_share_one_line_identity() {
-        assert!(same_text_ignoring_whitespace(
-            "Collectsixhookers and take them tothepicketlineatPortland Docks.",
-            "Collectsix hookers and take them to the picketlineatPortland Docks."
-        ));
-        assert!(same_text_ignoring_whitespace(
-            "Collect six hookers and take them to the picketline atPortland Docks.",
-            "Collectsix hookers and take them to the picketlineatPortland Docks."
-        ));
-        assert!(same_text_ignoring_whitespace(
-            "Collectsix hookers and take them to the picketlineatPortland Docks.",
-            "Collect six hookers and take them to the picketline atPortland Docks."
-        ));
-        assert!(!same_text_ignoring_whitespace(
-            "Collect six hookers.",
-            "Collect seven hookers."
-        ));
+    fn whitespace_only_variants_share_one_phrase_identity() {
+        assert!(
+            phrase_identity(
+                "Collectsixhookers and take them tothepicketlineatPortland Docks.",
+                "Collectsix hookers and take them to the picketlineatPortland Docks."
+            )
+            .is_some()
+        );
+        assert!(
+            phrase_identity(
+                "Collect six hookers and take them to the picketline atPortland Docks.",
+                "Collectsix hookers and take them to the picketlineatPortland Docks."
+            )
+            .is_some()
+        );
+        assert!(
+            phrase_identity(
+                "Collectsix hookers and take them to the picketlineatPortland Docks.",
+                "Collect six hookers and take them to the picketline atPortland Docks."
+            )
+            .is_some()
+        );
+        assert!(phrase_identity("Collect six hookers.", "Collect seven hookers.").is_none());
+    }
+
+    #[test]
+    fn phrase_identity_ignores_punctuation() {
+        assert_eq!(
+            phrase_identity("It's not good Sal.", "It's not good Sal").as_deref(),
+            Some("It's not good Sal")
+        );
+        assert_eq!(
+            phrase_identity("Hahahahahaha!", "Hahahahahaha").as_deref(),
+            Some("Hahahahahaha")
+        );
+    }
+
+    #[test]
+    fn phrase_identity_strips_a_short_uppercase_prefix() {
+        assert_eq!(
+            phrase_identity(
+                "Eliminate more than 8 targets for a new highscore!",
+                "GIN Eliminate more than 8 targets for a new highscore!"
+            )
+            .as_deref(),
+            Some("Eliminate more than 8 targets for a new highscore!")
+        );
+        assert_eq!(
+            phrase_identity(
+                "Eliminate more than 8 targets for a new highscore!",
+                "GIN: Eliminate more than 8 targets for a new highscore!"
+            )
+            .as_deref(),
+            Some("Eliminate more than 8 targets for a new highscore!")
+        );
+    }
+
+    #[test]
+    fn phrase_identity_strips_a_short_uppercase_suffix() {
+        assert_eq!(
+            phrase_identity("Hahahahahaha!", "Hahahahahaha! HUD").as_deref(),
+            Some("Hahahahahaha!")
+        );
+    }
+
+    #[test]
+    fn phrase_identity_keeps_digit_changes_apart() {
+        assert!(phrase_identity("Only 10", "Only 9").is_none());
+        assert!(phrase_identity("Eliminate 8 targets.", "GIN Eliminate 9 targets.").is_none());
+    }
+
+    #[test]
+    fn phrase_identity_keeps_case_changes_apart() {
+        assert!(phrase_identity("Hello there.", "HELLO THERE.").is_none());
+    }
+
+    #[test]
+    fn phrase_identity_rejects_ineligible_affixes() {
+        assert!(phrase_identity("Open the door.", "Gin Open the door.").is_none());
+        assert!(phrase_identity("Open the door.", "LCG374 Open the door.").is_none());
+        assert!(phrase_identity("Open the door.", "POLICE Open the door.").is_none());
+        assert!(phrase_identity("Open the door.", "GIN HUD Open the door.").is_none());
+    }
+
+    #[test]
+    fn phrase_identity_rejects_short_cores() {
+        assert!(phrase_identity("Hi!", "GIN Hi!").is_none());
+        assert!(phrase_identity("Thanks!", "GIN Thanks!").is_none());
+    }
+
+    #[test]
+    fn phrase_identity_requires_sentence_punctuation_for_a_suffix() {
+        assert!(phrase_identity("Open the door", "Open the door HUD").is_none());
+        assert!(phrase_identity("Open the door!", "Open the door! HUD").is_some());
     }
 
     #[test]

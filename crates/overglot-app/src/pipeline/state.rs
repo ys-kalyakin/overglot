@@ -17,8 +17,8 @@ use crate::translation_service::EngineFailure;
 use super::heuristics::{
     FRAGMENT_MERGE_WINDOW_MS, FragmentMerge, collapse_adjacent_duplicate_entries, ends_sentence,
     filter_rendered_lines, identity_key, is_growth, is_jitter, is_truncation, line_visible_since,
-    looks_like_dialogue, merge_fragment, remove_custom_filter_matches,
-    same_text_ignoring_whitespace, strip_leading_context_echo,
+    looks_like_dialogue, merge_fragment, phrase_identity, remove_custom_filter_matches,
+    strip_leading_context_echo,
 };
 
 /// Identifies one translation request: the session epoch plus the line's
@@ -293,6 +293,9 @@ pub struct Diagnostics {
     /// spoken dialogue.
     pub non_dialogue_ignored: u64,
     pub truncated_variants_suppressed: u64,
+    /// Recognitions refreshed as the same phrase instead of starting a new
+    /// translation.
+    pub phrase_variants_suppressed: u64,
     /// Recognitions whose normalized text contains more than one physical line.
     pub multiline_blocks: u64,
     /// Cross-frame fragments merged into the current line.
@@ -746,15 +749,17 @@ impl Pipeline {
                 return;
             }
 
-            if same_text_ignoring_whitespace(&newest.source, &text) {
+            if let Some(source) = phrase_identity(&newest.source, &text) {
                 let seq = newest.seq;
                 if let Some(line) = self.line_mut(seq) {
                     line.last_changed_ms = now_ms;
-                    if line.source != text {
-                        line.source = text;
+                    if line.source != source {
+                        line.source = source;
                         line.sentence_end = ends_sentence(&line.source);
                     }
                 }
+                self.diagnostics.phrase_variants_suppressed += 1;
+                self.diagnostics.last_skip_reason = Some("phrase");
                 self.update_state();
                 self.refresh_panel(actions);
                 return;

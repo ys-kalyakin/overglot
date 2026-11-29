@@ -87,10 +87,16 @@ Actions on OCR text:
    0 disables) is treated as absent source. It does not create or update a
    line, request a translation, or reserve a slot, and it starts the normal
    history linger. `short_text_ignored` records the decision.
-2. **Same text**: keep the line, refresh its last-changed time. A variant
-   with the same visible characters but different word spacing is also the
-   same line: OCR joining or splitting words must not create a second
-   subtitle or a second translation request.
+2. **Same phrase**: exact text refreshes the line. A variant with the same
+   alphanumeric content but different punctuation or word spacing is also the
+   same line. One short all-uppercase digit-free token (at most four
+   characters) at the start or end is stripped when the remaining content
+   matches and has at least eight alphanumeric characters; a trailing token is
+   stripped only when the previous source ends with sentence punctuation. The
+   line keeps its revision, request, and slot, and its source becomes the text
+   without the stripped token. `phrase_variants_suppressed` and the `phrase`
+   skip reason record the decision. Digits, case, and larger differences are
+   not phrase identity.
 3. **Growth**: a longer text that shares at least half of the previous prefix
    is a typewriter continuation, even when OCR noise changes a prefix
    character. Update the source in place, bump the revision, cancel only that
@@ -118,8 +124,8 @@ Actions on OCR text:
 Three layers keep the same text from occupying two rows.
 
 1. **Source-level suppression** happens before a line is allocated. Exact
-   repeats, growth, jitter, truncated suffixes, and recent duplicates are
-   handled in the OCR-text path described above.
+   repeats, same-phrase variants, growth, jitter, truncated suffixes, and
+   recent duplicates are handled in the OCR-text path described above.
 2. **Output-level suppression** runs when a finished translation is accepted.
    The translation is split into rendered physical lines. Each line is compared
    by its whitespace-insensitive identity with the last displayed rendered line
@@ -158,7 +164,8 @@ that source for translation and display while identity and similarity checks
 run on a flattened copy where the line breaks become spaces. The line has one
 settle deadline, one revision sequence, one translation request, one cache key,
 one display slot, and one history row. The overlay renders the preserved line
-breaks inside that slot up to `overlay.slot_lines`.
+breaks inside that slot. Previous entries stop at `overlay.slot_lines`; the
+newest entry wraps fully and grows the panel within output space.
 
 The finished translation is also split into physical lines. Adjacent lines with
 the same whitespace-insensitive identity are dropped by output-level
@@ -373,13 +380,14 @@ not block others.
   `context_echo_dropped`;
 - `lines_recognized`, `transient_lines_dropped`, `duplicate_lines_suppressed`,
   `duplicate_outputs_suppressed`, `short_text_ignored`,
-  `truncated_variants_suppressed`, `filter_fragments_removed`,
-  `filtered_text_ignored`, `lines_translated`, `lines_displayed`,
-  `multiline_blocks`, `line_fragments_merged`, `line_fragments_unmatched`;
+  `truncated_variants_suppressed`, `phrase_variants_suppressed`,
+  `filter_fragments_removed`, `filtered_text_ignored`, `lines_translated`,
+  `lines_displayed`, `multiline_blocks`, `line_fragments_merged`,
+  `line_fragments_unmatched`;
 - `display_queue_depth`, `display_wait_ms`, `display_drops`;
 - `translation_in_flight`, `translation_queued`, `requests_cancelled`;
 - `last_skip_reason` (`paused`, `unchanged`, `ocr-busy`, `provisional`,
-  `duplicate`, `duplicate-output`, `short`, `truncated`, `filtered`,
+  `duplicate`, `duplicate-output`, `short`, `truncated`, `phrase`, `filtered`,
   `idle-lock`);
 - `idle_lock_enters`, `idle_lock_exits`, `idle_time_ms`, `idle_lock_active`,
   `cadence_transitions`, `fast_bursts`.
@@ -432,6 +440,10 @@ settings changes also reset the ladder.
 - typewriter growth before confirmation;
 - short-but-different lines vs OCR jitter vs growth;
 - truncated OCR suffix suppression and repeated truncated variants;
+- phrase identity for punctuation-only and short uppercase prefix/suffix
+  variants, including source stripping and the `phrase` counter; digit changes,
+  genuine growth, interior changes, and short cores with an affix are not
+  suppressed;
 - flicker `A → B(provisional) → A` suppression and repeats after a confirmed
   line;
 - output-level suppression of a finished translation that repeats the newest

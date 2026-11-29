@@ -73,11 +73,15 @@ The settings UI SHALL expose an explicit dialogue advance mode with `manual` and
 - **THEN** the new profile's advance mode applies to subsequent lines without restarting the application
 
 ### Requirement: Dialogue panel and pacing settings
-The settings UI SHALL expose the number of history slots, per-slot line capacity, placeholder mode (`source`, `dots`, or `none`), previous-line dimming, minimum visible time, minimum recognized-text length, maximum concurrent translation requests, and the global settle and growth times used by typewriter profiles. Values outside supported ranges SHALL be rejected or replaced by defaults, and valid changes SHALL apply without a restart where the pipeline can update live.
+The settings UI SHALL expose the number of history slots, per-previous-entry line capacity, placeholder mode (`source`, `dots`, or `none`), previous-line dimming, minimum visible time, minimum recognized-text length, maximum concurrent translation requests, and the global settle and growth times used by typewriter profiles. Values outside supported ranges SHALL be rejected or replaced by defaults, and valid changes SHALL apply without a restart where the pipeline can update live.
 
 #### Scenario: History slots
 - **WHEN** the user changes the number of history slots
-- **THEN** the panel is laid out again with the new maximum height, keeps its region-facing edge, and shows only populated slots
+- **THEN** the panel is laid out again with the new maximum footprint, keeps its region-facing edge, and shows only populated slots
+
+#### Scenario: Line capacity
+- **WHEN** the user changes the previous-entry line capacity
+- **THEN** previous entries are capped at the new value while the current entry continues to wrap fully within the output-space budget
 
 #### Scenario: Placeholder mode
 - **WHEN** the user changes the placeholder mode
@@ -407,6 +411,10 @@ The Overlay page SHALL show a live preview of the dialogue panel that matches th
 #### Scenario: Preview state controls
 - **WHEN** the user toggles the preview's history or pending controls
 - **THEN** the preview shows the corresponding dialogue state
+
+#### Scenario: Current entry grows
+- **WHEN** the preview's current sample needs more lines than `slot_lines`
+- **THEN** the preview wraps it fully and grows the mock panel, while previous samples remain capped and ellipsized
 
 ### Requirement: Overlay presets and section reset
 The Overlay page SHALL offer the presets `Default`, `Cinema`, `Compact`, and `High contrast`, each setting a coherent group of overlay appearance values within supported ranges. It SHALL offer a reset for each overlay control group and for the whole Overlay section. Presets and resets SHALL NOT change capture, translation, OCR, or credential settings.
@@ -949,7 +957,7 @@ The settings window SHALL render active-state, reorder, separator, and dimension
 - **THEN** separators use Cyrillic or ASCII text that the bundled font renders
 
 ### Requirement: Labeled overlay history controls
-The Overlay page SHALL label the two numeric history controls as **Предыдущих реплик** and **Строк в реплике** and SHALL explain that they set how many previous lines remain visible and how many wrapped lines each subtitle can occupy.
+The Overlay page SHALL label the two numeric history controls as **Предыдущих реплик** and **Строк в реплике** and SHALL explain that they set how many previous entries remain visible and how many wrapped lines each previous entry can occupy; the current entry wraps fully and may grow the panel.
 
 #### Scenario: History controls are labeled
 - **WHEN** the user opens the Overlay page's History card
@@ -957,7 +965,11 @@ The Overlay page SHALL label the two numeric history controls as **Предыд�
 
 #### Scenario: Preview reflects changes
 - **WHEN** the user changes either numeric control
-- **THEN** the preview updates and the help text describes the effect on panel height
+- **THEN** the preview updates and the help text describes the effect on panel height, including that `Строк в реплике` caps previous entries rather than the current one
+
+#### Scenario: Current line help
+- **WHEN** the user reads the help for `Строк в реплике`
+- **THEN** it explains that the current entry is not capped and grows within the output-space budget
 
 ### Requirement: Target language picker
 The Translation page SHALL present the target language as a labeled picker with common languages (Russian, English, Japanese, German, French, Spanish, Chinese, Korean, Ukrainian). It SHALL show a saved custom code as the current value and SHALL keep custom code entry reachable. Selecting a language SHALL save it to the active profile and apply it to subsequent translations without clearing the cache.

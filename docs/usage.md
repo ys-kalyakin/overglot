@@ -86,12 +86,15 @@ are global.
   below or above the OCR region, be centered over it (**Поверх**), or use a
   saved **Вручную** maximum-footprint top-left. The manual panel keeps its
   bottom edge fixed and grows upward, so the newest line stays where you placed
-  it. Adjacent panels never overlap the captured region; an overlapping panel
-  is excluded from KWin ScreenCast before its first visible draw so OCR never
-  reads the translation. Its width and anchor stay fixed while its height grows
-  with the populated history slots and their rendered lines, up to
-  `history_slots + 1`. Empty history slots, unused per-slot line capacity, and
-  trailing gaps are not shown.
+  it. When its maximum footprint is below a horizontally overlapping captured
+  region, growth stops at the region's bottom so the panel is not captured
+  without exclusion. Adjacent panels never overlap the captured region; an
+  overlapping panel is excluded from KWin ScreenCast before its first visible
+  draw so OCR never reads the translation. Its width and anchor stay fixed while
+  its height grows with the populated history slots and their rendered lines.
+  The current entry may exceed `slot_lines` and grow the panel beyond the
+  maximum footprint within output space. Empty history slots, unused
+  previous-entry capacity, and trailing gaps are not shown.
 - The Position card shows whether the effective placement comes from the active
   profile or the global `[overlay]` defaults. **Использовать глобальные
   настройки** clears a profile override, including its manual coordinates, and
@@ -136,14 +139,14 @@ are global.
   through the running instance. Selecting a profile sets it active in the
   global config and applies its region, languages, game information, and
   advance mode immediately.
-- The overlay appearance (font size, width, history slots, lines per slot,
-  dimming, placeholder, colors, padding, corner radius) applies without
+- The overlay appearance (font size, width, history slots, previous-entry
+  lines, dimming, placeholder, colors, padding, corner radius) applies without
   restarting. Positioning (placement, gap, manual coordinates) is stored in the
   active profile. Tune both on the Overlay page: the live preview updates
   immediately, presets and per-group resets are available, and the real overlay
   follows after the 500 ms auto-save. Appearance changes recreate the overlay
-  once; line updates resize the existing surface only when the populated slot
-  count changes.
+  once; line updates resize the existing surface when the populated slot count
+  or the current entry's wrapped line count changes.
 - Changing languages, context, game notes, the provider, or the model changes
   the cache key and applies to the next subtitle. It does not clear the store;
   earlier contexts remain available, and switching back can reuse them.
@@ -348,8 +351,10 @@ finished translation (`A → B (ready) → A`) is still displayed.
   subtitle area for the maximum panel height, adjacent placement fails and the
   overlay stays hidden. On the Overlay page, reduce the font size or width,
   reduce the number of previous lines, move the region, or choose **Поверх** or
-  **Вручную**. History slots still determine the maximum height the panel can
-  reach; the live preview reports the same placement error.
+  **Вручную**. History slots and previous-entry lines still determine the
+  maximum footprint used for placement; the newest entry can then grow beyond
+  that footprint within the output space. The live preview reports the same
+  placement error.
 - **Поверх** and overlapping **Вручную** positions require KWin scripting and
   `Window.excludeFromCapture`. If they are unavailable, the app reports that
   overlap needs capture exclusion and keeps **Снизу**/**Сверху** working.

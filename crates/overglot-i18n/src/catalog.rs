@@ -306,11 +306,11 @@ catalog! {
     OverlayBackground => "Фон", "Background";
     OverlayBackgroundOpacity => "Непрозрачность фона", "Background opacity";
     OverlayHistoryTitle => "История", "History";
-    OverlayHistoryHelp => "Сколько прошлых реплик остаётся на экране и сколько строк помещается в каждой.", "How many previous lines stay on screen and how many wrapped lines each one may use.";
+    OverlayHistoryHelp => "Сколько прошлых реплик остаётся на экране и сколько строк помещается в каждой прошлой реплике.", "How many previous lines stay on screen and how many wrapped lines each previous entry may use.";
     OverlayHistorySlots => "Предыдущих реплик", "Previous lines";
     OverlayHistoryLines => "Строк в реплике", "Lines per entry";
     OverlayHistoryOpacity => "Прозрачность истории", "History opacity";
-    OverlayHistoryExplanation => "«Предыдущих реплик» — сколько прошлых реплик остаётся на экране. «Строк в реплике» — сколько строк текста помещается в одной реплике. Оба значения задают высоту панели.", "“Previous lines” sets how many earlier entries remain visible. “Lines per entry” sets how many text lines fit in one entry. Both determine the panel height.";
+    OverlayHistoryExplanation => "«Предыдущих реплик» — сколько прошлых реплик остаётся на экране. «Строк в реплике» — сколько строк текста помещается в одной прошлой реплике; текущая реплика переносится целиком и может увеличить панель в пределах экрана. Оба значения задают высоту панели.", "“Previous lines” sets how many earlier entries remain visible. “Lines per entry” sets how many text lines each previous entry may use; the current entry wraps fully and may grow the panel within the output. Both determine the panel height.";
     OverlayPendingTitle => "Пока идёт перевод", "While translating";
     OverlayPendingHelp => "Что показывать в зарезервированном слоте до ответа провайдера.", "What to show in the reserved slot before the provider replies.";
     PendingSource => "Исходный текст", "Source text";

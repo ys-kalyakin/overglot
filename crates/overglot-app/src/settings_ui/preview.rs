@@ -20,7 +20,7 @@ const SAMPLE_PREVIOUS: [&str; 4] = [
     "Ещё одна строка для проверки.",
     "Длинная строка, которая показывает перенос текста внутри слота.",
 ];
-const SAMPLE_CURRENT: &str = "Привет, мир! Это проверка оверлея.";
+const SAMPLE_CURRENT: &str = "Это длинная текущая реплика, которая проверяет, что новый перевод переносится на несколько строк целиком и не обрезается многоточием, как это происходит со строками истории, когда места в слоте не хватает.";
 const SAMPLE_PENDING: &str = "Перевод загружается…";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,6 +520,23 @@ mod tests {
                 .iter()
                 .any(|entry| entry.kind() == PanelEntryKind::Pending)
         );
+    }
+
+    #[test]
+    fn render_preview_grows_the_current_sample_beyond_slot_lines() {
+        let style = OverlayStyle::default();
+        let state = PreviewState::default();
+        let mut renderer = TextRenderer::new();
+        let rendered = render_preview(&mut renderer, &style, 1920, state).unwrap();
+        assert!(rendered.lines > style.slot_lines);
+
+        let long_previous = "Очень длинная предыдущая реплика, которая должна остаться в пределах слота и закончиться многоточием.".repeat(2);
+        let content = PanelContent::new(vec![
+            PanelEntry::previous(long_previous.as_str()),
+            PanelEntry::current("Короткая текущая реплика."),
+        ]);
+        let rendered = renderer.render_panel(&content, &style, 1920).unwrap();
+        assert_eq!(rendered.lines, style.slot_lines);
     }
 
     #[test]
