@@ -18,13 +18,111 @@ pub(super) fn line_visible_since(line: &Line) -> Option<u64> {
     }
 }
 
+/// Collapses every run of whitespace, including physical line breaks, into one
+/// space. Growth, jitter, and truncation compare this form; display and
+/// translation keep the original newline-preserving source.
+pub(super) fn flatten_source(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Identity form for re-reported OCR text: every whitespace character,
+/// including line breaks, is removed so spacing variants compare equal.
+pub(super) fn identity_key(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
+}
+
+pub(super) const FRAGMENT_MERGE_WINDOW_MS: u64 = 1500;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FragmentMerge {
+    /// The incoming fragment completes the current block.
+    Merged(String),
+    /// The incoming fragment is already represented by the current source.
+    Contained,
+    /// The current line looks like it could receive a continuation, but the
+    /// incoming text does not fit it.
+    Unmatched,
+    /// The lines do not look related.
+    None,
+}
+
+/// Merges a recognition that is the missing physical line of the current
+/// block. The rules are deliberately conservative: a suffix/prefix that is
+/// already present is a duplicate, a longer text that ends with the current
+/// source is the completed block, and a lowercase/dash/ellipsis continuation
+/// is merged only when the sentence is still open.
+pub(super) fn merge_fragment(current: &str, incoming: &str) -> FragmentMerge {
+    let current_flat = flatten_source(current);
+    let incoming_flat = flatten_source(incoming);
+    if current_flat.is_empty() || incoming_flat.is_empty() {
+        return FragmentMerge::None;
+    }
+    if current_flat == incoming_flat
+        || current_flat.ends_with(&incoming_flat)
+        || current_flat.starts_with(&incoming_flat)
+    {
+        return FragmentMerge::Contained;
+    }
+    if incoming_flat.starts_with(&current_flat) {
+        // A normal growth candidate; the growth path owns this shape.
+        return FragmentMerge::None;
+    }
+    if incoming_flat.ends_with(&current_flat) {
+        // The later pass contains the earlier fragment as its suffix, so it is
+        // the completed block.
+        return FragmentMerge::Merged(incoming.trim().to_owned());
+    }
+    if allows_continuation(&current_flat) && starts_continuation(&incoming_flat) {
+        return FragmentMerge::Merged(format!("{}\n{}", current.trim_end(), incoming.trim_start()));
+    }
+    if starts_lowercase(&current_flat) && allows_continuation(&incoming_flat) {
+        return FragmentMerge::Merged(format!("{}\n{}", incoming.trim_end(), current.trim_start()));
+    }
+    if allows_continuation(&current_flat) || starts_lowercase(&current_flat) {
+        FragmentMerge::Unmatched
+    } else {
+        FragmentMerge::None
+    }
+}
+
+fn allows_continuation(text: &str) -> bool {
+    let trimmed = text.trim_end_matches(['"', '\'', '»', '”', ')', ']', '}']);
+    if trimmed.ends_with("...") || trimmed.ends_with('…') {
+        return true;
+    }
+    !matches!(
+        trimmed.chars().last(),
+        Some('.' | '!' | '?' | '。' | '！' | '？')
+    )
+}
+
+fn starts_lowercase(text: &str) -> bool {
+    text.trim_start()
+        .chars()
+        .next()
+        .is_some_and(char::is_lowercase)
+}
+
+fn starts_continuation(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_lowercase() || matches!(character, '-' | '—' | '…'))
+        || trimmed.starts_with("...")
+}
+
 pub(super) fn is_growth(previous: &str, current: &str) -> bool {
+    let previous = flatten_source(previous);
+    let current = flatten_source(current);
     let previous_chars: Vec<char> = previous.chars().collect();
     let current_chars: Vec<char> = current.chars().collect();
     if current_chars.len() <= previous_chars.len() {
         return false;
     }
-    if current.starts_with(previous) {
+    if current.starts_with(&previous) {
         return true;
     }
     if previous_chars.len() < 3 {
@@ -70,9 +168,7 @@ pub(super) fn collapse_adjacent_duplicate_entries(
 /// splitting words while keeping the same visible characters. Those variants
 /// are one dialogue line, not a new occurrence.
 pub(super) fn same_text_ignoring_whitespace(left: &str, right: &str) -> bool {
-    left.chars()
-        .filter(|character| !character.is_whitespace())
-        .eq(right.chars().filter(|character| !character.is_whitespace()))
+    identity_key(left) == identity_key(right)
 }
 
 /// The shortest echoed translation that is treated as stale context. Short
@@ -183,13 +279,18 @@ pub(super) fn remove_custom_filter_matches(text: &str, filters: &[Regex]) -> (St
         cursor = range.end;
     }
     remaining.push_str(&text[cursor..]);
-    let normalized = remaining.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = remaining
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     (normalized, merged.len())
 }
 
 pub(super) fn is_truncation(previous: &str, current: &str) -> bool {
-    let previous = collapse_whitespace(previous);
-    let current = collapse_whitespace(current);
+    let previous = flatten_source(previous);
+    let current = flatten_source(current);
     !current.is_empty()
         && current.chars().count() < previous.chars().count()
         && previous.starts_with(&current)
@@ -200,6 +301,8 @@ fn collapse_whitespace(text: &str) -> String {
 }
 
 pub(super) fn is_jitter(previous: &str, current: &str, similarity: f32) -> bool {
+    let previous = flatten_source(previous);
+    let current = flatten_source(current);
     let previous_chars: Vec<char> = previous.chars().collect();
     let current_chars: Vec<char> = current.chars().collect();
     if current_chars.len() > previous_chars.len() {
@@ -209,7 +312,7 @@ pub(super) fn is_jitter(previous: &str, current: &str, similarity: f32) -> bool 
     if max < 10 {
         return edit_distance(&previous_chars, &current_chars) <= 1;
     }
-    text_similarity(previous, current) >= similarity
+    text_similarity(&previous, &current) >= similarity
 }
 
 fn edit_distance(left: &[char], right: &[char]) -> usize {
@@ -321,6 +424,10 @@ mod tests {
             "Collectsix hookers and take them to the picketlineatPortland Docks."
         ));
         assert!(same_text_ignoring_whitespace(
+            "Collect six hookers and take them to the picketline atPortland Docks.",
+            "Collectsix hookers and take them to the picketlineatPortland Docks."
+        ));
+        assert!(same_text_ignoring_whitespace(
             "Collectsix hookers and take them to the picketlineatPortland Docks.",
             "Collect six hookers and take them to the picketline atPortland Docks."
         ));
@@ -422,6 +529,59 @@ mod tests {
 
         assert_eq!(text, "Ready?");
         assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn flatten_source_collapses_physical_line_breaks() {
+        assert_eq!(
+            flatten_source("  First physical line\nSecond   physical line  "),
+            "First physical line Second physical line"
+        );
+    }
+
+    #[test]
+    fn merge_fragment_appends_a_lowercase_continuation() {
+        assert_eq!(
+            merge_fragment(
+                "So listen, this is important...",
+                "you no dick bullying wife beating piece of Italian shit."
+            ),
+            FragmentMerge::Merged(
+                "So listen, this is important...\nyou no dick bullying wife beating piece of Italian shit."
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn merge_fragment_prepends_a_missing_top_line() {
+        assert_eq!(
+            merge_fragment(
+                "you no dick bullying wife beating piece of Italian shit.",
+                "So listen, this is important..."
+            ),
+            FragmentMerge::Merged(
+                "So listen, this is important...\nyou no dick bullying wife beating piece of Italian shit."
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn merge_fragment_keeps_independent_sentences_separate() {
+        assert_eq!(
+            merge_fragment("Hello there.", "What are you doing?"),
+            FragmentMerge::None
+        );
+    }
+
+    #[test]
+    fn custom_filter_preserves_physical_line_breaks() {
+        let filters = custom_filters(&[r"LC\s?\d{4}"]);
+        let (text, removed) =
+            remove_custom_filter_matches("First line LC 5241\nSecond line", &filters);
+        assert_eq!(text, "First line\nSecond line");
+        assert_eq!(removed, 1);
     }
 
     #[test]

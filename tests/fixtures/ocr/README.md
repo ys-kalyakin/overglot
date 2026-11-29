@@ -12,7 +12,9 @@ Real game frames used to calibrate OCR accuracy and latency.
 
 Each fixture stores the cropped region used by OCR and the full frame it came
 from. `manifest.toml` records the crop rectangle, expected normalized text, and
-provenance. `validate.py` loads every fixture, checks the crop against the full
+provenance. The expected text is compared with line breaks and spacing
+flattened; OCR itself preserves the physical line breaks of a two-line
+subtitle. `validate.py` loads every fixture, checks the crop against the full
 frame, and checks that the set covers two Japanese, two English, and one blank
 frame.
 

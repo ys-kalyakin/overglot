@@ -1112,6 +1112,53 @@ mod tests {
         assert_eq!(second.content_version, 2);
     }
 
+    #[test]
+    fn two_line_entry_renders_two_text_lines_in_one_slot() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let one = renderer
+            .render_panel(&panel(vec![PanelEntry::current("Первая")]), &style, 1920)
+            .unwrap();
+        let two = renderer
+            .render_panel(
+                &panel(vec![PanelEntry::current("Первая\nВторая")]),
+                &style,
+                1920,
+            )
+            .unwrap();
+        assert_eq!(two.lines, 2);
+        assert!(two.height > one.height);
+    }
+
+    #[test]
+    fn slot_lines_one_truncates_a_multiline_block_to_one_line() {
+        let mut renderer = TextRenderer::new();
+        let mut style = test_style();
+        style.slot_lines = 1;
+        let rendered = renderer
+            .render_panel(
+                &panel(vec![PanelEntry::current("Первая\nВторая")]),
+                &style,
+                1920,
+            )
+            .unwrap();
+        assert_eq!(rendered.lines, 1);
+    }
+
+    #[test]
+    fn a_one_line_translation_still_occupies_one_slot() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let rendered = renderer
+            .render_panel(
+                &panel(vec![PanelEntry::current("Один перевод")]),
+                &style,
+                1920,
+            )
+            .unwrap();
+        assert_eq!(rendered.lines, 1);
+    }
+
     fn assert_incremental_matches_full(
         renderer: &mut TextRenderer,
         scratch: &mut PanelScratch,

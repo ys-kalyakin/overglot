@@ -158,7 +158,10 @@ it.
   `previous_alpha` (at least 0.35) so they read as provisional.
 - `placeholder = source` draws the recognized source text, `dots` draws an
   ellipsis, and `none` draws nothing in the reserved slot.
-- Intentional line breaks are preserved.
+- Intentional line breaks are preserved: a two-line source renders as two text
+  lines inside one dialogue slot, and those lines count against `slot_lines`.
+  When the block needs more lines than the slot allows, it is truncated as a
+  whole; it never consumes a second dialogue slot.
 - The background is one rounded rectangle for the whole panel; text is blended
   as premultiplied RGBA. The returned `RenderedOverlay` always has the fixed
   panel dimensions.

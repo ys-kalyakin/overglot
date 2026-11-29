@@ -624,4 +624,15 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn panel_entry_preserves_physical_line_breaks() {
+        let entry = PanelEntry::current("First physical line\nSecond physical line");
+        assert_eq!(entry.text(), "First physical line\nSecond physical line");
+        let content = PanelContent::new(vec![entry]);
+        assert_eq!(
+            content.current().map(PanelEntry::text),
+            Some("First physical line\nSecond physical line")
+        );
+    }
 }

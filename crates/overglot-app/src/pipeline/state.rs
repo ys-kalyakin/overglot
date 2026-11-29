@@ -15,9 +15,10 @@ use crate::pipeline::idle::{FrameDecision, IdleController, IdleParams};
 use crate::translation_service::EngineFailure;
 
 use super::heuristics::{
-    collapse_adjacent_duplicate_entries, ends_sentence, is_growth, is_jitter, is_truncation,
-    line_visible_since, looks_like_dialogue, remove_custom_filter_matches,
-    same_text_ignoring_whitespace, strip_leading_context_echo,
+    FRAGMENT_MERGE_WINDOW_MS, FragmentMerge, collapse_adjacent_duplicate_entries, ends_sentence,
+    identity_key, is_growth, is_jitter, is_truncation, line_visible_since, looks_like_dialogue,
+    merge_fragment, remove_custom_filter_matches, same_text_ignoring_whitespace,
+    strip_leading_context_echo,
 };
 
 /// Identifies one translation request: the session epoch plus the line's
@@ -275,6 +276,12 @@ pub struct Diagnostics {
     /// spoken dialogue.
     pub non_dialogue_ignored: u64,
     pub truncated_variants_suppressed: u64,
+    /// Recognitions whose normalized text contains more than one physical line.
+    pub multiline_blocks: u64,
+    /// Cross-frame fragments merged into the current line.
+    pub line_fragments_merged: u64,
+    /// Continuation-looking fragments that did not fit the current line.
+    pub line_fragments_unmatched: u64,
     pub lines_translated: u64,
     pub lines_displayed: u64,
     pub display_queue_depth: usize,
@@ -688,6 +695,9 @@ impl Pipeline {
             self.handle_no_text(now_ms, actions);
             return;
         }
+        if text.contains('\n') {
+            self.diagnostics.multiline_blocks += 1;
+        }
         let entered_idle = self.idle.note_ocr_text(now_ms, Some(&text));
         if entered_idle {
             self.diagnostics.idle_lock_enters += 1;
@@ -712,6 +722,10 @@ impl Pipeline {
                 let seq = newest.seq;
                 if let Some(line) = self.line_mut(seq) {
                     line.last_changed_ms = now_ms;
+                    if line.source != text {
+                        line.source = text;
+                        line.sentence_end = ends_sentence(&line.source);
+                    }
                 }
                 self.update_state();
                 self.refresh_panel(actions);
@@ -748,6 +762,30 @@ impl Pipeline {
                 }
                 self.update_state();
                 return;
+            }
+
+            if now_ms.saturating_sub(newest.first_seen_ms) <= FRAGMENT_MERGE_WINDOW_MS {
+                let merge = merge_fragment(&newest.source, &text);
+                let seq = newest.seq;
+                match merge {
+                    FragmentMerge::Merged(merged) => {
+                        self.diagnostics.line_fragments_merged += 1;
+                        self.apply_growth(now_ms, merged, confidence, language, actions);
+                        return;
+                    }
+                    FragmentMerge::Contained => {
+                        if let Some(line) = self.line_mut(seq) {
+                            line.last_changed_ms = now_ms;
+                        }
+                        self.update_state();
+                        self.refresh_panel(actions);
+                        return;
+                    }
+                    FragmentMerge::Unmatched => {
+                        self.diagnostics.line_fragments_unmatched += 1;
+                    }
+                    FragmentMerge::None => {}
+                }
             }
         }
 
@@ -1772,10 +1810,11 @@ impl Pipeline {
     }
 
     fn recent_duplicate(&self, text: &str) -> Option<u64> {
+        let incoming = identity_key(text);
         let mut saw_newer = false;
         let mut newer_all_provisional = true;
         for line in self.lines.iter().rev() {
-            if line.source == text {
+            if identity_key(&line.source) == incoming {
                 return (saw_newer && newer_all_provisional).then_some(line.seq);
             }
             saw_newer = true;

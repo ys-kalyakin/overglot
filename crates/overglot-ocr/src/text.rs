@@ -98,32 +98,77 @@ pub fn assemble(mut lines: Vec<TextLine>, options: &TextOptions) -> Result<OcrOu
             .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    let separator = if language == Language::Ja { "" } else { " " };
-    let joined = lines
-        .iter()
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join(separator);
-    let normalized: String = joined.nfkc().collect();
-    let text = if language == Language::Ja {
-        normalized
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect()
-    } else {
-        normalized.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
+    let confidence =
+        lines.iter().map(|line| line.confidence as f64).sum::<f64>() / lines.len() as f64;
+    let text = assemble_physical_lines(lines, language);
     if text.is_empty() {
         return Ok(OcrOutcome::NoText);
     }
     // English blocks get a final lexical plausibility check on the whole
     // assembled subtitle; Japanese keeps the existing filters (design D2).
-    if language == Language::En && lexicon::english_block_verdict(&text) == Verdict::Reject {
+    let flattened = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if language == Language::En && lexicon::english_block_verdict(&flattened) == Verdict::Reject {
         return Ok(OcrOutcome::NoText);
     }
-    let confidence =
-        lines.iter().map(|line| line.confidence as f64).sum::<f64>() / lines.len() as f64;
     OcrOutcome::from_text(text, confidence as f32, language)
+}
+
+/// Joins boxes that share a physical text line with the language's inline
+/// separator, then joins the physical lines with `\n`. Boxes are already in
+/// reading order; the vertical scale comes from the detected box heights.
+fn assemble_physical_lines(lines: Vec<TextLine>, language: Language) -> String {
+    let inline_separator = if language == Language::Ja { "" } else { " " };
+    let scale = vertical_group_scale(&lines);
+    let mut groups: Vec<Vec<TextLine>> = Vec::new();
+    for line in lines {
+        match groups.last_mut() {
+            Some(group)
+                if (line.y - group.first().map_or(line.y, |first| first.y)).abs() <= scale =>
+            {
+                group.push(line);
+            }
+            _ => groups.push(vec![line]),
+        }
+    }
+
+    groups
+        .into_iter()
+        .filter_map(|group| {
+            let joined = group
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join(inline_separator);
+            let normalized: String = joined.nfkc().collect();
+            let text = if language == Language::Ja {
+                normalized
+                    .chars()
+                    .filter(|character| !character.is_whitespace())
+                    .collect()
+            } else {
+                normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+            };
+            (!text.is_empty()).then_some(text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Vertical distance that still counts as the same physical line. Real
+/// detector boxes provide heights; synthetic tests and box-less callers use a
+/// conservative default.
+fn vertical_group_scale(lines: &[TextLine]) -> f64 {
+    let mut heights: Vec<f64> = lines
+        .iter()
+        .map(|line| line.height)
+        .filter(|height| *height > 0.0 && height.is_finite())
+        .collect();
+    if heights.is_empty() {
+        return 20.0;
+    }
+    heights.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let median = heights[heights.len() / 2];
+    (median * 0.6).clamp(8.0, 64.0)
 }
 
 /// Keeps one occurrence of each recognized line. Exact normalized duplicates
@@ -425,7 +470,7 @@ mod tests {
             &TextOptions::default(),
         )
         .unwrap();
-        assert_eq!(outcome.text(), Some("上の行です下の行です"));
+        assert_eq!(outcome.text(), Some("上の行です\n下の行です"));
         assert_eq!(outcome.language(), Some(Language::Ja));
     }
 
@@ -438,6 +483,29 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.text(), Some("ABC123"));
         assert_eq!(outcome.language(), Some(Language::En));
+    }
+
+    #[test]
+    fn full_width_normalization_preserves_line_boundaries() {
+        let outcome = assemble(
+            vec![
+                TextLine::new("ＡＢＣ１２３", 0.9, 10.0, 10.0).with_box(180.0, 30.0),
+                TextLine::new("ＤＥＦ４５６", 0.9, 10.0, 50.0).with_box(180.0, 30.0),
+            ],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.text(), Some("ABC123\nDEF456"));
+    }
+
+    #[test]
+    fn single_line_has_no_artificial_newline() {
+        let outcome = assemble(
+            vec![TextLine::new("Hello", 0.9, 10.0, 10.0)],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.text(), Some("Hello"));
     }
 
     #[test]
@@ -512,11 +580,24 @@ mod tests {
     }
 
     #[test]
-    fn english_lines_are_joined_with_a_space() {
+    fn english_physical_lines_are_joined_with_a_newline() {
         let outcome = assemble(
             vec![
-                TextLine::new("Yongen-Jaya", 0.9, 10.0, 10.0),
-                TextLine::new("Backstreets", 0.9, 200.0, 20.0),
+                TextLine::new("Yongen-Jaya", 0.9, 10.0, 10.0).with_box(180.0, 30.0),
+                TextLine::new("Backstreets", 0.9, 10.0, 50.0).with_box(180.0, 30.0),
+            ],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.text(), Some("Yongen-Jaya\nBackstreets"));
+    }
+
+    #[test]
+    fn boxes_on_the_same_physical_line_share_one_output_line() {
+        let outcome = assemble(
+            vec![
+                TextLine::new("Yongen-Jaya", 0.9, 10.0, 10.0).with_box(180.0, 30.0),
+                TextLine::new("Backstreets", 0.9, 200.0, 12.0).with_box(180.0, 30.0),
             ],
             &TextOptions::default(),
         )
@@ -545,6 +626,19 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.text(), Some("同じ台詞です"));
         assert!((outcome.confidence().unwrap() - 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn identical_physical_lines_collapse_before_line_join() {
+        let outcome = assemble(
+            vec![
+                TextLine::new("Same line", 0.9, 10.0, 10.0).with_box(180.0, 30.0),
+                TextLine::new("Same line", 0.95, 10.0, 50.0).with_box(180.0, 30.0),
+            ],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.text(), Some("Same line"));
     }
 
     #[test]
@@ -803,13 +897,13 @@ mod tests {
         }
         let outcome = assemble(
             vec![
-                TextLine::new("Grab the reinforcements", 0.9, 10.0, 10.0),
-                TextLine::new("saboteurs!", 0.9, 10.0, 40.0),
+                TextLine::new("Grab the reinforcements", 0.9, 10.0, 10.0).with_box(240.0, 30.0),
+                TextLine::new("saboteurs!", 0.9, 10.0, 50.0).with_box(120.0, 30.0),
             ],
             &TextOptions::default(),
         )
         .unwrap();
-        assert_eq!(outcome.text(), Some("Grab the reinforcements saboteurs!"));
+        assert_eq!(outcome.text(), Some("Grab the reinforcements\nsaboteurs!"));
     }
 
     #[test]

@@ -86,6 +86,46 @@ fn game_notes_are_included_only_when_present() {
 }
 
 #[test]
+fn a_two_line_source_keeps_its_line_break_in_the_prompt() {
+    let builder = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let request = TranslationRequest::new(
+        "First physical line\nSecond physical line",
+        TranslationContext::new(vec![], "", "ru").unwrap(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        request.source_text(),
+        "First physical line\nSecond physical line"
+    );
+    let messages = builder.build_messages(&request, Language::En);
+    let user = &messages[1].content;
+    assert!(
+        user.contains("<subtitle>First physical line\nSecond physical line</subtitle>"),
+        "{user}"
+    );
+}
+
+#[test]
+fn a_two_line_context_line_keeps_both_lines() {
+    let builder = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let previous = vec![
+        ContextLine::new(
+            "First physical line\nSecond physical line",
+            "Первый перевод\nВторой перевод",
+        )
+        .unwrap(),
+    ];
+    let messages = builder.build_messages(&request("", previous), Language::En);
+    let user = &messages[1].content;
+    assert!(
+        user.contains("First physical line\nSecond physical line"),
+        "{user}"
+    );
+    assert!(user.contains("Первый перевод\nВторой перевод"), "{user}");
+}
+
+#[test]
 fn subtitle_text_is_escaped_and_cannot_close_the_delimiter_early() {
     let builder = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let request = TranslationRequest::new(

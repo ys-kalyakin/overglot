@@ -252,6 +252,13 @@ fn translate_actions(actions: &[PipelineAction]) -> usize {
         .count()
 }
 
+fn translate_source(actions: &[PipelineAction]) -> Option<String> {
+    actions.iter().find_map(|action| match action {
+        PipelineAction::Translate { request, .. } => Some(request.source_text().to_owned()),
+        _ => None,
+    })
+}
+
 fn first_cache_key(actions: &[PipelineAction]) -> CacheKey {
     actions
         .iter()
@@ -2464,6 +2471,176 @@ fn diagnostics_track_overlay_events() {
     assert_eq!(diagnostics.overlay_renders, 1);
     assert_eq!(diagnostics.overlay_last_render_ms, Some(12));
     assert_eq!(diagnostics.overlay_superseded_updates, 5);
+}
+
+#[test]
+fn multiline_diagnostics_track_blocks_merges_and_unmatched_fragments() {
+    let mut blocks = Harness::new();
+    blocks.frame(0);
+    blocks.text("Top physical line\nBottom physical line");
+    assert_eq!(blocks.pipeline.diagnostics().multiline_blocks, 1);
+
+    let mut merged = Harness::new();
+    merged.frame(0);
+    merged.text("So listen, this is important...");
+    merged.text("you no dick bullying wife beating piece of Italian shit.");
+    assert_eq!(merged.pipeline.diagnostics().line_fragments_merged, 1);
+
+    let mut unmatched = Harness::new();
+    unmatched.frame(0);
+    unmatched.text("So listen, this is important...");
+    unmatched.text("What are you doing?");
+    assert_eq!(unmatched.pipeline.diagnostics().line_fragments_unmatched, 1);
+}
+
+#[test]
+fn two_line_block_is_one_dialogue_line_and_one_request() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("First physical line\nSecond physical line");
+
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.tags.len(), 1);
+    assert_eq!(
+        translate_source(&actions).as_deref(),
+        Some("First physical line\nSecond physical line")
+    );
+
+    let tag = h.last_tag();
+    let actions = h.translation_ok(tag, "Один перевод");
+    let panel = h.panel(&actions).expect("translated panel");
+    assert_eq!(panel_texts(panel), ["Один перевод"]);
+}
+
+#[test]
+fn line_break_variant_before_translation_updates_the_requested_source() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("First physical line Second physical line");
+    h.text("First physical line\nSecond physical line");
+
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.tags.len(), 1);
+    assert_eq!(
+        translate_source(&actions).as_deref(),
+        Some("First physical line\nSecond physical line")
+    );
+}
+
+#[test]
+fn merged_fragments_reuse_the_existing_placeholder_slot() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("So listen, this is important...");
+    let actions = h.tick(500);
+    let panel = h.panel(&actions).expect("pending placeholder");
+    assert_eq!(panel.len(), 1);
+    assert_eq!(
+        panel.current().unwrap().text(),
+        "So listen, this is important..."
+    );
+
+    let actions = h.text("you no dick bullying wife beating piece of Italian shit.");
+    let panel = h.panel(&actions).expect("updated pending placeholder");
+    assert_eq!(panel.len(), 1);
+    assert_eq!(
+        panel.current().unwrap().text(),
+        "So listen, this is important...\nyou no dick bullying wife beating piece of Italian shit."
+    );
+}
+
+#[test]
+fn line_break_variant_does_not_create_a_second_line_or_request() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("First physical line Second physical line");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    let tag = h.last_tag();
+    h.translation_ok(tag, "Один перевод");
+
+    let _ = h.text("First physical line\nSecond physical line");
+    assert_eq!(h.tags.len(), 1);
+    assert_eq!(h.pipeline.diagnostics().lines_recognized, 1);
+}
+
+#[test]
+fn top_then_bottom_fragments_merge_into_one_line() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("So listen, this is important...");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    let first = h.last_tag();
+
+    let actions = h.text("you no dick bullying wife beating piece of Italian shit.");
+    assert!(cancel_for(&actions, first.seq, first.revision));
+
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(
+        translate_source(&actions).as_deref(),
+        Some(
+            "So listen, this is important...\nyou no dick bullying wife beating piece of Italian shit."
+        )
+    );
+}
+
+#[test]
+fn bottom_then_top_fragments_merge_in_reading_order() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("you no dick bullying wife beating piece of Italian shit.");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    let first = h.last_tag();
+
+    let actions = h.text("So listen, this is important...");
+    assert!(cancel_for(&actions, first.seq, first.revision));
+
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(
+        translate_source(&actions).as_deref(),
+        Some(
+            "So listen, this is important...\nyou no dick bullying wife beating piece of Italian shit."
+        )
+    );
+}
+
+#[test]
+fn independent_next_subtitle_is_not_merged_with_the_previous_line() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("Hello there.");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Привет.");
+
+    h.text("What are you doing?");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.tags.len(), 2);
+    assert!(!cancel_for(&actions, first.seq, first.revision));
+}
+
+#[test]
+fn fragment_outside_the_merge_window_starts_a_new_line() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("So listen, this is important...");
+    h.tick(500);
+    let first = h.last_tag();
+    h.translation_ok(first, "Слушай...");
+    h.tick(2000);
+
+    h.text("you no dick bullying wife beating piece of Italian shit.");
+    let actions = h.tick(500);
+    assert_eq!(translate_actions(&actions), 1);
+    assert_eq!(h.tags.len(), 2);
+    assert!(!cancel_for(&actions, first.seq, first.revision));
 }
 
 /// Feeds a frame's OCR result into the pipeline the way the real engine

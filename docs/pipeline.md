@@ -126,6 +126,25 @@ The line table and translation context are not changed by this display guard.
 It keeps the newest copy, so a brief OCR variant or two different source lines
 that translate to the same text cannot appear as two adjacent rows.
 
+## Multi-line subtitles
+
+A recognition that contains more than one physical line is one pipeline line,
+not several. OCR separates the physical lines with `\n`; the pipeline keeps
+that source for translation and display while identity and similarity checks
+run on a flattened copy where the line breaks become spaces. The line has one
+settle deadline, one revision sequence, one translation request, one cache key,
+one display slot, and one history row. The overlay renders the preserved line
+breaks inside that slot up to `overlay.slot_lines`.
+
+A two-line block can also arrive as two separate OCR passes. While the newest
+line is less than 1500 ms old, the pipeline merges a later pass when it is the
+missing physical line: a longer block that ends with the current source, or a
+lowercase/dash/ellipsis continuation of a sentence that is still open. The
+merge updates the source, bumps the revision, cancels only that line's obsolete
+request, and reuses its slot. A recognition that does not fit the current line
+stays a new subtitle candidate; the extra checks are in
+`multiline_blocks`, `line_fragments_merged`, and `line_fragments_unmatched`.
+
 ## Provisional lines
 
 A new line does not join the dialogue history immediately. It is provisional
@@ -317,7 +336,8 @@ not block others.
 - `lines_recognized`, `transient_lines_dropped`, `duplicate_lines_suppressed`,
   `short_text_ignored`, `truncated_variants_suppressed`,
   `filter_fragments_removed`, `filtered_text_ignored`, `lines_translated`,
-  `lines_displayed`;
+  `lines_displayed`, `multiline_blocks`, `line_fragments_merged`,
+  `line_fragments_unmatched`;
 - `display_queue_depth`, `display_wait_ms`, `display_drops`;
 - `translation_in_flight`, `translation_queued`, `requests_cancelled`;
 - `last_skip_reason` (`paused`, `unchanged`, `ocr-busy`, `provisional`,

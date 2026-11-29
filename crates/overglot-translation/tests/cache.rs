@@ -50,6 +50,29 @@ fn cache_hits_and_misses() {
 }
 
 #[test]
+fn cache_handles_a_two_line_source_key() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = TranslationCache::new(16);
+    let two_line = request(
+        "First physical line\nSecond physical line",
+        vec![],
+        "",
+        "ru",
+    );
+    let two_line_key = key(&two_line, &prompt);
+    assert!(cache.lookup(&two_line_key).is_none());
+    cache.store(two_line_key.clone(), "Первый\nВторой".into());
+    assert_eq!(cache.lookup(&two_line_key), Some("Первый\nВторой"));
+
+    let one_line = request("First physical line Second physical line", vec![], "", "ru");
+    assert_eq!(
+        two_line_key,
+        key(&one_line, &prompt),
+        "line-break variants share the normalized cache identity"
+    );
+}
+
+#[test]
 fn cache_key_round_trip_and_fingerprint() {
     let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let key = key(&request("こんにちは", vec![], "", "ru"), &prompt);

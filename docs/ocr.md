@@ -39,6 +39,20 @@ contains the same full subtitle twice is almost always a detector duplication;
 the rare cost is that a deliberate two-line layout repeating the same text loses
 one copy.
 
+### Reading-order assembly
+
+After duplicate suppression, `assemble` groups boxes that share a physical text
+line using their vertical position and detected box height. Boxes on one
+physical line are joined with a space for English and without a separator for
+Japanese; the normalized text of each physical line is then joined with a
+newline. A single-line subtitle therefore contains no artificial line break,
+while a two-line subtitle keeps both lines as separate lines of one subtitle
+block. NFKC normalization and whitespace collapse run per physical line, so a
+full-width variant is normalized without losing the line boundary.
+
+The English lexical check still runs on a flattened copy of the whole block;
+newline characters are not part of the checked text.
+
 ### Noise filtering
 
 After the confidence and `min_chars` checks, each line is checked for
@@ -67,8 +81,9 @@ control the user-facing thresholds.
 
 The per-line checks above cannot tell a real English word from a word-shaped
 texture hallucination (`IFONFSFNTINFI`, `AMRUL ANCE`, `LCOOG TAYI`). After the
-lines are joined into a block and normalized, English blocks therefore get one
-more conservative check; Japanese blocks are never lexically filtered.
+physical lines are normalized and flattened into one block, English blocks
+therefore get one more conservative check; Japanese blocks are never lexically
+filtered.
 
 The check splits the block into alphabetic tokens and scores it with three
 signals:

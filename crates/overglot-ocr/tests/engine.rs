@@ -26,7 +26,22 @@ fn fixtures_dir() -> PathBuf {
 
 fn normalize(text: &str) -> String {
     let nfkc: String = text.nfkc().collect();
-    nfkc.split_whitespace().collect::<Vec<_>>().join(" ")
+    let has_japanese = nfkc.chars().any(|character| {
+        matches!(
+            character,
+            '\u{3040}'..='\u{30FF}'
+                | '\u{3400}'..='\u{4DBF}'
+                | '\u{4E00}'..='\u{9FFF}'
+                | '\u{F900}'..='\u{FAFF}'
+        )
+    });
+    if has_japanese {
+        nfkc.chars()
+            .filter(|character| !character.is_whitespace())
+            .collect()
+    } else {
+        nfkc.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
 }
 
 fn similarity(a: &str, b: &str) -> f64 {
@@ -116,6 +131,38 @@ fn pp_ocr_v6_recognizes_the_fixtures_with_confidence() {
             }
         }
     }
+}
+
+#[test]
+fn two_line_fixture_preserves_a_physical_line_break() {
+    let manager = ModelManager::new(default_models_root(), ModelManifest::bundled().unwrap());
+    if manager.status() == ModelStatus::Missing {
+        eprintln!("PP-OCRv6 models are absent; skipping the two-line fixture check");
+        return;
+    }
+    let manifest: Manifest =
+        toml::from_str(&fs::read_to_string(fixtures_dir().join("manifest.toml")).unwrap()).unwrap();
+    let fixture = manifest
+        .fixtures
+        .iter()
+        .find(|fixture| fixture.id == "ja_p5r_morgana")
+        .expect("the two-line Japanese fixture is present");
+    let path = fixtures_dir().join(&fixture.image);
+    let image = image::open(&path).unwrap().to_rgba8();
+    let (width, height) = image.dimensions();
+    let frame = Frame::new(1, 1, width, height, image.into_raw()).unwrap();
+    let paths = manager.paths().expect("models are installed");
+    let engine = PpOcrV6Engine::new(&paths, PpOcrV6Config::default()).unwrap();
+    engine.warmup(width, height).unwrap();
+    let outcome = engine.recognize(&frame).unwrap();
+    let text = outcome
+        .text()
+        .unwrap_or_else(|| panic!("{}: no text", fixture.id));
+    assert!(
+        text.contains('\n'),
+        "{} must keep its physical line break, got {text:?}",
+        fixture.id
+    );
 }
 
 #[test]

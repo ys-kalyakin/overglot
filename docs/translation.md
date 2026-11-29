@@ -284,6 +284,12 @@ Instruction-capable engines receive two messages:
     shorter than `min_context_chars`;
   - the current line delimited as `<subtitle>…</subtitle>`.
 
+A subtitle that the game renders on two physical lines is one line for the
+pipeline and one request. Its source text keeps the line break, so the prompt
+may contain two lines inside `<subtitle>`; context entries may keep line breaks
+in the same way. The engines receive the same prompt structure as for a
+single-line subtitle.
+
 The subtitle content is HTML-escaped (`&`, `<`, `>`) so it cannot close the
 delimiter or inject a new prompt section. The system prompt and the delimiter
 are the untrusted-text boundary. Tests assert the boundary with a subtitle such
