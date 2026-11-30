@@ -828,6 +828,30 @@ impl SettingsApp {
     }
 
     fn ollama_engine_panel(&mut self, ui: &mut egui::Ui) {
+        if let Some(result) = self
+            .ollama_probe_events
+            .as_ref()
+            .map(|events| events.try_recv())
+        {
+            match result {
+                Ok(health) => {
+                    self.ollama_probe = Some(match health {
+                        crate::runtime::engines::EngineHealth::Reachable => Ok(()),
+                        crate::runtime::engines::EngineHealth::Unreachable(reason) => Err(reason),
+                        crate::runtime::engines::EngineHealth::Unknown => Ok(()),
+                    });
+                    self.ollama_probe_events = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ollama_probe = Some(Err("health check stopped".into()));
+                    self.ollama_probe_events = None;
+                }
+            }
+        }
         let ollama = self.draft.config().translation.ollama.clone();
         let mut host = ollama.host.clone();
         let mut model = ollama.model.clone();
@@ -927,18 +951,11 @@ impl SettingsApp {
         });
         if probe_now {
             let host = self.draft.config().translation.ollama.host.clone();
-            self.ollama_probe = Some(
-                match super::super::runtime::engines::probe_ollama_host(
-                    &host,
-                    std::time::Duration::from_millis(1500),
-                ) {
-                    super::super::runtime::engines::EngineHealth::Reachable => Ok(()),
-                    super::super::runtime::engines::EngineHealth::Unreachable(reason) => {
-                        Err(reason)
-                    }
-                    super::super::runtime::engines::EngineHealth::Unknown => Ok(()),
-                },
-            );
+            self.ollama_probe = None;
+            self.ollama_probe_events = Some(crate::runtime::engines::probe_ollama_async(
+                host,
+                std::time::Duration::from_millis(1500),
+            ));
         }
     }
 

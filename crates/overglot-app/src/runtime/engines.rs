@@ -4,7 +4,9 @@
 
 use std::{
     net::{TcpStream, ToSocketAddrs},
-    time::Duration,
+    sync::mpsc::{self, TryRecvError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use overglot_bergamot::BergamotModels;
@@ -66,6 +68,24 @@ pub fn probe_ollama_host(host: &str, timeout: Duration) -> EngineHealth {
     }
 }
 
+/// Runs one reachability check off the caller's thread. Used by UI actions
+/// that must not freeze while the connect timeout elapses.
+pub fn probe_ollama_async(host: String, timeout: Duration) -> mpsc::Receiver<EngineHealth> {
+    let (sender, receiver) = mpsc::channel();
+    let worker = sender.clone();
+    let spawned = thread::Builder::new()
+        .name("overglot-ollama-check".into())
+        .spawn(move || {
+            let _ = worker.send(probe_ollama_host(&host, timeout));
+        });
+    if let Err(error) = spawned {
+        let _ = sender.send(EngineHealth::Unreachable(format!(
+            "could not start health check: {error}"
+        )));
+    }
+    receiver
+}
+
 /// Resolves an `http(s)://host[:port]` address to the first socket address,
 /// defaulting the port to 11434 like the Ollama server does.
 fn socket_address(host: &str) -> Result<std::net::SocketAddr, String> {
@@ -114,10 +134,117 @@ pub(crate) fn bergamot_package_ids(
     packages
 }
 
+/// Caches Ollama reachability and probes it on a background thread so the
+/// runtime loop never waits for a TCP connect or name resolution.
+pub struct OllamaProbe {
+    interval: Duration,
+    last_host: Option<String>,
+    cached: Option<(String, EngineHealth)>,
+    receiver: Option<mpsc::Receiver<(String, EngineHealth)>>,
+    in_flight: Option<String>,
+    last_started: Option<Instant>,
+}
+
+impl Default for OllamaProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OllamaProbe {
+    pub fn new() -> Self {
+        Self {
+            interval: PROBE_INTERVAL,
+            last_host: None,
+            cached: None,
+            receiver: None,
+            in_flight: None,
+            last_started: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_interval(interval: Duration) -> Self {
+        Self {
+            interval,
+            ..Self::new()
+        }
+    }
+
+    /// Returns the cached state immediately and starts one background probe
+    /// when the cadence allows it. A changed host discards prior state.
+    pub fn state(&mut self, host: &str) -> EngineHealth {
+        if self.last_host.as_deref() != Some(host) {
+            self.last_host = Some(host.to_owned());
+            self.cached = None;
+            self.receiver = None;
+            self.in_flight = None;
+            self.last_started = None;
+        }
+        self.receive();
+        let due = self
+            .last_started
+            .is_none_or(|started| started.elapsed() >= self.interval);
+        if self.in_flight.is_none() && due {
+            self.start(host);
+        }
+        self.cached
+            .as_ref()
+            .filter(|(cached_host, _)| cached_host == host)
+            .map(|(_, health)| health.clone())
+            .unwrap_or(EngineHealth::Unknown)
+    }
+
+    fn receive(&mut self) {
+        let result = self.receiver.as_ref().map(mpsc::Receiver::try_recv);
+        match result {
+            Some(Ok((host, health))) => {
+                if self.in_flight.as_deref() == Some(host.as_str()) {
+                    self.cached = Some((host, health));
+                    self.in_flight = None;
+                    self.receiver = None;
+                }
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+            Some(Err(TryRecvError::Disconnected)) => {
+                if let Some(host) = self.in_flight.take() {
+                    self.cached = Some((
+                        host,
+                        EngineHealth::Unreachable("health check stopped".into()),
+                    ));
+                }
+                self.receiver = None;
+            }
+        }
+    }
+
+    fn start(&mut self, host: &str) {
+        let (sender, receiver) = mpsc::channel();
+        self.receiver = Some(receiver);
+        self.in_flight = Some(host.to_owned());
+        self.last_started = Some(Instant::now());
+        let target = host.to_owned();
+        let spawned = thread::Builder::new()
+            .name("overglot-ollama-probe".into())
+            .spawn(move || {
+                let health = probe_ollama_host(&target, Duration::from_secs(1));
+                let _ = sender.send((target, health));
+            });
+        if let Err(error) = spawned {
+            self.receiver = None;
+            self.in_flight = None;
+            self.cached = Some((
+                host.to_owned(),
+                EngineHealth::Unreachable(format!("could not start health check: {error}")),
+            ));
+        }
+    }
+}
+
 /// Builds the local-engine state for the configured chain.
 pub fn local_engine_state(
     engines: &[EngineKind],
-    ollama_host: &str,
+    ollama: Option<EngineHealth>,
     bergamot_models: &BergamotModels,
     target_language: &str,
 ) -> LocalEngineState {
@@ -125,7 +252,7 @@ pub fn local_engine_state(
     for kind in engines {
         match kind {
             EngineKind::Ollama => {
-                state.ollama = Some(EngineHealth::Unknown);
+                state.ollama = Some(ollama.clone().unwrap_or(EngineHealth::Unknown));
             }
             EngineKind::Bergamot => {
                 for source in ["ja", "en"] {
@@ -163,9 +290,6 @@ pub fn local_engine_state(
             _ => {}
         }
     }
-    if let Some(health) = &mut state.ollama {
-        *health = probe_ollama_host(ollama_host, Duration::from_secs(1));
-    }
     state
 }
 
@@ -173,6 +297,71 @@ pub fn local_engine_state(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn the_probe_returns_immediately_and_reports_the_result_later() {
+        let mut probe = OllamaProbe::with_interval(Duration::from_millis(0));
+        let started = Instant::now();
+        assert_eq!(
+            probe.state("http://127.0.0.1:1"),
+            EngineHealth::Unknown,
+            "the first call only schedules the probe"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the runtime must not wait for the TCP connect"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if matches!(
+                probe.state("http://127.0.0.1:1"),
+                EngineHealth::Unreachable(_)
+            ) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the background probe did not report a result"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn changing_the_host_discards_the_previous_health() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reachable = format!("http://127.0.0.1:{port}");
+        let unreachable = "http://127.0.0.1:1";
+        let mut probe = OllamaProbe::with_interval(Duration::from_millis(0));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if probe.state(&reachable) == EngineHealth::Reachable {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the probe never became reachable"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            probe.state(unreachable),
+            EngineHealth::Unknown,
+            "a host change must not expose the old host's reachable state"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if matches!(probe.state(unreachable), EngineHealth::Unreachable(_)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the new host was never probed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn a_listening_socket_is_reachable() {
@@ -249,7 +438,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let models = test_models(dir.path(), &["ja-en", "en-ru"]);
         install_test_package(&models, "ja-en");
-        let state = local_engine_state(&[EngineKind::Bergamot], "", &models, "ru");
+        let state = local_engine_state(&[EngineKind::Bergamot], None, &models, "ru");
         assert_eq!(
             state.bergamot_plans,
             vec![
@@ -270,7 +459,7 @@ mod tests {
         );
 
         install_test_package(&models, "en-ru");
-        let state = local_engine_state(&[EngineKind::Bergamot], "", &models, "ru");
+        let state = local_engine_state(&[EngineKind::Bergamot], None, &models, "ru");
         assert_eq!(state.bergamot_plans.len(), 2);
         assert!(state.bergamot_plans.iter().all(|plan| plan.ready));
     }
@@ -279,7 +468,7 @@ mod tests {
     fn a_target_without_a_plan_reports_no_bergamot_state() {
         let dir = tempfile::tempdir().unwrap();
         let models = test_models(dir.path(), &["ja-en", "en-ru"]);
-        let state = local_engine_state(&[EngineKind::Bergamot], "", &models, "de");
+        let state = local_engine_state(&[EngineKind::Bergamot], None, &models, "de");
         assert!(state.bergamot_plans.is_empty());
     }
 

@@ -256,20 +256,16 @@ The overlay SHALL keep the newest line in the current slot and older lines in pr
 - **WHEN** the current translation needs more lines than `slot_lines`
 - **THEN** the current slot grows while previous slots remain capped
 
-### Requirement: Adjacent duplicate translation suppression
-The overlay SHALL NOT display two adjacent populated slots with identical normalized rendered text. When adjacent ready rows normalize to the same text, only the newest row SHALL be shown and the panel height SHALL reflect the remaining rows. Pending placeholders that are intentionally identical, such as dots, SHALL keep their reserved slots and SHALL NOT be collapsed by this rule.
+### Requirement: Identical adjacent translations from distinct lines
+The overlay SHALL render every populated slot supplied in panel content, including adjacent slots whose normalized text is identical. It SHALL NOT merge or hide a populated slot solely because its text matches an adjacent slot. Pending placeholders SHALL keep their reserved slots.
 
-#### Scenario: Identical adjacent translations
-- **WHEN** two adjacent history rows would render the same translated text after normalization
-- **THEN** only the newest row is displayed and the older row is omitted
+#### Scenario: Distinct lines share translated text
+- **WHEN** panel content contains two adjacent populated slots with identical normalized text for distinct dialogue lines
+- **THEN** the overlay displays both rows in recognition order
 
-#### Scenario: Different adjacent translations
-- **WHEN** two adjacent history rows render different translated text
-- **THEN** both rows are displayed in recognition order
-
-#### Scenario: Pending placeholders
+#### Scenario: Identical placeholders stay reserved
 - **WHEN** two adjacent pending rows both show the dots placeholder
-- **THEN** both slots remain reserved and visible until their translations arrive
+- **THEN** both reserved slots remain displayed
 
 ### Requirement: Configurable overlay font family
 

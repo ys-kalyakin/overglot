@@ -262,6 +262,17 @@ Translation requests SHALL time out within a configurable deadline, defaulting t
 - **WHEN** a line falls through several engines of the fallback chain
 - **THEN** all attempts for that line share the overall per-line deadline and the chain cannot extend the visible stall beyond it
 
+### Requirement: Configured streaming deadline
+For streamed translation requests, the time to first content and the idle time between content chunks SHALL use the configured translation timeout. The system SHALL NOT shorten either bound to a fixed value below the configured timeout, and a stream exceeding the configured bound SHALL be abandoned as a timeout.
+
+#### Scenario: Slow first chunk within the configured timeout
+- **WHEN** the configured timeout is longer than two seconds and the first stream chunk arrives after two seconds but before the configured deadline
+- **THEN** the request continues and its translation is not failed for timeout
+
+#### Scenario: Stream stalls beyond the configured timeout
+- **WHEN** a streamed response delivers no content for longer than the configured timeout
+- **THEN** the request is abandoned and the timeout failure is reported
+
 ### Requirement: Translation engine fallback chain
 The system SHALL support an ordered chain of enabled engines: the first enabled engine is the primary and each following enabled engine is a fallback. When a line fails on one engine, the same recognized line SHALL be retried against the next enabled engine in order. Fallback SHALL be per request: a later line starts from the primary again. The system SHALL NOT switch over permanently or reorder the chain on its own. With one enabled engine the chain has a single step.
 
@@ -280,6 +291,21 @@ The system SHALL support an ordered chain of enabled engines: the first enabled 
 #### Scenario: Unsupported pair falls through
 - **WHEN** the active engine cannot translate the configured language pair
 - **THEN** the next engine in the chain is tried, or an actionable unsupported-pair error is reported when no fallback follows
+
+### Requirement: Fallback cache lookup
+When multiple engines are configured, a cache lookup SHALL consult every engine identity in chain order before an engine request is made. A hit under a fallback engine identity SHALL be served immediately without contacting the primary engine, and uncached lines SHALL still start with the primary engine.
+
+#### Scenario: Fallback result is reused
+- **WHEN** an identical line is recognized after a fallback engine previously served and cached it under the same context
+- **THEN** the fallback cache entry is served and no engine request is made
+
+#### Scenario: Uncached line starts at the primary
+- **WHEN** no configured engine identity has a cache entry for the line
+- **THEN** the translation chain starts with the primary engine
+
+#### Scenario: Chain order chooses among multiple hits
+- **WHEN** entries exist under more than one configured engine identity
+- **THEN** the earliest engine in chain order serves the translation
 
 ### Requirement: Plain-text engine behavior
 The `bergamot`, `google`, and `deepl` engines SHALL translate the recognized text as-is. Their requests SHALL contain only the source text and the language pair and SHALL NOT contain context lines, game notes, style instructions, or image data. Streaming SHALL NOT apply to them; their results are delivered as final text.
@@ -359,6 +385,17 @@ The system SHALL expose diagnostics for engines: which engine served each line, 
 #### Scenario: Local engine state is visible
 - **WHEN** the Ollama server stops answering
 - **THEN** diagnostics show the server as unreachable
+
+### Requirement: Non-blocking local engine health checks
+Local-engine reachability checks SHALL NOT block the runtime loop. The system SHALL perform checks at the configured cadence, SHALL advance the cadence timestamp on every check even when no pipeline is active, and SHALL expose cached or asynchronously obtained health state in status.
+
+#### Scenario: Unreachable Ollama without a pipeline
+- **WHEN** the configured Ollama host is unreachable and no pipeline is active
+- **THEN** the runtime loop keeps processing commands instead of blocking on a connection attempt
+
+#### Scenario: Checks stay on cadence
+- **WHEN** local-engine status is refreshed repeatedly
+- **THEN** checks occur no more often than the configured cadence and the exposed state eventually reports the host as unreachable
 
 ### Requirement: Untrusted subtitle text
 The system SHALL treat recognized subtitle text as untrusted data, delimit it in the request, and ensure that instructions contained in the subtitle are translated as text rather than executed.

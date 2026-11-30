@@ -361,6 +361,42 @@ impl TranslationCache {
     /// Lookup with an explicit recency timestamp. The timestamp is persisted
     /// with the entry so eviction order survives a reload.
     pub fn lookup_at(&mut self, key: &CacheKey, last_used_ms: u64) -> Option<&str> {
+        if self.lookup_exact_at(key, last_used_ms).is_some() {
+            return self.hot.peek(key);
+        }
+        self.fuzzy_lookup_at(key, last_used_ms)
+    }
+
+    /// Looks up the first configured engine identity with an exact hit, then
+    /// the first with a similarity hit. Exact hits always beat similarity
+    /// hits, even when the exact entry belongs to a later engine.
+    pub fn lookup_chain(&mut self, keys: &[CacheKey]) -> Option<(usize, String)> {
+        self.lookup_chain_at(keys, epoch_ms())
+    }
+
+    /// Chain lookup with an explicit recency timestamp for deterministic tests.
+    pub fn lookup_chain_at(
+        &mut self,
+        keys: &[CacheKey],
+        last_used_ms: u64,
+    ) -> Option<(usize, String)> {
+        for (index, key) in keys.iter().enumerate() {
+            if self.lookup_exact_at(key, last_used_ms).is_some() {
+                return self
+                    .hot
+                    .peek(key)
+                    .map(|translation| (index, translation.to_owned()));
+            }
+        }
+        for (index, key) in keys.iter().enumerate() {
+            if let Some(translation) = self.fuzzy_lookup_at(key, last_used_ms) {
+                return Some((index, translation.to_owned()));
+            }
+        }
+        None
+    }
+
+    fn lookup_exact_at(&mut self, key: &CacheKey, last_used_ms: u64) -> Option<&str> {
         if self.hot.peek(key).is_some() {
             return self.hot.get(key);
         }
@@ -373,7 +409,7 @@ impl TranslationCache {
             let _ = self.hot.insert(Arc::new(key.clone()), translation);
             return self.hot.peek(key);
         }
-        self.fuzzy_lookup_at(key, last_used_ms)
+        None
     }
 
     /// The similarity fallback for an exact miss: scan the context's entries,

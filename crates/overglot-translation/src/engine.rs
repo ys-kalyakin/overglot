@@ -220,16 +220,22 @@ impl TranslationEngine {
         let started = Instant::now();
         let mut last_error = TranslationError::Provider("no translation engine is enabled".into());
 
+        if let Some((index, cached)) = self
+            .cache
+            .lookup_chain(keys)
+            .map(|(index, text)| (index, text.to_owned()))
+            && let Some(key) = keys.get(index)
+        {
+            return Ok(TranslationOutcome::Cached {
+                text: cached,
+                engine: key.engine,
+            });
+        }
+
         for (index, engine) in self.engines.iter().enumerate() {
             let Some(key) = keys.get(index) else {
                 break;
             };
-            if let Some(cached) = self.cache.lookup(key) {
-                return Ok(TranslationOutcome::Cached {
-                    text: cached.to_owned(),
-                    engine: key.engine,
-                });
-            }
             let remaining = remaining_from(self.deadline, started);
             if remaining == Some(Duration::ZERO) {
                 last_error = TranslationError::Timeout;

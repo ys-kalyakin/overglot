@@ -252,6 +252,20 @@ fn capacity_evicts_the_oldest_entry() {
     assert_eq!(cache.lookup(&third), Some("3"));
 }
 
+fn engine_key(
+    text: &str,
+    engine: EngineKind,
+    provider: &str,
+    model: &str,
+    prompt: &PromptBuilder,
+) -> CacheKey {
+    let mut key = key(&request(text, vec![], "", "ru"), prompt);
+    key.engine = engine;
+    key.provider = provider.into();
+    key.model = model.into();
+    key
+}
+
 const BASE_LINE: &str = "今日はとても良い天気なので公園で弁当を食べることにしました";
 const NEAR_LINE: &str = "今日はとても良い天気なので公園で巾当を食べることにしました";
 const UNRELATED_LINE: &str = "駅の馬はみな疲れてしまって進めなかったので歩いて帰りました";
@@ -291,6 +305,115 @@ fn exact_hits_win_and_do_not_touch_the_similarity_counters() {
     assert_eq!(cache.fuzzy_hits(), 0);
     assert_eq!(cache.fuzzy_misses(), 0);
     assert_eq!(cache.last_fuzzy_similarity(), None);
+}
+
+#[test]
+fn chain_lookup_reuses_a_fallback_entry() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = TranslationCache::new(16);
+    let primary = engine_key(
+        BASE_LINE,
+        EngineKind::OpenAi,
+        "deepseek",
+        "deepseek-flash",
+        &prompt,
+    );
+    let fallback = engine_key(
+        BASE_LINE,
+        EngineKind::Ollama,
+        "ollama:http://127.0.0.1:11434",
+        "qwen",
+        &prompt,
+    );
+    cache.store(fallback.clone(), "Привет".into());
+
+    let hit = cache
+        .lookup_chain(&[primary, fallback])
+        .map(|(index, text)| (index, text.to_owned()));
+    assert_eq!(hit, Some((1, "Привет".into())));
+}
+
+#[test]
+fn chain_lookup_prefers_the_earliest_exact_engine() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = TranslationCache::new(16);
+    let primary = engine_key(
+        BASE_LINE,
+        EngineKind::OpenAi,
+        "deepseek",
+        "deepseek-flash",
+        &prompt,
+    );
+    let fallback = engine_key(
+        BASE_LINE,
+        EngineKind::Ollama,
+        "ollama:http://127.0.0.1:11434",
+        "qwen",
+        &prompt,
+    );
+    cache.store(primary.clone(), "Первый".into());
+    cache.store(fallback.clone(), "Второй".into());
+
+    let hit = cache
+        .lookup_chain(&[primary, fallback])
+        .map(|(index, text)| (index, text.to_owned()));
+    assert_eq!(hit, Some((0, "Первый".into())));
+}
+
+#[test]
+fn chain_lookup_keeps_exact_hits_ahead_of_similarity_hits() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = fuzzy_cache(16);
+    let primary = engine_key(
+        BASE_LINE,
+        EngineKind::OpenAi,
+        "deepseek",
+        "deepseek-flash",
+        &prompt,
+    );
+    let fallback = engine_key(
+        BASE_LINE,
+        EngineKind::Ollama,
+        "ollama:http://127.0.0.1:11434",
+        "qwen",
+        &prompt,
+    );
+    let primary_near = engine_key(
+        NEAR_LINE,
+        EngineKind::OpenAi,
+        "deepseek",
+        "deepseek-flash",
+        &prompt,
+    );
+    cache.store(primary_near, "Похожий".into());
+    cache.store(fallback.clone(), "Точный".into());
+
+    let hit = cache
+        .lookup_chain(&[primary, fallback])
+        .map(|(index, text)| (index, text.to_owned()));
+    assert_eq!(hit, Some((1, "Точный".into())));
+}
+
+#[test]
+fn chain_lookup_reports_a_full_miss() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = TranslationCache::new(16);
+    let primary = engine_key(
+        BASE_LINE,
+        EngineKind::OpenAi,
+        "deepseek",
+        "deepseek-flash",
+        &prompt,
+    );
+    let fallback = engine_key(
+        BASE_LINE,
+        EngineKind::Ollama,
+        "ollama:http://127.0.0.1:11434",
+        "qwen",
+        &prompt,
+    );
+
+    assert!(cache.lookup_chain(&[primary, fallback]).is_none());
 }
 
 #[test]

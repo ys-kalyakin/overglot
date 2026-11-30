@@ -473,6 +473,8 @@ struct SettingsApp {
     translation_panel: EngineKind,
     /// The last Ollama reachability result from the manual probe.
     ollama_probe: Option<Result<(), String>>,
+    /// Receiver for a manual probe that is running off the UI thread.
+    ollama_probe_events: Option<Receiver<crate::runtime::engines::EngineHealth>>,
     /// The language pair whose bergamot package the management section acts
     /// on, in `source-target` form.
     bergamot_pair: String,
@@ -552,6 +554,7 @@ impl SettingsApp {
             target_language_custom: false,
             translation_panel: EngineKind::OpenAi,
             ollama_probe: None,
+            ollama_probe_events: None,
             bergamot_pair: String::new(),
             bergamot: BergamotUi::new(),
             bergamot_models: Arc::new(BergamotModels::with_default_registry(

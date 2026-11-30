@@ -127,10 +127,12 @@ pub struct Runtime {
     models_ready: bool,
     /// Reachability of local engines, refreshed on the publish cadence.
     local_engines: engines::LocalEngineState,
+    ollama_probe: engines::OllamaProbe,
     status: TrayStatus,
     last_tray_status: Option<TrayStatus>,
     started_at: Instant,
     last_setup_check: Instant,
+    last_local_refresh: Instant,
     last_diagnostics_log: Instant,
     quit: bool,
     control_shutdown: Arc<AtomicBool>,
@@ -242,10 +244,12 @@ impl Runtime {
             pipeline_active: false,
             models_ready,
             local_engines: engines::LocalEngineState::default(),
+            ollama_probe: engines::OllamaProbe::new(),
             status: TrayStatus::Idle,
             last_tray_status: None,
             started_at: Instant::now(),
             last_setup_check: Instant::now(),
+            last_local_refresh: Instant::now() - engines::PROBE_INTERVAL,
             last_diagnostics_log: Instant::now(),
             quit: false,
             control_shutdown: Arc::new(AtomicBool::new(false)),
@@ -611,9 +615,14 @@ impl Runtime {
     /// Rebuilds the local-engine reachability state from the active chain.
     fn refresh_local_engines(&mut self) {
         let config = self.controller.config();
+        let ollama = config
+            .translation
+            .engines
+            .contains(&overglot_core::EngineKind::Ollama)
+            .then(|| self.ollama_probe.state(&config.translation.ollama.host));
         self.local_engines = engines::local_engine_state(
             &config.translation.engines,
-            &config.translation.ollama.host,
+            ollama,
             &self.bergamot_models,
             config.general.target_language.trim(),
         );
@@ -783,7 +792,8 @@ impl Runtime {
     }
 
     fn publish_status(&mut self) {
-        if self.last_diagnostics_log.elapsed() >= Duration::from_secs(2) {
+        if self.last_local_refresh.elapsed() >= engines::PROBE_INTERVAL {
+            self.last_local_refresh = Instant::now();
             self.refresh_local_engines();
             let local = &self.local_engines;
             if local.ollama.is_some() || !local.bergamot_plans.is_empty() {
@@ -813,7 +823,6 @@ impl Runtime {
                 short = diagnostics.short_text_ignored,
                 non_dialogue = diagnostics.non_dialogue_ignored,
                 duplicates = diagnostics.duplicate_lines_suppressed,
-                duplicate_outputs_suppressed = diagnostics.duplicate_outputs_suppressed,
                 transient = diagnostics.transient_lines_dropped,
                 truncated = diagnostics.truncated_variants_suppressed,
                 phrase = diagnostics.phrase_variants_suppressed,
@@ -1424,6 +1433,50 @@ mod tests {
             })
             .unwrap();
         assert!(runtime.setup_facts().credential_present);
+    }
+
+    #[test]
+    fn local_engine_probe_never_blocks_without_a_pipeline() {
+        use crate::runtime::engines::{EngineHealth, PROBE_INTERVAL};
+
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.pipeline = None;
+        runtime.pipeline_active = false;
+        runtime.ollama_probe =
+            crate::runtime::engines::OllamaProbe::with_interval(std::time::Duration::ZERO);
+        runtime
+            .controller
+            .update(|config| {
+                config.translation.engines = vec![overglot_core::EngineKind::Ollama];
+                config.translation.ollama.model = "qwen".into();
+                config.translation.ollama.host = "http://127.0.0.1:1".into();
+            })
+            .unwrap();
+        runtime.last_local_refresh = std::time::Instant::now() - PROBE_INTERVAL;
+
+        let started = std::time::Instant::now();
+        runtime.publish_status();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "the runtime loop waited for the Ollama probe"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            runtime.publish_status();
+            if matches!(
+                runtime.local_engines.ollama,
+                Some(EngineHealth::Unreachable(_))
+            ) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background probe never reported the unreachable host"
+            );
+            runtime.last_local_refresh = std::time::Instant::now() - PROBE_INTERVAL;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

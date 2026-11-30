@@ -1,4 +1,6 @@
 use std::{
+    io::{Read, Write},
+    net::TcpListener,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -41,6 +43,52 @@ fn messages() -> Vec<ChatMessage> {
         ChatMessage::system("Translate to Russian. Output only the translation."),
         ChatMessage::user("Hello"),
     ]
+}
+
+/// Serves one SSE response whose headers arrive immediately and whose body
+/// arrives after `delay`, so the stream's first-content wait is observable.
+fn delayed_stream_server(delay: Duration) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = [0u8; 4096];
+        let _ = stream.read(&mut request);
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        std::thread::sleep(delay);
+        stream.write_all(body.as_bytes()).unwrap();
+    });
+    (format!("http://{address}"), handle)
+}
+
+fn stream_client(base_url: String, timeout: Duration) -> OpenAiClient {
+    OpenAiClient::new(
+        OpenAiClientConfig {
+            base_url,
+            model: "deepseek-flash".to_owned(),
+            timeout,
+            max_retries: 0,
+            retry_backoff: Duration::from_millis(1),
+            stream: true,
+            preset: OpenAiPreset::Generic,
+            extra_body: None,
+        },
+        None,
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -203,6 +251,29 @@ async fn streaming_delivers_ordered_deltas_and_the_final_text() {
     let requests = server.received_requests().await.unwrap();
     let request = String::from_utf8(requests[0].body.clone()).unwrap();
     assert!(request.contains("\"stream\":true"), "{request}");
+}
+
+#[tokio::test]
+async fn a_first_stream_chunk_after_two_seconds_is_not_timed_out() {
+    let (base_url, server) = delayed_stream_server(Duration::from_millis(2200));
+    let client = stream_client(base_url, Duration::from_secs(4));
+    let completion = client.chat_stream(messages(), &|_: &str| {}).await.unwrap();
+    assert_eq!(completion.text, "Привет");
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_stream_stall_beyond_the_configured_timeout_fails() {
+    let (base_url, server) = delayed_stream_server(Duration::from_millis(500));
+    let client = stream_client(base_url, Duration::from_millis(300));
+    assert_eq!(
+        client
+            .chat_stream(messages(), &|_: &str| {})
+            .await
+            .unwrap_err(),
+        TranslationError::Timeout
+    );
+    server.join().unwrap();
 }
 
 #[tokio::test]

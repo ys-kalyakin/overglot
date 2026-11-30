@@ -4,7 +4,6 @@
 
 use std::ops::Range;
 
-use overglot_core::{PanelEntry, PlaceholderMode};
 use regex::Regex;
 
 use super::state::Line;
@@ -136,32 +135,6 @@ pub(super) fn is_growth(previous: &str, current: &str) -> bool {
     // OCR noise may replace a character in the prefix of a growing line, so
     // half of the previous line is enough to recognize growth.
     common * 2 >= previous_chars.len()
-}
-
-pub(super) fn collapse_adjacent_duplicate_entries(
-    entries: Vec<PanelEntry>,
-    placeholder: PlaceholderMode,
-) -> Vec<PanelEntry> {
-    let mut kept = Vec::with_capacity(entries.len());
-    let mut previous: Option<String> = None;
-    for entry in entries.into_iter().rev() {
-        let meaningful = if entry.is_placeholder() {
-            (placeholder == PlaceholderMode::Source).then(|| rendered_text_key(entry.text()))
-        } else {
-            Some(rendered_text_key(entry.text()))
-        };
-        if let Some(text) = meaningful {
-            if previous.as_deref() == Some(text.as_str()) {
-                continue;
-            }
-            previous = Some(text);
-        } else {
-            previous = None;
-        }
-        kept.push(entry);
-    }
-    kept.reverse();
-    kept
 }
 
 /// The alphanumeric core of a subtitle: punctuation, separators, and word
@@ -390,11 +363,11 @@ pub(super) fn rendered_text_key(text: &str) -> String {
 }
 
 /// Drops rendered physical lines whose whitespace-insensitive identity matches
-/// the previous line or an adjacent duplicate inside the same text. The kept
-/// lines preserve their original spacing and punctuation. Returns `None` when
-/// no line remains.
-pub(super) fn filter_rendered_lines(text: &str, previous: Option<&str>) -> Option<String> {
-    let mut previous = previous.map(identity_key);
+/// the immediately preceding kept line inside the same text. The kept lines
+/// preserve their original spacing and punctuation. Returns `None` when no
+/// line remains.
+pub(super) fn filter_rendered_lines(text: &str) -> Option<String> {
+    let mut previous: Option<String> = None;
     let mut kept = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -518,17 +491,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identical_source_placeholders_collapse_to_the_newest() {
-        let entries = vec![
-            PanelEntry::pending("Одинаковая строка"),
-            PanelEntry::pending("Одинаковая  строка"),
-        ];
-        let collapsed = collapse_adjacent_duplicate_entries(entries, PlaceholderMode::Source);
-        assert_eq!(collapsed.len(), 1);
-        assert_eq!(collapsed[0].text(), "Одинаковая  строка");
-    }
-
-    #[test]
     fn whitespace_only_variants_share_one_phrase_identity() {
         assert!(
             phrase_identity(
@@ -623,24 +585,6 @@ mod tests {
     fn phrase_identity_requires_sentence_punctuation_for_a_suffix() {
         assert!(phrase_identity("Open the door", "Open the door HUD").is_none());
         assert!(phrase_identity("Open the door!", "Open the door! HUD").is_some());
-    }
-
-    #[test]
-    fn dots_placeholders_keep_their_reserved_rows() {
-        let entries = vec![PanelEntry::pending("Первая"), PanelEntry::pending("Вторая")];
-        let collapsed = collapse_adjacent_duplicate_entries(entries, PlaceholderMode::Dots);
-        assert_eq!(collapsed.len(), 2);
-    }
-
-    #[test]
-    fn non_placeholder_duplicates_collapse_regardless_of_placeholder_mode() {
-        let entries = vec![
-            PanelEntry::previous("Одинаково"),
-            PanelEntry::current("Одинаково"),
-        ];
-        let collapsed = collapse_adjacent_duplicate_entries(entries, PlaceholderMode::Dots);
-        assert_eq!(collapsed.len(), 1);
-        assert_eq!(collapsed[0].kind(), overglot_core::PanelEntryKind::Current);
     }
 
     #[test]
@@ -743,27 +687,24 @@ mod tests {
     #[test]
     fn filter_rendered_lines_collapses_adjacent_duplicates() {
         assert_eq!(
-            filter_rendered_lines("Одинаковая строка\nОдинаковая строка", None),
+            filter_rendered_lines("Одинаковая строка\nОдинаковая строка"),
             Some("Одинаковая строка".to_owned())
         );
     }
 
     #[test]
-    fn filter_rendered_lines_drops_the_previous_displayed_line() {
+    fn filter_rendered_lines_keeps_the_whole_line() {
         assert_eq!(
-            filter_rendered_lines("Одинаковая строка\nНовая строка", Some("Одинаковая строка")),
-            Some("Новая строка".to_owned())
-        );
-        assert_eq!(
-            filter_rendered_lines("Одинаковая строка", Some("Одинаковая строка")),
-            None
+            filter_rendered_lines("Одинаковая строка"),
+            Some("Одинаковая строка".to_owned()),
+            "a line is not dropped just because another translation had the same text"
         );
     }
 
     #[test]
     fn filter_rendered_lines_keeps_distinct_lines() {
         assert_eq!(
-            filter_rendered_lines("Первая строка\nВторая строка", None),
+            filter_rendered_lines("Первая строка\nВторая строка"),
             Some("Первая строка\nВторая строка".to_owned())
         );
     }
@@ -771,11 +712,7 @@ mod tests {
     #[test]
     fn filter_rendered_lines_ignores_whitespace_in_line_identity() {
         assert_eq!(
-            filter_rendered_lines("- Нет, нет...", Some("-Нет, нет...")),
-            None
-        );
-        assert_eq!(
-            filter_rendered_lines("- Нет, нет...\n-Нет, нет...", None),
+            filter_rendered_lines("- Нет, нет...\n-Нет, нет..."),
             Some("- Нет, нет...".to_owned())
         );
     }

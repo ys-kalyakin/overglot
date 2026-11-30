@@ -213,8 +213,8 @@ impl OpenAiClient {
             .await?;
 
         let mut stream = response.bytes_stream();
-        let first_timeout = self.timeout.min(Duration::from_secs(2));
-        let idle_timeout = self.timeout.min(Duration::from_secs(2));
+        let first_timeout = self.timeout;
+        let idle_timeout = self.timeout;
         let mut buffer = String::new();
         let mut content = String::new();
         let mut first = true;
