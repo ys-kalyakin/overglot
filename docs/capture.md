@@ -105,14 +105,34 @@ be read from each `Start` response; never persist the old geometry.
 
 ## Region selection and persistence
 
-The user selects a rectangle directly on the live game monitor with the
-fullscreen picker. The picker dims the output, leaves the draft clear, and
-stores the rectangle in the config as `[region] x/y/w/h` normalized to `0..=1`,
-so it survives restarts, resolution changes, and scale changes. Minimum size is
-32x16 px in the capture stream when capture is active, otherwise 32x16 physical
-output pixels; smaller or out-of-bounds rectangles are rejected with an
-explanation and the previous region is kept. Selecting a region does not
-require capture permission or a portal session.
+The user selects a base rectangle and optional edge-attached cutouts directly
+on the live game monitor with the fullscreen picker. The base is stored in the
+config as `[region] x/y/w/h` normalized to `0..=1`, and cutouts are stored as
+optional `[[region.cutouts]]` entries with the same normalized coordinates.
+Both survive restarts, resolution changes, and scale changes.
+
+A cutout must lie inside the base rectangle, share a non-zero-length segment
+with at least one base edge, and leave some of the base unmasked. Corner cutouts
+are allowed. Overlapping cutouts are accepted and mask as the union of their
+areas; a new cutout that fully contains an existing one replaces it. The picker
+clips a Shift+drag to the base and rejects invalid cutouts with an explanation. The base minimum is 32x16 px in the capture stream when capture is
+active, otherwise 32x16 physical output pixels; smaller or out-of-bounds
+rectangles are rejected with an explanation and the previous region is kept.
+Selecting a region does not require capture permission or a portal session.
+
+```toml
+[region]
+x = 0.20
+y = 0.20
+w = 0.60
+h = 0.40
+
+[[region.cutouts]]
+x = 0.20
+y = 0.20
+w = 0.20
+h = 0.10
+```
 
 `[capture] output` pins the game monitor by connector name. It selects the
 picker's target output and resolves same-sized outputs during calibration. When
@@ -130,11 +150,16 @@ opens the system dialog for the new monitor.
 
 The same fractions are applied to:
 
-- the capture buffer, for cropping (`crop_region`);
-- the logical output geometry, for overlay placement (`logical_rect`).
+- the capture buffer, for cropping (`crop_region`); every cutout is mapped to
+  pixels and filled with transparent black before OCR, while the cropped frame
+  keeps the base rectangle's dimensions;
+- the logical output geometry, for overlay placement (`logical_rect`); cutouts
+  do not move the overlay, which uses the base rectangle as a conservative
+  bounding box.
 
 This is why the overlay stays adjacent to the captured content even when the
-buffer and logical sizes differ.
+buffer and logical sizes differ. Masked pixels also stop contributing to change
+detection, so a fixed HUD element inside a cutout cannot keep a frame active.
 
 ## Coordinate mapping and scaling
 

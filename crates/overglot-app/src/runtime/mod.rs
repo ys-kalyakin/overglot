@@ -549,7 +549,7 @@ impl Runtime {
         };
         let mut pipeline = Pipeline::with_cache(config, cache);
         let _ = pipeline.start();
-        if let Ok(rect) = mapping.stream_rect(self.controller.config().region)
+        if let Ok(rect) = mapping.stream_rect(self.controller.config().region.clone())
             && !self.ocr_warmed
             && let Some(ocr) = &self.ocr
         {

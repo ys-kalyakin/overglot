@@ -28,10 +28,12 @@ incomplete, the settings window opens on the **Setup** page:
    the old grant; press the action again to choose the new monitor.
 2. **Subtitle region** — on the Capture page choose the game monitor, then
    press **Выбрать на экране…**. The fullscreen picker dims the game; drag the
-   subtitle rectangle over the live game and press Enter or double-click. Esc
-   or a right-click keeps the previous region. Capture permission is not
-   required for this step. The region is stored as fractions of the monitor,
-   so it survives resolution and scale changes. See
+   subtitle rectangle over the live game. To exclude a fixed HUD element or
+   logo at the region edge, hold Shift and drag over it; the dimmed piece is
+   cut out of the OCR area. Press Enter or double-click to confirm. Esc or a
+   right-click keeps the previous region. Capture permission is not required
+   for this step. The base region and its cutouts are stored as fractions of
+   the monitor, so they survive resolution and scale changes. See
    [region-picker.md](region-picker.md).
 3. **Language pair** — on the Translation page choose the source mode
    (`auto`, `ja`, `en`) and target language (default `ru`), add any
@@ -307,7 +309,8 @@ with the block text and its coverage/anchor/shape signals. See `docs/ocr.md`
 for the exact thresholds and provenance.
 
 If garbage still appears, tighten the subtitle region so it contains only the
-dialogue box, and check the diagnostics counters `transient_lines_dropped`,
+dialogue box, or exclude a fixed edge HUD element with Shift+drag in the region
+picker instead of shrinking the whole region, and check the diagnostics counters `transient_lines_dropped`,
 `duplicate_lines_suppressed`, `short_text_ignored`,
 `truncated_variants_suppressed`,
 `filter_fragments_removed`, and `filtered_text_ignored`. A recognition emptied

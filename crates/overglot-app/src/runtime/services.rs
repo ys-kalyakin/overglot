@@ -465,7 +465,7 @@ impl Runtime {
                 .as_ref()
                 .ok_or_else(|| "capture is not calibrated".to_owned())?;
             let region = mapping
-                .logical_rect(self.controller.config().region)
+                .logical_rect(self.controller.config().region.clone())
                 .map_err(|error| error.to_string())?;
             (mapping.output().clone(), region)
         };

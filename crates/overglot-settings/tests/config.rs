@@ -1,7 +1,7 @@
 use std::fs;
 
 use overglot_core::{
-    AdvanceMode, OverlayPlacement, PlaceholderMode, Region, SourceLanguage, TextRevealMode,
+    AdvanceMode, Cutout, OverlayPlacement, PlaceholderMode, Region, SourceLanguage, TextRevealMode,
     TranslationStyle,
 };
 use overglot_settings::{
@@ -878,4 +878,65 @@ manual_y = 20
         warnings.iter().any(|warning| warning.contains("manual")),
         "{warnings:?}"
     );
+}
+
+#[test]
+fn region_cutouts_are_optional_and_round_trip() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+version = 2
+[region]
+x = 0.2
+y = 0.2
+w = 0.6
+h = 0.4
+
+[[region.cutouts]]
+x = 0.2
+y = 0.2
+w = 0.2
+h = 0.1
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let expected = Cutout::new(0.2, 0.2, 0.2, 0.1).unwrap();
+    assert_eq!(config.region.cutouts(), &[expected]);
+
+    let toml = config.to_toml_string().unwrap();
+    assert!(toml.contains("cutouts"), "{toml}");
+    let (roundtrip, warnings) = Config::parse_str(&toml).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(roundtrip.region, config.region);
+
+    let without_cutouts = Config::default().to_toml_string().unwrap();
+    assert!(!without_cutouts.contains("cutouts"), "{without_cutouts}");
+}
+
+#[test]
+fn invalid_region_cutouts_are_ignored_with_a_warning() {
+    let (config, warnings) = Config::parse_str(
+        r#"
+version = 2
+[region]
+x = 0.2
+y = 0.2
+w = 0.6
+h = 0.4
+
+[[region.cutouts]]
+x = 0.4
+y = 0.3
+w = 0.1
+h = 0.1
+"#,
+    )
+    .unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("region: invalid cutouts"),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains("touch an edge"), "{warnings:?}");
+    assert_eq!(config.region, Region::new(0.2, 0.2, 0.6, 0.4).unwrap());
 }

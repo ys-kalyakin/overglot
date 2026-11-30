@@ -157,7 +157,7 @@ fn the_same_region_maps_proportionally_after_a_resolution_change() {
     )
     .unwrap();
 
-    let a = first.stream_rect(region).unwrap();
+    let a = first.stream_rect(region.clone()).unwrap();
     let b = second.stream_rect(region).unwrap();
     assert_eq!(a, rect(256, 288, 1280, 576));
     assert_eq!(b, rect(192, 216, 960, 432));

@@ -63,7 +63,7 @@ impl CaptureRequest {
     }
 
     pub fn region(&self) -> Region {
-        self.region
+        self.region.clone()
     }
 
     pub fn output(&self) -> Option<&str> {

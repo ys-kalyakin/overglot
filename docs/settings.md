@@ -257,11 +257,21 @@ frame or a portal permission grant. The game monitor and **Выбрать на
   connected.
 - **Выбрать на экране…** opens the picker. Drag with the left button; the
   yellow outline is the draft and the white outline is the saved region.
-- The rectangle is stored as normalized `x/y/w/h` fractions, so it survives
-  resolution and scale changes.
+  Shift+left drag excludes an edge-attached piece from the draft; cutouts stay
+  dimmed and use a red outline. A normal drag replaces the draft and clears its
+  cutouts.
+- The base rectangle is stored as normalized `x/y/w/h` fractions and cutouts as
+  optional `[[region.cutouts]]` entries, so both survive resolution and scale
+  changes. When the saved region has cutouts, the Capture page shows an
+  **Excluded pieces** count.
+- A cutout must stay inside the base, touch a base edge, and leave part of the
+  base unmasked. Overlapping cutouts mask as a union; a larger cutout that fully
+  contains an existing one replaces it. Invalid cuts are rejected with a message
+  and the draft is unchanged. There is no per-cutout deletion; draw a new base
+  rectangle to clear them.
 - Enter or a double-click validates the minimum size (32x16 px in the capture
-  stream when known, otherwise physical output pixels) and saves the region.
-  Esc or a right-click keeps the previous region unchanged.
+  stream when known, otherwise physical output pixels) and saves the region and
+  its cutouts. Esc or a right-click keeps the previous region unchanged.
 - The saved region applies immediately: the pipeline resets, the overlay is
   recreated, and the next subtitle uses the new crop.
 - If layer-shell or a target output is unavailable, the settings window shows

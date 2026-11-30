@@ -20,6 +20,30 @@ fn parameterized_templates_keep_the_same_placeholders() {
 }
 
 #[test]
+fn picker_help_mentions_shift_drag() {
+    assert!(
+        Key::PickerInstructionBanner
+            .text(Language::Russian)
+            .contains("Shift+протяжка")
+    );
+    assert!(
+        Key::PickerInstructionBanner
+            .text(Language::English)
+            .contains("Shift+drag")
+    );
+    assert!(
+        Key::CapturePickerHelp
+            .text(Language::Russian)
+            .contains("Shift+протяжка")
+    );
+    assert!(
+        Key::CapturePickerHelp
+            .text(Language::English)
+            .contains("Shift+drag")
+    );
+}
+
+#[test]
 fn switching_the_language_changes_known_text() {
     assert_eq!(Key::NavOverview.text(Language::Russian), "Обзор");
     assert_eq!(Key::NavOverview.text(Language::English), "Overview");

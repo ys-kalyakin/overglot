@@ -531,7 +531,7 @@ fn capture_once_command() -> Result<(), Box<dyn Error>> {
     let mut controller = load_controller();
     let _redactions = init_logging(&controller);
     let config = controller.config();
-    let mut request = CaptureRequest::new(config.capture.fps, config.region)?;
+    let mut request = CaptureRequest::new(config.capture.fps, config.region.clone())?;
     if let Some(token) = &config.capture.restore_token {
         request = request.with_restore_token(token.expose());
     }
@@ -587,7 +587,7 @@ fn capture_once_command() -> Result<(), Box<dyn Error>> {
     }
     if let Some(frame) = &last {
         write_ppm("/tmp/overglot-capture-full.ppm", frame)?;
-        let cropped = crop_region(frame, config.region)?;
+        let cropped = crop_region(frame, config.region.clone())?;
         write_ppm("/tmp/overglot-capture-crop.ppm", &cropped)?;
         println!(
             "frames={frames} full={}x{} crop={}x{} samples=/tmp/overglot-capture-full.ppm,/tmp/overglot-capture-crop.ppm",
@@ -644,7 +644,7 @@ fn pick_region_command() -> Result<(), Box<dyn Error>> {
     )?;
     match PickerSession::start(request)?.wait()? {
         PickerOutcome::Confirmed(region) => {
-            controller.set_region(region)?;
+            controller.set_region(region.clone())?;
             println!(
                 "subtitle region saved: x={:.4} y={:.4} w={:.4} h={:.4}",
                 region.x(),

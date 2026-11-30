@@ -26,7 +26,10 @@ pub use credentials::{
     environment_key_with, resolve_key, resolve_key_with,
 };
 pub use frame::{Frame, FrameError};
-pub use geometry::{GeometryError, MIN_REGION_HEIGHT_PX, MIN_REGION_WIDTH_PX, PixelRect, Region};
+pub use geometry::{
+    Cutout, CutoutError, GeometryError, MIN_REGION_HEIGHT_PX, MIN_REGION_WIDTH_PX, PixelRect,
+    Region,
+};
 pub use history::{HistoryEntry, HistoryState};
 pub use language::{Language, SourceLanguage, SourceLanguageError};
 pub use ocr::{OcrEngine, OcrError, OcrOutcome};

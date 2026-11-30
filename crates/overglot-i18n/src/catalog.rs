@@ -497,13 +497,14 @@ catalog! {
     CaptureRegionTitle => "Область субтитров", "Subtitle region";
     CaptureRegionHelp => "Область хранится в долях монитора и переживает смену разрешения. Сохраняется в активном профиле.", "The region is stored as monitor fractions and survives resolution changes. It belongs to the active profile.";
     CaptureSavedRegion => "Сохранённая область", "Saved region";
+    CaptureExcludedPieces => "Исключённые участки", "Excluded pieces";
     CaptureRegionConfirmed => "Область подтверждена", "Region confirmed";
     CaptureRegionUnconfirmed => "Область не подтверждена", "Region not confirmed";
     CaptureMonitor => "Игровой монитор", "Game monitor";
     CaptureMonitorSavedRenewal => "Игровой монитор сохранён; нужно новое разрешение", "Game monitor saved; a new permission is required";
     CaptureMonitorSaved => "Игровой монитор сохранён", "Game monitor saved";
     CaptureSelectingOnScreen => "Идёт выбор на экране…", "Selecting on screen…";
-    CapturePickerHelp => "Enter или двойной клик подтверждает; Esc или правый клик отменяет. Захват для выбора не обязателен.", "Enter or double-click confirms; Esc or right-click cancels. Selecting does not require capture permission.";
+    CapturePickerHelp => "Enter или двойной клик подтверждает; Esc или правый клик отменяет. Shift+протяжка исключает край области. Захват для выбора не обязателен.", "Enter or double-click confirms; Esc or right-click cancels. Shift+drag excludes an edge of the region. Selecting does not require capture permission.";
     CaptureRateTitle => "Частота захвата", "Capture rate";
     CaptureFps => "Кадров в секунду", "Frames per second";
     OcrModelsTitle => "OCR-модели", "OCR models";
@@ -564,7 +565,7 @@ catalog! {
     OpenConfigFolder => "Открыть папку конфигурации", "Open configuration folder";
 
     // On-screen picker and positioner.
-    PickerInstructionBanner => "Выделите область субтитров · Enter или двойной клик: подтвердить · Esc или правый клик: отменить", "Drag over the subtitle area · Enter or double-click: confirm · Esc or right-click: cancel";
+    PickerInstructionBanner => "Выделите область субтитров · Shift+протяжка: исключить край · Enter или двойной клик: подтвердить · Esc или правый клик: отменить", "Drag over the subtitle area · Shift+drag: exclude an edge · Enter or double-click: confirm · Esc or right-click: cancel";
     PositionerInstructionBanner => "Перетащите панель · Enter или двойной клик: сохранить · Esc или правый клик: отменить", "Drag the panel · Enter or double-click: save · Esc or right-click: cancel";
     RuntimeNotRunning => "overglot не запущен", "overglot is not running";
 }

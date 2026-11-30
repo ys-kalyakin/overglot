@@ -5,9 +5,9 @@ use std::{
 };
 
 use overglot_core::{
-    AdvanceMode, EngineKind, GeometryError, ManualPosition, OverlayPlacement, OverlayPosition,
-    OverlayStyle, PlaceholderMode, Region, Rgba, SecretString, SourceLanguage, TextRevealMode,
-    TranslationStyle,
+    AdvanceMode, Cutout, CutoutError, EngineKind, GeometryError, ManualPosition, OverlayPlacement,
+    OverlayPosition, OverlayStyle, PlaceholderMode, Region, Rgba, SecretString, SourceLanguage,
+    TextRevealMode, TranslationStyle,
 };
 use overglot_i18n::UiLanguage;
 use serde::{Deserialize, Serialize};
@@ -583,11 +583,25 @@ impl Config {
             .and_then(|token| non_empty(&token))
             .map(SecretString::new);
 
-        let region = Region::new(raw.region.x, raw.region.y, raw.region.w, raw.region.h)
-            .unwrap_or_else(|error| {
+        let region = match Region::new(raw.region.x, raw.region.y, raw.region.w, raw.region.h) {
+            Ok(region) => match parse_cutouts(&raw.region.cutouts) {
+                Ok(cutouts) => region
+                    .clone()
+                    .with_cutouts(cutouts)
+                    .unwrap_or_else(|error| {
+                        warn_cutouts(&mut warnings, "region", error);
+                        region
+                    }),
+                Err(error) => {
+                    warn_cutouts(&mut warnings, "region", error);
+                    region
+                }
+            },
+            Err(error) => {
                 warn_region(&mut warnings, &raw.region, error);
-                default.region
-            });
+                default.region.clone()
+            }
+        };
 
         let engine = match raw.ocr.engine.as_str() {
             "ppocr-v6" => OcrEngineKind::PpocrV6,
@@ -1530,6 +1544,21 @@ fn warn_region(warnings: &mut Vec<String>, region: &RawRegion, error: GeometryEr
     ));
 }
 
+pub(crate) fn parse_cutouts(cutouts: &[RawCutout]) -> Result<Vec<Cutout>, CutoutError> {
+    cutouts
+        .iter()
+        .map(|cutout| {
+            Cutout::new(cutout.x, cutout.y, cutout.w, cutout.h).map_err(CutoutError::from)
+        })
+        .collect()
+}
+
+pub(crate) fn warn_cutouts(warnings: &mut Vec<String>, field: &str, error: CutoutError) {
+    warnings.push(format!(
+        "{field}: invalid cutouts: {error}; ignoring cutouts"
+    ));
+}
+
 fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -1722,11 +1751,32 @@ impl Default for RawCapture {
 
 #[derive(Debug, Deserialize)]
 #[serde(default)]
+pub(crate) struct RawCutout {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Default for RawCutout {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
 struct RawRegion {
     x: f64,
     y: f64,
     w: f64,
     h: f64,
+    cutouts: Vec<RawCutout>,
 }
 
 impl Default for RawRegion {
@@ -1736,6 +1786,7 @@ impl Default for RawRegion {
             y: 0.78,
             w: 0.70,
             h: 0.16,
+            cutouts: Vec::new(),
         }
     }
 }

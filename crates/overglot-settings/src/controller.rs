@@ -138,7 +138,7 @@ impl SettingsController {
         let profile_candidate = Profile {
             name: self.profile.name.clone(),
             general: candidate.general.clone(),
-            region: candidate.region,
+            region: candidate.region.clone(),
             setup: candidate.setup.clone(),
             advance_mode: candidate.dialogue.advance_mode,
             text_reveal: candidate.dialogue.text_reveal,
@@ -152,7 +152,7 @@ impl SettingsController {
         global_candidate.version = CONFIG_VERSION;
         global_candidate.active_profile = self.global.active_profile.clone();
         global_candidate.general = self.global.general.clone();
-        global_candidate.region = self.global.region;
+        global_candidate.region = self.global.region.clone();
         global_candidate.setup = self.global.setup.clone();
         global_candidate.dialogue.advance_mode = self.global.dialogue.advance_mode;
         global_candidate.dialogue.text_reveal = self.global.dialogue.text_reveal;
@@ -608,7 +608,7 @@ mod tests {
     fn region_confirmation_and_token_are_persisted() {
         let (_dir, mut controller) = controller();
         let region = Region::new(0.1, 0.2, 0.5, 0.4).unwrap();
-        controller.set_region(region).expect("region");
+        controller.set_region(region.clone()).expect("region");
         controller
             .set_restore_token(Some(SecretString::new("token-1")))
             .expect("token");
@@ -900,7 +900,7 @@ mod tests {
         controller
             .update(|config| {
                 config.general.target_language = "de".into();
-                config.region = region;
+                config.region = region.clone();
                 config.overlay.style.font_size = 40.0;
             })
             .unwrap();
@@ -1146,7 +1146,7 @@ mod draft_tests {
         draft.edit(|config| config.general.target_language = "en".into());
         let region = Region::new(0.2, 0.7, 0.6, 0.2).unwrap();
 
-        draft.apply_saved_region(region);
+        draft.apply_saved_region(region.clone());
 
         assert_eq!(draft.config().region, region);
         assert!(draft.config().setup.region_confirmed);
@@ -1176,7 +1176,7 @@ mod draft_tests {
         let mut draft = SettingsDraft::new(controller.config());
         let region = Region::new(0.2, 0.7, 0.6, 0.2).unwrap();
 
-        draft.apply_saved_region(region);
+        draft.apply_saved_region(region.clone());
 
         assert_eq!(draft.config().region, region);
         assert!(draft.config().setup.region_confirmed);

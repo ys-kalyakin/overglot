@@ -1248,7 +1248,7 @@ impl SettingsApp {
         });
 
         ui.add_space(12.0);
-        let saved = self.draft.config().region;
+        let saved = self.draft.config().region.clone();
         let confirmed = self.draft.config().setup.region_confirmed;
         let previous_output = self.draft.config().capture.output.clone();
         let mut selected_output = self.draft.config().capture.output.clone();
@@ -1277,6 +1277,13 @@ impl SettingsApp {
                     saved.height()
                 ),
             );
+            if !saved.cutouts().is_empty() {
+                theme::value_row(
+                    ui,
+                    Key::CaptureExcludedPieces.text(self.language),
+                    saved.cutouts().len().to_string(),
+                );
+            }
             if confirmed {
                 theme::status_chip(
                     ui,

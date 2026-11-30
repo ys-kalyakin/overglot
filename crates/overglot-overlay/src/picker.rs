@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use overglot_core::{GeometryError, OutputInfo, Region};
+use overglot_core::{Cutout, CutoutError, GeometryError, OutputInfo, Region};
 use overglot_i18n::{Key, Language};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -70,21 +70,21 @@ pub enum PickerError {
 }
 
 /// The result of one picker session.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PickerOutcome {
     Confirmed(Region),
     Cancelled,
 }
 
 impl PickerOutcome {
-    pub fn region(self) -> Option<Region> {
+    pub fn region(&self) -> Option<Region> {
         match self {
-            Self::Confirmed(region) => Some(region),
+            Self::Confirmed(region) => Some(region.clone()),
             Self::Cancelled => None,
         }
     }
 
-    pub fn is_cancelled(self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
     }
 }
@@ -133,7 +133,7 @@ impl PickerRequest {
     }
 
     pub fn previous(&self) -> Region {
-        self.previous
+        self.previous.clone()
     }
 
     pub fn validation_size(&self) -> (u32, u32) {
@@ -141,7 +141,11 @@ impl PickerRequest {
     }
 
     pub fn state(&self) -> SelectionState {
-        SelectionState::new(self.previous, self.validation_width, self.validation_height)
+        SelectionState::new(
+            self.previous.clone(),
+            self.validation_width,
+            self.validation_height,
+        )
     }
 }
 
@@ -177,13 +181,22 @@ impl PointerMapper {
 /// The drag/confirm/cancel state machine. Every coordinate it stores is a
 /// fraction of the output, so a configure event with a new size does not
 /// invalidate the draft or the saved region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragMode {
+    Region,
+    Cutout,
+}
+
 #[derive(Clone, Debug)]
 pub struct SelectionState {
     previous: Region,
     validation_width: u32,
     validation_height: u32,
+    shift: bool,
     start: Option<(f64, f64)>,
+    mode: Option<DragMode>,
     draft: Option<Region>,
+    preview_cutout: Option<Cutout>,
     message: Option<String>,
 }
 
@@ -193,18 +206,25 @@ impl SelectionState {
             previous,
             validation_width,
             validation_height,
+            shift: false,
             start: None,
+            mode: None,
             draft: None,
+            preview_cutout: None,
             message: None,
         }
     }
 
     pub fn previous(&self) -> Region {
-        self.previous
+        self.previous.clone()
     }
 
     pub fn draft(&self) -> Option<Region> {
-        self.draft
+        self.draft.clone()
+    }
+
+    pub fn preview_cutout(&self) -> Option<Cutout> {
+        self.preview_cutout
     }
 
     pub fn message(&self) -> Option<&str> {
@@ -215,8 +235,22 @@ impl SelectionState {
         self.start.is_some()
     }
 
+    pub fn set_shift(&mut self, shift: bool) {
+        self.shift = shift;
+    }
+
+    pub fn shift(&self) -> bool {
+        self.shift
+    }
+
     pub fn begin(&mut self, x: f64, y: f64) {
         self.message = None;
+        self.preview_cutout = None;
+        self.mode = Some(if self.shift {
+            DragMode::Cutout
+        } else {
+            DragMode::Region
+        });
         self.start = Some((clamp_unit(x), clamp_unit(y)));
     }
 
@@ -228,30 +262,61 @@ impl SelectionState {
         let end_y = clamp_unit(y);
         let left = start_x.min(end_x);
         let top = start_y.min(end_y);
-        let width = quantize((start_x - end_x).abs()).min(1.0 - left);
-        let height = quantize((start_y - end_y).abs()).min(1.0 - top);
-        if width <= f64::EPSILON || height <= f64::EPSILON {
-            self.draft = None;
-            return;
+        let right = start_x.max(end_x);
+        let bottom = start_y.max(end_y);
+        match self.mode {
+            Some(DragMode::Region) => {
+                let width = quantize(right - left).min(1.0 - left);
+                let height = quantize(bottom - top).min(1.0 - top);
+                if width <= f64::EPSILON || height <= f64::EPSILON {
+                    self.draft = None;
+                    return;
+                }
+                self.draft = Region::new(left, top, width, height).ok();
+                self.preview_cutout = None;
+            }
+            Some(DragMode::Cutout) => {
+                let base = self.draft.as_ref().unwrap_or(&self.previous);
+                self.preview_cutout = clip_cutout(base, left, top, right, bottom);
+            }
+            None => {}
         }
-        self.draft = Region::new(left, top, width, height).ok();
     }
 
     pub fn end(&mut self) {
+        if self.mode == Some(DragMode::Cutout) {
+            match self.preview_cutout.take() {
+                Some(cutout) => {
+                    let mut candidate = self.draft.clone().unwrap_or_else(|| self.previous.clone());
+                    match candidate.add_cutout(cutout) {
+                        Ok(()) => {
+                            self.draft = Some(candidate);
+                            self.message = None;
+                        }
+                        Err(error) => self.message = Some(error.to_string()),
+                    }
+                }
+                None => self.message = Some(CutoutError::DetachedFromEdge.to_string()),
+            }
+        }
         self.start = None;
+        self.mode = None;
+        self.preview_cutout = None;
     }
 
     pub fn confirm(&mut self) -> Result<Region, PickerError> {
-        let Some(draft) = self.draft else {
+        let Some(draft) = self.draft.clone() else {
             let error = PickerError::EmptySelection;
             self.message = Some(error.to_string());
             return Err(error);
         };
         match draft.to_pixel_rect(self.validation_width, self.validation_height) {
             Ok(_) => {
-                self.previous = draft;
+                self.previous = draft.clone();
                 self.draft = None;
                 self.start = None;
+                self.mode = None;
+                self.preview_cutout = None;
                 self.message = None;
                 Ok(draft)
             }
@@ -276,10 +341,23 @@ impl SelectionState {
 
     pub fn cancel(&mut self) -> Region {
         self.start = None;
+        self.mode = None;
+        self.preview_cutout = None;
         self.draft = None;
         self.message = None;
-        self.previous
+        self.previous.clone()
     }
+}
+
+fn clip_cutout(base: &Region, left: f64, top: f64, right: f64, bottom: f64) -> Option<Cutout> {
+    let left = quantize(left.max(base.x()));
+    let top = quantize(top.max(base.y()));
+    let right = quantize(right.min(base.x() + base.width()));
+    let bottom = quantize(bottom.min(base.y() + base.height()));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Cutout::new(left, top, quantize(right - left), quantize(bottom - top)).ok()
 }
 
 fn clamp_unit(value: f64) -> f64 {
@@ -324,6 +402,10 @@ impl ClickTracker {
         Self::default()
     }
 
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+
     pub fn register(&mut self, time_ms: u32, x: f64, y: f64) -> bool {
         let double = self.last.is_some_and(|(last_time, last_x, last_y)| {
             let elapsed = time_ms.wrapping_sub(last_time);
@@ -347,6 +429,7 @@ pub const DIM_ALPHA: u8 = 140;
 const DIM_WORD: u32 = u32::from_ne_bytes([0, 0, 0, DIM_ALPHA]);
 const WHITE_WORD: u32 = u32::from_ne_bytes([255, 255, 255, 255]);
 const YELLOW_WORD: u32 = u32::from_ne_bytes([0, 210, 255, 255]);
+const RED_WORD: u32 = u32::from_ne_bytes([0, 0, 255, 255]);
 
 /// Banner text shown while the user is choosing a rectangle.
 pub fn picker_instruction(language: Language) -> &'static str {
@@ -383,7 +466,7 @@ pub fn physical_size(logical_width: u32, logical_height: u32, scale: u32) -> (u3
     (width.max(1), height.max(1))
 }
 
-/// Renders the dim layer, the selection hole, both outlines, and the
+/// Renders the dim layer, the selection hole, cutouts, both outlines, and the
 /// instruction banner. The caller owns the [`TextRenderer`] cache.
 pub fn render_picker_frame(
     width: u32,
@@ -391,6 +474,7 @@ pub fn render_picker_frame(
     scale: u32,
     previous: Region,
     draft: Option<Region>,
+    preview_cutout: Option<Cutout>,
     message: Option<&str>,
     language: Language,
     renderer: &mut crate::layout::TextRenderer,
@@ -401,25 +485,41 @@ pub fn render_picker_frame(
         pixels: Vec::new(),
     };
     render_picker_frame_into(
-        &mut frame, scale, previous, draft, message, language, renderer,
+        &mut frame,
+        scale,
+        previous,
+        draft,
+        preview_cutout,
+        message,
+        language,
+        renderer,
     );
     frame
 }
 
 /// Renders into a reusable buffer. The allocator is touched only when the
 /// surface size changes, not on every pointer motion.
+#[allow(clippy::too_many_arguments)]
 pub fn render_picker_frame_into(
     frame: &mut PickerFrame,
     scale: u32,
     previous: Region,
     draft: Option<Region>,
+    preview_cutout: Option<Cutout>,
     message: Option<&str>,
     language: Language,
     renderer: &mut crate::layout::TextRenderer,
 ) {
     let text = message.unwrap_or_else(|| picker_instruction(language));
     let banner = render_banner(text, frame.width, scale, renderer);
-    render_picker_frame_into_with_banner(frame, scale, previous, draft, banner.as_ref());
+    render_picker_frame_into_with_banner(
+        frame,
+        scale,
+        previous,
+        draft,
+        preview_cutout,
+        banner.as_ref(),
+    );
 }
 
 /// Renders the dim layer and selection into a reusable buffer using a banner
@@ -429,6 +529,7 @@ pub fn render_picker_frame_into_with_banner(
     scale: u32,
     previous: Region,
     draft: Option<Region>,
+    preview_cutout: Option<Cutout>,
     banner: Option<&crate::layout::RenderedOverlay>,
 ) {
     if frame.width == 0 || frame.height == 0 {
@@ -442,24 +543,42 @@ pub fn render_picker_frame_into_with_banner(
     frame.pixels.fill(DIM_WORD);
 
     let scale = scale.max(1);
+    let active = draft.as_ref().unwrap_or(&previous);
+    if let Some(box_) = region_box(active, frame.width, frame.height) {
+        fill_box(frame, box_, 0);
+    }
+
+    let cutouts = active.cutouts();
+    for cutout in cutouts {
+        if let Some(box_) = cutout_box(*cutout, frame.width, frame.height) {
+            fill_box(frame, box_, DIM_WORD);
+        }
+    }
+
     if let Some(banner) = banner {
         blit_banner(frame, scale, banner);
     }
 
-    if let Some(draft) = draft
-        && let Some(box_) = region_box(draft, frame.width, frame.height)
-    {
-        fill_box(frame, box_, 0);
-    }
-
-    if let Some(box_) = region_box(previous, frame.width, frame.height) {
+    if let Some(box_) = region_box(&previous, frame.width, frame.height) {
         stroke_box(frame, box_, scale, WHITE_WORD);
     }
 
-    if let Some(draft) = draft
+    if let Some(draft) = draft.as_ref()
         && let Some(box_) = region_box(draft, frame.width, frame.height)
     {
         stroke_box(frame, box_, scale.saturating_mul(2), YELLOW_WORD);
+    }
+
+    for cutout in cutouts {
+        if let Some(box_) = cutout_box(*cutout, frame.width, frame.height) {
+            stroke_box(frame, box_, scale, RED_WORD);
+        }
+    }
+    if let Some(cutout) = preview_cutout
+        && let Some(box_) = cutout_box(cutout, frame.width, frame.height)
+    {
+        fill_box(frame, box_, DIM_WORD);
+        stroke_box(frame, box_, scale, RED_WORD);
     }
 }
 
@@ -551,20 +670,49 @@ struct PixelBox {
     bottom: u32,
 }
 
-fn region_box(region: Region, width: u32, height: u32) -> Option<PixelBox> {
+fn region_box(region: &Region, width: u32, height: u32) -> Option<PixelBox> {
+    normalized_box(
+        region.x(),
+        region.y(),
+        region.x() + region.width(),
+        region.y() + region.height(),
+        width,
+        height,
+    )
+}
+
+fn cutout_box(cutout: Cutout, width: u32, height: u32) -> Option<PixelBox> {
+    normalized_box(
+        cutout.x(),
+        cutout.y(),
+        cutout.right(),
+        cutout.bottom(),
+        width,
+        height,
+    )
+}
+
+fn normalized_box(
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    width: u32,
+    height: u32,
+) -> Option<PixelBox> {
     if width == 0 || height == 0 {
         return None;
     }
-    let left = (region.x() * f64::from(width))
+    let left = (left * f64::from(width))
         .round()
         .clamp(0.0, f64::from(width)) as u32;
-    let top = (region.y() * f64::from(height))
+    let top = (top * f64::from(height))
         .round()
         .clamp(0.0, f64::from(height)) as u32;
-    let right = ((region.x() + region.width()) * f64::from(width))
+    let right = (right * f64::from(width))
         .round()
         .clamp(0.0, f64::from(width)) as u32;
-    let bottom = ((region.y() + region.height()) * f64::from(height))
+    let bottom = (bottom * f64::from(height))
         .round()
         .clamp(0.0, f64::from(height)) as u32;
     if right <= left || bottom <= top {
@@ -1029,6 +1177,7 @@ impl State {
             self.scale,
             self.selection.previous(),
             self.selection.draft(),
+            self.selection.preview_cutout(),
             self.banner.as_ref(),
         );
         let surface = layer.wl_surface();
@@ -1346,6 +1495,11 @@ impl PointerHandler for State {
                 PointerEventKind::Press { time, button, .. } => {
                     let (x, y) = self.mapper.normalize(event.position.0, event.position.1);
                     match button {
+                        BTN_LEFT if self.selection.shift() => {
+                            self.clicks.reset();
+                            self.selection.begin(x, y);
+                            needs_redraw = true;
+                        }
                         BTN_LEFT if self.clicks.register(time, x, y) => {
                             self.confirm();
                         }
@@ -1440,10 +1594,11 @@ impl KeyboardHandler for State {
         _qh: &QueueHandle<Self>,
         _keyboard: &wl_keyboard::WlKeyboard,
         _serial: u32,
-        _modifiers: Modifiers,
+        modifiers: Modifiers,
         _raw_modifiers: RawModifiers,
         _layout: u32,
     ) {
+        self.selection.set_shift(modifiers.shift);
     }
 }
 
@@ -1468,6 +1623,23 @@ smithay_client_toolkit::delegate_dispatch2!(State);
 mod tests {
     use super::*;
 
+    fn render_no_banner(
+        width: u32,
+        height: u32,
+        scale: u32,
+        previous: Region,
+        draft: Option<Region>,
+        preview: Option<Cutout>,
+    ) -> PickerFrame {
+        let mut frame = PickerFrame {
+            width,
+            height,
+            pixels: Vec::new(),
+        };
+        render_picker_frame_into_with_banner(&mut frame, scale, previous, draft, preview, None);
+        frame
+    }
+
     fn output() -> OutputInfo {
         OutputInfo::new("DP-1", 2560, 1440, 1.0).expect("output")
     }
@@ -1491,6 +1663,111 @@ mod tests {
         assert_eq!(state.previous(), confirmed);
         assert!(state.draft().is_none());
         assert!(state.message().is_none());
+    }
+
+    fn cutout_state() -> SelectionState {
+        SelectionState::new(Region::new(0.2, 0.2, 0.6, 0.4).expect("base"), 1000, 500)
+    }
+
+    #[test]
+    fn shift_drag_adds_an_edge_cutout_and_promotes_the_saved_region() {
+        let mut state = cutout_state();
+        let previous = state.previous();
+        state.set_shift(true);
+        state.begin(0.2, 0.2);
+        state.drag(0.4, 0.3);
+        let cutout = Cutout::new(0.2, 0.2, 0.2, 0.1).expect("cutout");
+        assert_eq!(state.preview_cutout(), Some(cutout));
+        state.end();
+
+        let draft = state.draft().expect("promoted draft");
+        assert_eq!(draft.cutouts(), &[cutout]);
+        assert_eq!(state.previous(), previous);
+        state.confirm().expect("confirmed");
+        assert_eq!(state.previous().cutouts(), &[cutout]);
+    }
+
+    #[test]
+    fn cutout_drag_is_clipped_to_the_base() {
+        let mut state = cutout_state();
+        state.set_shift(true);
+        state.begin(0.1, 0.1);
+        state.drag(0.4, 0.3);
+        state.end();
+        assert_eq!(
+            state.draft().expect("draft").cutouts(),
+            &[Cutout::new(0.2, 0.2, 0.2, 0.1).expect("clipped")]
+        );
+    }
+
+    #[test]
+    fn interior_cutout_is_rejected_without_changing_the_draft() {
+        let mut state = cutout_state();
+        state.set_shift(true);
+        state.begin(0.35, 0.3);
+        state.drag(0.45, 0.4);
+        state.end();
+        assert!(state.draft().is_none());
+        assert!(
+            state
+                .message()
+                .is_some_and(|message| message.contains("touch an edge"))
+        );
+    }
+
+    #[test]
+    fn overlapping_cutout_extends_the_exclusion() {
+        let mut state = cutout_state();
+        let first = Cutout::new(0.2, 0.2, 0.2, 0.1).expect("first");
+        let second = Cutout::new(0.3, 0.2, 0.2, 0.1).expect("second");
+        state.set_shift(true);
+        state.begin(0.2, 0.2);
+        state.drag(0.4, 0.3);
+        state.end();
+
+        state.begin(0.3, 0.2);
+        state.drag(0.5, 0.3);
+        state.end();
+        let draft = state.draft().expect("draft");
+        assert_eq!(draft.cutouts(), &[first, second]);
+        assert!(state.message().is_none());
+
+        let larger = Cutout::new(0.2, 0.2, 0.4, 0.2).expect("larger");
+        state.begin(0.2, 0.2);
+        state.drag(0.6, 0.4);
+        state.end();
+        assert_eq!(state.draft().expect("draft").cutouts(), &[larger]);
+    }
+
+    #[test]
+    fn cutout_covering_the_whole_region_is_rejected() {
+        let mut state = cutout_state();
+        state.set_shift(true);
+        state.begin(0.2, 0.2);
+        state.drag(0.8, 0.6);
+        state.end();
+        assert!(state.draft().is_none());
+        assert!(
+            state
+                .message()
+                .is_some_and(|message| message.contains("whole subtitle region"))
+        );
+    }
+
+    #[test]
+    fn normal_drag_clears_existing_cutouts() {
+        let mut state = cutout_state();
+        state.set_shift(true);
+        state.begin(0.2, 0.2);
+        state.drag(0.4, 0.3);
+        state.end();
+        assert!(!state.draft().expect("draft").cutouts().is_empty());
+
+        state.set_shift(false);
+        state.begin(0.3, 0.3);
+        state.drag(0.7, 0.5);
+        state.end();
+        assert!(state.draft().expect("new draft").cutouts().is_empty());
     }
 
     #[test]
@@ -1626,76 +1903,94 @@ mod tests {
     }
 
     #[test]
+    fn reset_clears_a_pending_click() {
+        let mut clicks = ClickTracker::new();
+        assert!(!clicks.register(1_000, 0.5, 0.5));
+        clicks.reset();
+        assert!(!clicks.register(1_100, 0.5, 0.5));
+    }
+
+    #[test]
     fn picker_frame_dims_outside_and_clears_the_draft() {
-        let mut renderer = crate::layout::TextRenderer::new();
         let draft = Region::new(0.25, 0.25, 0.5, 0.5).expect("draft");
-        let frame = render_picker_frame(
+        let frame = render_no_banner(
             200,
             100,
             1,
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             Some(draft),
             None,
-            Language::Russian,
-            &mut renderer,
         );
         assert_eq!(frame.pixel(10, 10), Some([0, 0, 0, DIM_ALPHA]));
-        assert_eq!(frame.pixel(100, 50), Some([0, 0, 0, 0]));
+        assert_eq!(frame.pixel(100, 70), Some([0, 0, 0, 0]));
     }
 
     #[test]
     fn picker_frame_draws_the_yellow_draft_border() {
-        let mut renderer = crate::layout::TextRenderer::new();
         let draft = Region::new(0.25, 0.25, 0.5, 0.5).expect("draft");
-        let frame = render_picker_frame(
+        let frame = render_no_banner(
             200,
             100,
             1,
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             Some(draft),
             None,
-            Language::Russian,
-            &mut renderer,
         );
         assert_eq!(frame.pixel(50, 25), Some([0, 210, 255, 255]));
         assert_eq!(frame.pixel(51, 25), Some([0, 210, 255, 255]));
         assert_eq!(frame.pixel(100, 26), Some([0, 210, 255, 255]));
-        assert_eq!(frame.pixel(100, 27), Some([0, 0, 0, 0]));
+        assert_eq!(frame.pixel(100, 70), Some([0, 0, 0, 0]));
         assert_eq!(frame.pixel(51, 40), Some([0, 210, 255, 255]));
-        assert_eq!(frame.pixel(52, 40), Some([0, 0, 0, 0]));
+        assert_eq!(frame.pixel(52, 70), Some([0, 0, 0, 0]));
     }
 
     #[test]
     fn picker_frame_outlines_the_saved_region() {
-        let mut renderer = crate::layout::TextRenderer::new();
         let previous = Region::new(0.1, 0.1, 0.2, 0.2).expect("previous");
-        let frame = render_picker_frame(
+        let frame = render_no_banner(200, 100, 1, previous, None, None);
+        assert_eq!(frame.pixel(20, 10), Some([255, 255, 255, 255]));
+        assert_eq!(frame.pixel(21, 11), Some([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn picker_frame_dims_and_outlines_saved_cutouts() {
+        let previous = Region::new(0.25, 0.25, 0.5, 0.5)
+            .expect("previous")
+            .with_cutouts(vec![Cutout::new(0.25, 0.25, 0.1, 0.1).expect("cutout")])
+            .expect("region with cutout");
+        let frame = render_no_banner(200, 100, 1, previous, None, None);
+        assert_eq!(frame.pixel(100, 70), Some([0, 0, 0, 0]));
+        assert_eq!(frame.pixel(60, 30), Some([0, 0, 0, DIM_ALPHA]));
+        assert_eq!(frame.pixel(60, 25), Some([0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn picker_frame_previews_the_in_progress_cutout() {
+        let draft = Region::new(0.25, 0.25, 0.5, 0.5).expect("draft");
+        let preview = Cutout::new(0.25, 0.25, 0.1, 0.1).expect("preview");
+        let frame = render_no_banner(
             200,
             100,
             1,
-            previous,
-            None,
-            None,
-            Language::Russian,
-            &mut renderer,
+            Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
+            Some(draft),
+            Some(preview),
         );
-        assert_eq!(frame.pixel(20, 10), Some([255, 255, 255, 255]));
-        assert_eq!(frame.pixel(21, 11), Some([0, 0, 0, DIM_ALPHA]));
+        assert_eq!(frame.pixel(60, 30), Some([0, 0, 0, DIM_ALPHA]));
+        assert_eq!(frame.pixel(60, 25), Some([0, 0, 255, 255]));
+        assert_eq!(frame.pixel(100, 70), Some([0, 0, 0, 0]));
     }
 
     #[test]
     fn picker_frame_scales_the_border_thickness() {
-        let mut renderer = crate::layout::TextRenderer::new();
         let draft = Region::new(0.25, 0.25, 0.5, 0.5).expect("draft");
-        let frame = render_picker_frame(
+        let frame = render_no_banner(
             400,
             200,
             2,
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             Some(draft),
             None,
-            Language::Russian,
-            &mut renderer,
         );
         for offset in 0..4 {
             assert_eq!(
@@ -1706,7 +2001,7 @@ mod tests {
         }
         assert_eq!(frame.pixel(104, 100), Some([0, 0, 0, 0]));
         assert_eq!(frame.pixel(200, 53), Some([0, 210, 255, 255]));
-        assert_eq!(frame.pixel(200, 54), Some([0, 0, 0, 0]));
+        assert_eq!(frame.pixel(200, 100), Some([0, 0, 0, 0]));
     }
 
     #[test]
@@ -1729,6 +2024,7 @@ mod tests {
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             None,
             None,
+            None,
             Language::Russian,
             &mut renderer,
         );
@@ -1746,6 +2042,7 @@ mod tests {
             1,
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
             None,
+            None,
             Some("draw a rectangle first"),
             Language::Russian,
             &mut renderer,
@@ -1755,6 +2052,7 @@ mod tests {
             400,
             1,
             Region::new(0.9, 0.9, 0.05, 0.05).expect("previous"),
+            None,
             None,
             None,
             Language::Russian,

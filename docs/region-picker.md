@@ -2,9 +2,11 @@
 
 The region picker chooses the subtitle rectangle directly on the game monitor.
 It dims the live game, leaves the selected area bright, and stores the rectangle
-as fractions of the output. It does **not** need an active capture session, the
-portal permission dialog, a captured frame, or a screenshot. The confirmed
-rectangle is stored in the active game profile.
+as fractions of the output. It can also exclude edge-attached rectangular
+cutouts, so fixed HUD elements inside the selected area are ignored by OCR. It
+does **not** need an active capture session, the portal permission dialog, a
+captured frame, or a screenshot. The confirmed rectangle and its cutouts are
+stored in the active game profile.
 
 ## Opening the picker
 
@@ -25,7 +27,8 @@ the picker is visible is ignored.
 
 | Action | Result |
 |---|---|
-| Press and drag with the left button | Draws a new draft rectangle |
+| Press and drag with the left button | Draws a new draft rectangle and clears its cutouts |
+| Shift + left drag | Adds an edge-attached cutout to the draft; when no draft exists, starts from the saved region |
 | Enter or keypad Enter | Confirms the draft |
 | Double-click | Confirms the draft |
 | Esc | Cancels and keeps the saved region |
@@ -33,14 +36,26 @@ the picker is visible is ignored.
 
 The saved region is outlined in white. The draft is outlined in yellow and the
 area inside it is undimmed, so the subtitle text is visible while positioning
-the rectangle. A click without dragging does not create a region. Confirming
-without a draft, or confirming a rectangle below the minimum size, keeps the
-picker open and shows an explanation in the banner.
+the rectangle. Cutouts are dimmed again and outlined in red. A click without
+dragging does not create a region. Confirming without a draft, or confirming a
+rectangle below the minimum size, keeps the picker open and shows an explanation
+in the banner.
 
-The minimum is **32x16 pixels in the capture stream** when capture geometry is
-known, otherwise **32x16 physical output pixels**. The rectangle is clamped to
-the output and stored as normalized `x/y/w/h`, so resolution and scale changes
-do not invalidate it.
+A cutout must lie inside the base rectangle and share part of at least one base
+edge. A Shift+drag that extends past the base is clipped to it; a rectangle that
+touches no edge is rejected with a message. Overlapping cutouts are accepted and
+mask as the union of their areas; a new cutout that fully contains an existing
+one replaces it instead of being stored twice. Cutouts cannot cover the whole
+base. They may touch at a corner and may leave a thin or disconnected remainder,
+so check the preview before confirming. Drawing a new base rectangle clears all cutouts; there is no
+separate per-cutout deletion. Confirm saves the rectangle with its cutouts, while
+cancel keeps the previous rectangle and cutouts.
+
+The base rectangle must be at least **32x16 pixels in the capture stream** when
+capture geometry is known, otherwise **32x16 physical output pixels**. Cutouts
+do not change that base minimum. The rectangle and cutouts are clamped to the
+output and stored as normalized `x/y/w/h`, so resolution and scale changes do not
+invalidate them.
 
 ## Target monitor
 
@@ -84,13 +99,15 @@ Run this checklist on the KDE Plasma Wayland target:
 2. The game monitor dims; the live game stays visible; no screenshot is taken.
 3. Drag the subtitle area: the interior becomes clear and the yellow outline
    follows the pointer.
-4. Press Enter: the picker closes, settings shows the saved region, and
-   `setup.region_confirmed` becomes true.
-5. Reopen and press Esc: the region does not change.
-6. Reopen and right-click: the region does not change.
-7. Reopen, drag, and double-click: the region is saved.
+4. Shift+drag from an edge: the cutout is dimmed and outlined in red.
+5. Confirm with Enter: the picker closes, settings shows the saved region, the
+   excluded-piece count, and `setup.region_confirmed` becomes true.
+6. Reopen: the saved cutouts are visible. Press Esc and right-click in turn; the
+   region and cutouts do not change.
+7. Reopen, draw a new base rectangle, and double-click: the new region is saved
+   with no cutouts.
 8. Confirm a tiny rectangle: the picker stays open with the minimum-size
-   message.
+   message. Shift+drag an interior rectangle: it is rejected with an explanation.
 9. Open the picker before granting capture permission and from
    `overglot pick-region`; both work without a portal dialog.
 10. Choose the tray item; the picker opens on the game monitor.

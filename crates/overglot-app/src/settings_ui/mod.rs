@@ -1017,7 +1017,7 @@ impl SettingsApp {
                 self.standalone_picker = None;
                 match result {
                     Ok(PickerOutcome::Confirmed(region)) => {
-                        match self.controller.set_region(region) {
+                        match self.controller.set_region(region.clone()) {
                             Ok(()) => {
                                 self.draft.apply_saved_region(region);
                                 self.picker_message =
@@ -1058,7 +1058,7 @@ impl SettingsApp {
             self.picker_revision = snapshot.revision;
             self.controller.reload();
             self.draft
-                .apply_saved_region(self.controller.config().region);
+                .apply_saved_region(self.controller.config().region.clone());
             self.status = snapshot.status.clone();
         }
         if snapshot.status.is_some() {

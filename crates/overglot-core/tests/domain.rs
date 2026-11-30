@@ -1,12 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use overglot_core::{
-    CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, ColorError, ContextLine, EngineKind,
-    Frame, FrameError, FrameSource, GeometryError, Language, OcrEngine, OcrError, OcrOutcome,
-    OutputInfo, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayPlacement,
-    OverlayPosition, OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind,
-    PixelRect, Region, Rgba, SourceLanguage, Stage, StatusEvent, TranslationContext,
-    TranslationError, TranslationRequest, TranslationStyle, Translator,
+    CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, ColorError, ContextLine, Cutout,
+    CutoutError, EngineKind, Frame, FrameError, FrameSource, GeometryError, Language, OcrEngine,
+    OcrError, OcrOutcome, OutputInfo, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle,
+    OverlayPlacement, OverlayPosition, OverlayRequest, OverlayStyle, PanelContent, PanelEntry,
+    PanelEntryKind, PixelRect, Region, Rgba, SourceLanguage, Stage, StatusEvent,
+    TranslationContext, TranslationError, TranslationRequest, TranslationStyle, Translator,
 };
 
 #[test]
@@ -65,6 +65,99 @@ fn region_rejects_crops_below_the_pixel_minimum() {
             min_height: 16
         })
     );
+}
+
+#[test]
+fn cutouts_accept_edge_and_corner_attachments() {
+    let base = Region::new(0.1, 0.1, 0.8, 0.6).unwrap();
+    let edge = Cutout::new(0.1, 0.2, 0.2, 0.2).unwrap();
+    let region = base.clone().with_cutouts(vec![edge]).unwrap();
+    assert_eq!(region.cutouts(), &[edge]);
+
+    let corner = Cutout::new(0.7, 0.5, 0.2, 0.2).unwrap();
+    let region = base.with_cutouts(vec![corner]).unwrap();
+    assert_eq!(region.cutouts(), &[corner]);
+}
+
+#[test]
+fn cutouts_reject_interior_and_outside_rectangles_and_allow_overlap() {
+    let base = Region::new(0.1, 0.1, 0.8, 0.6).unwrap();
+    assert_eq!(
+        base.clone()
+            .with_cutouts(vec![Cutout::new(0.3, 0.3, 0.2, 0.2).unwrap()]),
+        Err(CutoutError::DetachedFromEdge)
+    );
+    assert_eq!(
+        base.clone()
+            .with_cutouts(vec![Cutout::new(0.05, 0.3, 0.2, 0.2).unwrap()]),
+        Err(CutoutError::OutsideRegion)
+    );
+
+    let first = Cutout::new(0.1, 0.1, 0.3, 0.3).unwrap();
+    let overlapping = Cutout::new(0.1, 0.2, 0.3, 0.3).unwrap();
+    let region = base.clone().with_cutouts(vec![first, overlapping]).unwrap();
+    assert_eq!(region.cutouts(), &[first, overlapping]);
+
+    let larger = Cutout::new(0.1, 0.1, 0.4, 0.4).unwrap();
+    let region = region.with_cutouts(vec![larger]).unwrap();
+    assert_eq!(region.cutouts(), &[larger]);
+}
+
+#[test]
+fn cutouts_reject_covering_the_whole_region() {
+    let base = Region::new(0.2, 0.2, 0.6, 0.4).unwrap();
+    assert_eq!(
+        base.clone()
+            .with_cutouts(vec![Cutout::new(0.2, 0.2, 0.6, 0.4).unwrap()]),
+        Err(CutoutError::CoversRegion)
+    );
+
+    let left = Cutout::new(0.2, 0.2, 0.3, 0.4).unwrap();
+    let right = Cutout::new(0.5, 0.2, 0.3, 0.4).unwrap();
+    assert_eq!(
+        base.clone().with_cutouts(vec![left, right]),
+        Err(CutoutError::CoversRegion)
+    );
+
+    let overlap_left = Cutout::new(0.2, 0.2, 0.4, 0.4).unwrap();
+    let overlap_right = Cutout::new(0.4, 0.2, 0.4, 0.4).unwrap();
+    assert_eq!(
+        base.with_cutouts(vec![overlap_left, overlap_right]),
+        Err(CutoutError::CoversRegion)
+    );
+}
+
+#[test]
+fn cutout_geometry_rejects_invalid_values() {
+    assert_eq!(
+        Cutout::new(f64::NAN, 0.0, 0.1, 0.1),
+        Err(GeometryError::NotFinite)
+    );
+    assert_eq!(Cutout::new(0.0, 0.0, 0.0, 0.1), Err(GeometryError::Empty));
+    assert_eq!(
+        Cutout::new(0.95, 0.0, 0.1, 0.1),
+        Err(GeometryError::OutOfBounds)
+    );
+}
+
+#[test]
+fn region_serde_accepts_old_files_and_omits_empty_cutouts() {
+    let region: Region = serde_json::from_str(r#"{"x":0.1,"y":0.2,"w":0.3,"h":0.4}"#).unwrap();
+    assert!(region.cutouts().is_empty());
+    let encoded = serde_json::to_string(&region).unwrap();
+    assert!(!encoded.contains("cutouts"));
+}
+
+#[test]
+fn region_serde_round_trips_cutouts() {
+    let region = Region::new(0.1, 0.1, 0.8, 0.6)
+        .unwrap()
+        .with_cutouts(vec![Cutout::new(0.1, 0.2, 0.2, 0.2).unwrap()])
+        .unwrap();
+    let encoded = serde_json::to_string(&region).unwrap();
+    assert!(encoded.contains("\"cutouts\""));
+    let decoded: Region = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, region);
 }
 
 #[test]
@@ -205,9 +298,9 @@ fn translation_context_and_request_validate_text() {
 #[test]
 fn capture_request_rejects_invalid_fps() {
     let region = Region::default();
-    assert!(CaptureRequest::new(4, region).is_ok());
+    assert!(CaptureRequest::new(4, region.clone()).is_ok());
     assert_eq!(
-        CaptureRequest::new(0, region),
+        CaptureRequest::new(0, region.clone()),
         Err(CaptureError::InvalidFps(0))
     );
     assert_eq!(

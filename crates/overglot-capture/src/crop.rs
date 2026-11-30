@@ -36,6 +36,22 @@ pub fn crop_region(source: &Frame, region: Region) -> Result<Frame, CaptureError
             .copy_from_slice(&source.rgba()[source_offset..source_offset + crop_stride]);
     }
 
+    for cutout in region.cutouts() {
+        let cut_left = (cutout.x() * f64::from(frame_width)).round() as u32;
+        let cut_top = (cutout.y() * f64::from(frame_height)).round() as u32;
+        let cut_right = (cutout.right() * f64::from(frame_width)).round() as u32;
+        let cut_bottom = (cutout.bottom() * f64::from(frame_height)).round() as u32;
+        let mask_left = cut_left.max(left).min(right);
+        let mask_top = cut_top.max(top).min(bottom);
+        let mask_right = cut_right.min(right).max(mask_left);
+        let mask_bottom = cut_bottom.min(bottom).max(mask_top);
+        for row in mask_top..mask_bottom {
+            let start = ((row - top) as usize * crop_stride) + (mask_left - left) as usize * 4;
+            let end = start + (mask_right - mask_left) as usize * 4;
+            rgba[start..end].fill(0);
+        }
+    }
+
     Frame::new(source.generation(), source.seq(), width, height, rgba)
         .map_err(|error| CaptureError::InvalidRegion(error.to_string()))
 }

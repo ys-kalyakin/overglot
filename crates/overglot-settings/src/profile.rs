@@ -15,7 +15,8 @@ use overglot_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Config, ConfigError, GeneralConfig, SetupConfig, is_valid_slug, save_toml_atomic,
+    Config, ConfigError, GeneralConfig, RawCutout, SetupConfig, is_valid_slug, parse_cutouts,
+    save_toml_atomic, warn_cutouts,
 };
 
 pub const PROFILE_VERSION: u32 = 1;
@@ -71,7 +72,7 @@ impl Profile {
         Self {
             name: name.into(),
             general: config.general.clone(),
-            region: config.region,
+            region: config.region.clone(),
             setup: if copy_setup {
                 config.setup.clone()
             } else {
@@ -91,7 +92,7 @@ impl Profile {
 
     pub fn apply_to(&self, config: &mut Config) {
         config.general = self.general.clone();
-        config.region = self.region;
+        config.region = self.region.clone();
         config.setup = self.setup.clone();
         config.dialogue.advance_mode = self.advance_mode;
         config.dialogue.text_reveal = self.text_reveal;
@@ -170,14 +171,28 @@ impl Profile {
             );
             default.general.translation_style
         });
-        let region = Region::new(raw.region.x, raw.region.y, raw.region.w, raw.region.h)
-            .unwrap_or_else(|error| {
+        let region = match Region::new(raw.region.x, raw.region.y, raw.region.w, raw.region.h) {
+            Ok(region) => match parse_cutouts(&raw.region.cutouts) {
+                Ok(cutouts) => region
+                    .clone()
+                    .with_cutouts(cutouts)
+                    .unwrap_or_else(|error| {
+                        warn_cutouts(&mut warnings, "profile.region", error);
+                        region
+                    }),
+                Err(error) => {
+                    warn_cutouts(&mut warnings, "profile.region", error);
+                    region
+                }
+            },
+            Err(error) => {
                 warnings.push(format!(
                     "profile.region: invalid value x={} y={} w={} h={}: {error}; using default",
                     raw.region.x, raw.region.y, raw.region.w, raw.region.h
                 ));
-                default.region
-            });
+                default.region.clone()
+            }
+        };
         let advance_mode = match raw.dialogue.advance_mode.as_str() {
             "auto" => AdvanceMode::Auto,
             "manual" => AdvanceMode::Manual,
@@ -286,7 +301,7 @@ impl Profile {
             version: PROFILE_VERSION,
             name: &self.name,
             general: &self.general,
-            region: self.region,
+            region: self.region.clone(),
             dialogue: ProfileDialogue {
                 advance_mode: self.advance_mode,
                 text_reveal: self.text_reveal,
@@ -761,6 +776,7 @@ struct RawProfileRegion {
     y: f64,
     w: f64,
     h: f64,
+    cutouts: Vec<RawCutout>,
 }
 
 impl Default for RawProfileRegion {
@@ -770,6 +786,7 @@ impl Default for RawProfileRegion {
             y: 0.78,
             w: 0.70,
             h: 0.16,
+            cutouts: Vec::new(),
         }
     }
 }

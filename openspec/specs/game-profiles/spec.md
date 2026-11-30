@@ -83,6 +83,35 @@ The system SHALL persist profiles as owner-only TOML files under the XDG configu
 - **WHEN** a profile file and its directory are created
 - **THEN** the file has mode `0600` and the directory has mode `0700`
 
+### Requirement: Per-profile cutouts
+
+The saved subtitle region of each profile SHALL include its cutouts. Switching profiles SHALL apply the active profile's base rectangle and cutouts together. Duplicating a profile SHALL copy its cutouts. A profile without a cutout list SHALL load with no cutouts; an invalid cutout list SHALL be ignored with a warning while the base region remains.
+
+#### Scenario: Cutouts are per profile
+
+- **WHEN** profile A has a cutout and profile B has none
+- **THEN** switching between them applies each profile's own base region and cutouts
+
+#### Scenario: Cutouts persist across restart
+
+- **WHEN** the application restarts with an active profile that has cutouts
+- **THEN** the same cutouts are applied
+
+#### Scenario: Duplicate copies cutouts
+
+- **WHEN** the user duplicates a profile with cutouts
+- **THEN** the new profile has the same base region and cutouts
+
+#### Scenario: Older profile has no cutouts
+
+- **WHEN** a profile file written before cutouts existed is loaded
+- **THEN** its base region is applied with no cutouts
+
+#### Scenario: Invalid cutouts are ignored
+
+- **WHEN** a profile's cutout list is invalid
+- **THEN** the base region remains valid, no cutouts are applied, and the problem is reported
+
 ### Requirement: Per-profile setup state
 The system SHALL keep region and language confirmation per profile while credential and OCR-model readiness remain global. A new profile SHALL start with unconfirmed region and languages; a duplicate SHALL inherit its source's confirmations.
 

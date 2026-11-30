@@ -635,7 +635,7 @@ impl Runtime {
                 self.next_sample_due_ms = now.saturating_add(interval);
                 // OCR and translation work on the confirmed subtitle region,
                 // never on the whole monitor.
-                match crop_region(&frame, self.controller.config().region) {
+                match crop_region(&frame, self.controller.config().region.clone()) {
                     Ok(cropped) => {
                         #[cfg(test)]
                         {
@@ -841,7 +841,7 @@ impl Runtime {
         let region = match self
             .mapping
             .as_ref()
-            .and_then(|mapping| mapping.logical_rect(config.region).ok())
+            .and_then(|mapping| mapping.logical_rect(config.region.clone()).ok())
         {
             Some(region) => region,
             None => match config
@@ -1105,7 +1105,7 @@ impl Runtime {
             return;
         };
         let config = self.controller.config();
-        let Ok(region) = mapping.logical_rect(config.region) else {
+        let Ok(region) = mapping.logical_rect(config.region.clone()) else {
             return;
         };
         if !overlay_would_overlap(mapping.output(), region, config) {
@@ -1811,7 +1811,7 @@ mod tests {
         let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
         let region = Region::new(0.2, 0.7, 0.6, 0.2).expect("region");
         runtime.picker = Some(crate::runtime::test_support::fake_picker(Some(Ok(
-            PickerOutcome::Confirmed(region),
+            PickerOutcome::Confirmed(region.clone()),
         ))));
 
         runtime.poll_picker();
@@ -1828,7 +1828,7 @@ mod tests {
     #[test]
     fn picker_cancel_keeps_the_region_and_the_revision() {
         let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
-        let previous = runtime.controller.config().region;
+        let previous = runtime.controller.config().region.clone();
         runtime.picker = Some(crate::runtime::test_support::fake_picker(Some(Ok(
             PickerOutcome::Cancelled,
         ))));
@@ -1847,7 +1847,7 @@ mod tests {
     #[test]
     fn picker_error_is_reported_without_saving() {
         let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
-        let previous = runtime.controller.config().region;
+        let previous = runtime.controller.config().region.clone();
         runtime.picker = Some(crate::runtime::test_support::fake_picker(Some(Err(
             PickerError::Unavailable("layer-shell".into()),
         ))));

@@ -1,6 +1,6 @@
 use std::fs;
 
-use overglot_core::{AdvanceMode, Region, SourceLanguage, TranslationStyle};
+use overglot_core::{AdvanceMode, Cutout, Region, SourceLanguage, TranslationStyle};
 use overglot_settings::{
     ConfigError, DEFAULT_PROFILE_SLUG, Profile, ProfileStore, SettingsController, SettingsDraft,
     UiLanguage,
@@ -395,6 +395,95 @@ translation_style = "pirate"
 }
 
 #[test]
+fn profile_cutouts_are_optional_and_invalid_lists_fall_back() {
+    let old = Profile::parse_str(
+        r#"
+name = "Old"
+[region]
+x = 0.2
+y = 0.7
+w = 0.6
+h = 0.2
+"#,
+    )
+    .unwrap();
+    assert!(old.1.is_empty(), "{:?}", old.1);
+    assert_eq!(old.0.region, region());
+    assert!(old.0.region.cutouts().is_empty());
+
+    let cutout = Cutout::new(0.2, 0.7, 0.2, 0.1).unwrap();
+    let (profile, warnings) = Profile::parse_str(
+        r#"
+name = "With cutout"
+[region]
+x = 0.2
+y = 0.7
+w = 0.6
+h = 0.2
+
+[[region.cutouts]]
+x = 0.2
+y = 0.7
+w = 0.2
+h = 0.1
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(profile.region.cutouts(), &[cutout]);
+    let toml = profile.to_toml_string().unwrap();
+    assert!(toml.contains("cutouts"), "{toml}");
+    let (roundtrip, warnings) = Profile::parse_str(&toml).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(roundtrip.region, profile.region);
+
+    let (fallen_back, warnings) = Profile::parse_str(
+        r#"
+name = "Interior"
+[region]
+x = 0.2
+y = 0.7
+w = 0.6
+h = 0.2
+
+[[region.cutouts]]
+x = 0.4
+y = 0.75
+w = 0.1
+h = 0.1
+"#,
+    )
+    .unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("profile.region: invalid cutouts"),
+        "{warnings:?}"
+    );
+    assert_eq!(fallen_back.region, region());
+}
+
+#[test]
+fn profile_cutouts_survive_restart_and_duplication() {
+    let (_dir, mut controller) = controller();
+    let saved = region()
+        .with_cutouts(vec![Cutout::new(0.2, 0.7, 0.2, 0.1).unwrap()])
+        .unwrap();
+    controller.set_region(saved.clone()).unwrap();
+
+    let profile_text = fs::read_to_string(controller.profiles_dir().join("default.toml")).unwrap();
+    assert!(profile_text.contains("cutouts"), "{profile_text}");
+    let reloaded = SettingsController::load(controller.path());
+    assert_eq!(reloaded.config().region, saved);
+
+    let slug = controller
+        .duplicate_profile(DEFAULT_PROFILE_SLUG, "Cutout copy")
+        .unwrap();
+    let store = ProfileStore::new(controller.profiles_dir());
+    let (copy, _) = store.load(&slug).unwrap();
+    assert_eq!(copy.region, saved);
+}
+
+#[test]
 fn a_draft_for_another_profile_refuses_to_save() {
     let (_dir, mut controller) = controller();
     controller.create_profile("Game B").unwrap();
@@ -502,7 +591,7 @@ advance_mode = "manual"
     assert!(!controller.config().setup.languages_confirmed);
 
     let new_region = Region::new(0.1, 0.6, 0.8, 0.3).unwrap();
-    controller.set_region(new_region).unwrap();
+    controller.set_region(new_region.clone()).unwrap();
     controller.confirm_languages().unwrap();
     controller
         .update(|config| {

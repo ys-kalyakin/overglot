@@ -206,6 +206,13 @@ x = 0.15
 y = 0.78
 w = 0.70
 h = 0.16
+# Optional edge-attached cutouts excluded from OCR, in monitor fractions.
+# Shift+drag in the fullscreen picker adds them; a new base drag clears them.
+# [[region.cutouts]]
+# x = 0.15
+# y = 0.78
+# w = 0.10
+# h = 0.08
 
 [setup]
 region_confirmed = false
