@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use overglot_core::{Language, OcrError, OcrOutcome, SourceLanguage};
+use overglot_core::{Language, OcrBlock, OcrError, OcrOutcome, PixelRect, SourceLanguage};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::lexicon::{self, Verdict};
@@ -100,6 +100,7 @@ pub fn assemble(mut lines: Vec<TextLine>, options: &TextOptions) -> Result<OcrOu
 
     let confidence =
         lines.iter().map(|line| line.confidence as f64).sum::<f64>() / lines.len() as f64;
+    let blocks = assemble_blocks(&lines, language);
     let text = assemble_physical_lines(lines, language);
     if text.is_empty() {
         return Ok(OcrOutcome::NoText);
@@ -111,6 +112,100 @@ pub fn assemble(mut lines: Vec<TextLine>, options: &TextOptions) -> Result<OcrOu
         return Ok(OcrOutcome::NoText);
     }
     OcrOutcome::from_text(text, confidence as f32, language)
+        .map(|outcome| outcome.with_blocks(blocks))
+}
+
+/// Builds in-place blocks from retained detections. A physical line is split
+/// into separate blocks when the horizontal gap between boxes is large enough
+/// to be a different label rather than a fragment of one label.
+fn assemble_blocks(lines: &[TextLine], language: Language) -> Vec<OcrBlock> {
+    let inline_separator = if language == Language::Ja { "" } else { " " };
+    let vertical_scale = vertical_group_scale(lines);
+    let horizontal_gap = (vertical_scale * 1.25).clamp(8.0, 64.0);
+    let mut rows: Vec<Vec<&TextLine>> = Vec::new();
+    for line in lines {
+        match rows.last_mut() {
+            Some(row)
+                if (line.y - row.first().map_or(line.y, |first| first.y)).abs()
+                    <= vertical_scale =>
+            {
+                row.push(line);
+            }
+            _ => rows.push(vec![line]),
+        }
+    }
+
+    let mut blocks = Vec::new();
+    for row in rows {
+        let mut cluster: Vec<&TextLine> = Vec::new();
+        for line in row {
+            let adjacent = cluster.last().is_none_or(|previous| {
+                previous.width <= 0.0
+                    || line.width <= 0.0
+                    || line.x - (previous.x + previous.width) <= horizontal_gap
+            });
+            if !adjacent && !cluster.is_empty() {
+                push_block(&cluster, inline_separator, &mut blocks);
+                cluster.clear();
+            }
+            cluster.push(line);
+        }
+        if !cluster.is_empty() {
+            push_block(&cluster, inline_separator, &mut blocks);
+        }
+    }
+    blocks
+}
+
+fn push_block(lines: &[&TextLine], separator: &str, blocks: &mut Vec<OcrBlock>) {
+    let joined = lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join(separator);
+    let normalized: String = joined.nfkc().collect();
+    let text = if separator.is_empty() {
+        normalized
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>()
+    } else {
+        normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    if text.is_empty() {
+        return;
+    }
+    let left = lines
+        .iter()
+        .map(|line| line.x)
+        .fold(f64::INFINITY, f64::min);
+    let top = lines
+        .iter()
+        .map(|line| line.y)
+        .fold(f64::INFINITY, f64::min);
+    let right = lines
+        .iter()
+        .map(|line| line.x + line.width)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let bottom = lines
+        .iter()
+        .map(|line| line.y + line.height)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let width = (right - left).max(1.0).round() as u32;
+    let height = (bottom - top).max(1.0).round() as u32;
+    let Ok(rect) = PixelRect::new(
+        left.max(0.0).round() as u32,
+        top.max(0.0).round() as u32,
+        width,
+        height,
+    ) else {
+        return;
+    };
+    let confidence =
+        lines.iter().map(|line| line.confidence as f64).sum::<f64>() / lines.len() as f64;
+    if let Ok(block) = OcrBlock::new(text, confidence as f32, rect) {
+        blocks.push(block);
+    }
 }
 
 /// Joins boxes that share a physical text line with the language's inline
@@ -941,5 +1036,86 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.language(), Some(Language::Ja));
         assert!(outcome.text().is_some());
+    }
+
+    #[test]
+    fn separate_labels_on_one_row_stay_separate_blocks() {
+        let outcome = assemble(
+            vec![
+                TextLine::new("名前", 0.9, 10.0, 10.0).with_box(80.0, 30.0),
+                TextLine::new("レベル", 0.9, 250.0, 10.0).with_box(80.0, 30.0),
+            ],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        let blocks = outcome.blocks().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text(), "名前");
+        assert_eq!(blocks[1].text(), "レベル");
+        assert_eq!(blocks[0].rect(), PixelRect::new(10, 10, 80, 30).unwrap());
+        assert_eq!(blocks[1].rect(), PixelRect::new(250, 10, 80, 30).unwrap());
+    }
+
+    #[test]
+    fn adjacent_fragments_merge_into_one_block() {
+        let outcome = assemble(
+            vec![
+                TextLine::new("Hello", 0.9, 10.0, 10.0).with_box(80.0, 30.0),
+                TextLine::new("world", 0.9, 95.0, 10.0).with_box(80.0, 30.0),
+            ],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        let blocks = outcome.blocks().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text(), "Hello world");
+        assert_eq!(blocks[0].rect(), PixelRect::new(10, 10, 165, 30).unwrap());
+    }
+
+    #[test]
+    fn blocks_are_exposed_in_reading_order_with_frame_coordinates() {
+        let outcome = assemble(
+            vec![
+                TextLine::new("下下", 0.9, 10.0, 60.0).with_box(80.0, 30.0),
+                TextLine::new("上上", 0.9, 30.0, 10.0).with_box(80.0, 30.0),
+            ],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        let blocks = outcome.blocks().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text(), "上上");
+        assert_eq!(blocks[0].rect(), PixelRect::new(30, 10, 80, 30).unwrap());
+        assert_eq!(blocks[1].text(), "下下");
+        assert_eq!(blocks[1].rect(), PixelRect::new(10, 60, 80, 30).unwrap());
+    }
+
+    #[test]
+    fn rejected_detections_have_no_block() {
+        let outcome = assemble(
+            vec![
+                TextLine::new("残すテキスト", 0.9, 10.0, 10.0).with_box(100.0, 30.0),
+                TextLine::new("noise", 0.2, 200.0, 10.0).with_box(100.0, 30.0),
+            ],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.blocks().unwrap().len(), 1);
+        assert_eq!(outcome.blocks().unwrap()[0].text(), "残すテキスト");
+    }
+
+    #[test]
+    fn two_line_subtitle_exposes_two_blocks() {
+        let outcome = assemble(
+            vec![
+                TextLine::new("Yongen-Jaya", 0.9, 10.0, 10.0).with_box(180.0, 30.0),
+                TextLine::new("Backstreets", 0.9, 10.0, 50.0).with_box(180.0, 30.0),
+            ],
+            &TextOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.blocks().unwrap().len(), 2);
+        assert_eq!(outcome.blocks().unwrap()[0].text(), "Yongen-Jaya");
+        assert_eq!(outcome.blocks().unwrap()[1].text(), "Backstreets");
     }
 }

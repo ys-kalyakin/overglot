@@ -11,8 +11,8 @@ use std::{
 use async_trait::async_trait;
 use overglot_capture::mapping::{GeometryMapping, calibrate};
 use overglot_core::{
-    CaptureInfo, EngineKind, Frame, HistoryEntry, OverlayBackend, OverlayError, OverlayEvent,
-    OverlayHandle, OverlayRequest, PanelContent, RedactionRegistry, TranslationError,
+    CaptureInfo, EngineKind, Frame, HistoryEntry, InPlaceContent, OverlayBackend, OverlayError,
+    OverlayEvent, OverlayHandle, OverlayRequest, PanelContent, RedactionRegistry, TranslationError,
     TranslationRequest, Translator,
 };
 use overglot_i18n::Language;
@@ -28,6 +28,7 @@ use crate::region_picker::ActivePicker;
 use crate::translation_service::TranslationService;
 
 pub(super) type ShownPanels = Arc<Mutex<Vec<PanelContent>>>;
+pub(super) type ShownInPlace = Arc<Mutex<Vec<InPlaceContent>>>;
 pub(super) type HideCount = Arc<Mutex<usize>>;
 pub(super) type OverlayEvents = Arc<Mutex<VecDeque<OverlayEvent>>>;
 pub(super) type OverlayCreates = Arc<Mutex<usize>>;
@@ -36,6 +37,7 @@ pub(super) type OverlayRequests = Arc<Mutex<Vec<OverlayRequest>>>;
 
 pub(super) struct FakeOverlay {
     shown: ShownPanels,
+    shown_in_place: ShownInPlace,
     hides: HideCount,
     events: OverlayEvents,
     poll_gate: OverlayPollGate,
@@ -44,6 +46,11 @@ pub(super) struct FakeOverlay {
 impl OverlayHandle for FakeOverlay {
     fn show(&mut self, panel: &PanelContent) -> Result<(), OverlayError> {
         self.shown.lock().unwrap().push(panel.clone());
+        Ok(())
+    }
+
+    fn show_in_place(&mut self, content: &InPlaceContent) -> Result<(), OverlayError> {
+        self.shown_in_place.lock().unwrap().push(content.clone());
         Ok(())
     }
 
@@ -69,6 +76,7 @@ impl OverlayHandle for FakeOverlay {
 
 pub(super) struct FakeOverlayBackend {
     shown: ShownPanels,
+    shown_in_place: ShownInPlace,
     hides: HideCount,
     events: OverlayEvents,
     poll_gate: OverlayPollGate,
@@ -86,6 +94,7 @@ impl OverlayBackend for FakeOverlayBackend {
         self.requests.lock().unwrap().push(request);
         Ok(Box::new(FakeOverlay {
             shown: Arc::clone(&self.shown),
+            shown_in_place: Arc::clone(&self.shown_in_place),
             hides: Arc::clone(&self.hides),
             events: Arc::clone(&self.events),
             poll_gate: Arc::clone(&self.poll_gate),
@@ -259,6 +268,7 @@ fn test_runtime_fixture() -> (
     OverlayCreates,
     OverlayPollGate,
     OverlayRequests,
+    ShownInPlace,
 ) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -270,6 +280,7 @@ fn test_runtime_fixture() -> (
     let controller = SettingsController::load(path);
     let mut runtime = Runtime::new(controller, RedactionRegistry::default());
     let shown = Arc::new(Mutex::new(Vec::new()));
+    let shown_in_place = Arc::new(Mutex::new(Vec::new()));
     let hides = Arc::new(Mutex::new(0));
     let events = Arc::new(Mutex::new(VecDeque::new()));
     let creates = Arc::new(Mutex::new(0));
@@ -277,12 +288,14 @@ fn test_runtime_fixture() -> (
     let requests = Arc::new(Mutex::new(Vec::new()));
     runtime.overlay = Some(Box::new(FakeOverlay {
         shown: shown.clone(),
+        shown_in_place: shown_in_place.clone(),
         hides: hides.clone(),
         events: events.clone(),
         poll_gate: poll_gate.clone(),
     }));
     runtime.overlay_backend = Box::new(FakeOverlayBackend {
         shown: shown.clone(),
+        shown_in_place: shown_in_place.clone(),
         hides: hides.clone(),
         events: events.clone(),
         poll_gate: poll_gate.clone(),
@@ -298,7 +311,16 @@ fn test_runtime_fixture() -> (
         )
         .expect("translation service"),
     );
-    (runtime, shown, hides, events, creates, poll_gate, requests)
+    (
+        runtime,
+        shown,
+        hides,
+        events,
+        creates,
+        poll_gate,
+        requests,
+        shown_in_place,
+    )
 }
 
 pub(super) fn test_runtime_with_overlay() -> (
@@ -309,14 +331,20 @@ pub(super) fn test_runtime_with_overlay() -> (
     OverlayCreates,
     OverlayPollGate,
 ) {
-    let (runtime, shown, hides, events, creates, poll_gate, _) = test_runtime_fixture();
+    let (runtime, shown, hides, events, creates, poll_gate, _, _) = test_runtime_fixture();
     (runtime, shown, hides, events, creates, poll_gate)
 }
 
 pub(super) fn test_runtime_with_recorded_requests()
 -> (Runtime, ShownPanels, HideCount, OverlayRequests) {
-    let (runtime, shown, hides, _, _, _, requests) = test_runtime_fixture();
+    let (runtime, shown, hides, _, _, _, requests, _) = test_runtime_fixture();
     (runtime, shown, hides, requests)
+}
+
+pub(super) fn test_runtime_with_in_place_overlay()
+-> (Runtime, ShownPanels, ShownInPlace, OverlayRequests) {
+    let (runtime, shown, _, _, _, _, requests, shown_in_place) = test_runtime_fixture();
+    (runtime, shown, shown_in_place, requests)
 }
 
 pub(super) fn test_runtime() -> (Runtime, ShownPanels, HideCount) {

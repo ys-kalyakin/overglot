@@ -11,8 +11,8 @@ use std::{
 
 use overglot_capture::{mapping::GeometryMapping, portal::CaptureCancel};
 use overglot_core::{
-    CaptureBackend, CaptureInfo, FrameSource, OverlayBackend, OverlayHandle, PanelContent,
-    RedactionRegistry,
+    CaptureBackend, CaptureInfo, FrameSource, InPlaceContent, OverlayBackend, OverlayHandle,
+    OverlayMode, PanelContent, RedactionRegistry,
 };
 use overglot_i18n::{Language, resolve};
 use overglot_ocr::models::{ModelManager, ModelManifest, default_models_root};
@@ -84,6 +84,8 @@ pub struct Runtime {
     capture_exclusion: Option<KwinCaptureExclusion>,
     capture_exclusion_state: CaptureExclusionState,
     latest_panel: Option<PanelContent>,
+    latest_in_place: Option<InPlaceContent>,
+    overlay_mode: OverlayMode,
     capture_backend: Option<Box<dyn CaptureBackend>>,
     capture: Option<Box<dyn FrameSource>>,
     capture_info: Option<CaptureInfo>,
@@ -207,6 +209,8 @@ impl Runtime {
             capture_exclusion: None,
             capture_exclusion_state,
             latest_panel: None,
+            latest_in_place: None,
+            overlay_mode: OverlayMode::Panel,
             capture_backend: None,
             capture: None,
             capture_info: None,
@@ -568,6 +572,7 @@ impl Runtime {
         let text_reveal = config.dialogue.text_reveal;
         let active_sample_ms = 1000 / u64::from(config.capture.fps.max(1));
         PipelineConfig {
+            overlay_mode: config.overlay.mode,
             settle_ms: text_reveal.effective_settle_ms(config.pipeline.settle_ms),
             growth_settle_ms: text_reveal
                 .effective_growth_settle_ms(config.pipeline.growth_settle_ms),
@@ -633,8 +638,8 @@ impl Runtime {
     }
 
     fn on_settings_changed(&mut self) {
-        let reader_panel = if self.history_reader.is_some() {
-            self.latest_panel.clone()
+        let reader_view = if self.history_reader.is_some() {
+            self.latest_overlay()
         } else {
             None
         };
@@ -749,8 +754,11 @@ impl Runtime {
         self.refresh_tray_profiles();
         self.ensure_ready();
         self.stop_capture_exclusion_if_unneeded();
-        if self.history_reader.is_some() && self.latest_panel.is_none() {
-            self.latest_panel = reader_panel;
+        if self.history_reader.is_some()
+            && self.latest_panel.is_none()
+            && self.latest_in_place.is_none()
+        {
+            self.store_latest_overlay(reader_view);
         }
     }
 

@@ -32,11 +32,12 @@ pub use geometry::{
 };
 pub use history::{HistoryEntry, HistoryState};
 pub use language::{Language, SourceLanguage, SourceLanguageError};
-pub use ocr::{OcrEngine, OcrError, OcrOutcome};
+pub use ocr::{OcrBlock, OcrEngine, OcrError, OcrOutcome};
 pub use overlay::{
-    AdvanceMode, ManualPosition, OutputInfo, OverlayBackend, OverlayError, OverlayEvent,
-    OverlayHandle, OverlayPlacement, OverlayPosition, OverlayRequest, OverlayStyle, PanelContent,
-    PanelEntry, PanelEntryKind, PlaceholderMode, TextRevealMode,
+    AdvanceMode, InPlaceBlock, InPlaceContent, ManualPosition, OutputInfo, OverlayBackend,
+    OverlayError, OverlayEvent, OverlayHandle, OverlayMode, OverlayPlacement, OverlayPosition,
+    OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind, PlaceholderMode,
+    TextRevealMode,
 };
 pub use secret::{RedactingWriter, RedactionRegistry, SecretString};
 pub use status::{Stage, StatusEvent};

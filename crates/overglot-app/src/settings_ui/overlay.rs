@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Layout, RichText, ScrollArea, Stroke, Vec2,
 };
 use overglot_core::{
-    AdvanceMode, OutputInfo, OverlayPlacement, OverlayPosition, PlaceholderMode, Rgba,
+    AdvanceMode, OutputInfo, OverlayMode, OverlayPlacement, OverlayPosition, PlaceholderMode, Rgba,
     TextRevealMode,
 };
 use overglot_i18n::{Key, Language};
@@ -65,6 +65,7 @@ impl SettingsApp {
         let current = self.draft.config().overlay.position;
         let has_manual = current.manual.is_some();
         let mut placement = current.placement;
+        let in_place = self.draft.config().overlay.mode == OverlayMode::InPlace;
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::section_title(
@@ -72,49 +73,53 @@ impl SettingsApp {
                     Key::OverlayPreviewTitle.text(self.language),
                     Some(Key::OverlayPreviewHelp.text(self.language)),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .checkbox(
-                            &mut show_pending,
-                            Key::OverlayPreviewPending.text(self.language),
-                        )
-                        .changed()
-                    {
-                        self.preview.state_mut().show_pending = show_pending;
-                    }
-                    if ui
-                        .checkbox(
-                            &mut show_history,
-                            Key::OverlayPreviewHistory.text(self.language),
-                        )
-                        .changed()
-                    {
-                        self.preview.state_mut().show_history = show_history;
-                    }
-                });
+                if !in_place {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .checkbox(
+                                &mut show_pending,
+                                Key::OverlayPreviewPending.text(self.language),
+                            )
+                            .changed()
+                        {
+                            self.preview.state_mut().show_pending = show_pending;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut show_history,
+                                Key::OverlayPreviewHistory.text(self.language),
+                            )
+                            .changed()
+                        {
+                            self.preview.state_mut().show_history = show_history;
+                        }
+                    });
+                }
             });
-            if theme::segmented(
-                ui,
-                &mut placement,
-                &[
-                    (
-                        OverlayPlacement::Below,
-                        Key::PlacementBelow.text(self.language),
-                    ),
-                    (
-                        OverlayPlacement::Above,
-                        Key::PlacementAbove.text(self.language),
-                    ),
-                    (
-                        OverlayPlacement::Overlay,
-                        Key::PlacementOverlay.text(self.language),
-                    ),
-                    (
-                        OverlayPlacement::Manual,
-                        Key::PlacementManual.text(self.language),
-                    ),
-                ],
-            ) {
+            if !in_place
+                && theme::segmented(
+                    ui,
+                    &mut placement,
+                    &[
+                        (
+                            OverlayPlacement::Below,
+                            Key::PlacementBelow.text(self.language),
+                        ),
+                        (
+                            OverlayPlacement::Above,
+                            Key::PlacementAbove.text(self.language),
+                        ),
+                        (
+                            OverlayPlacement::Overlay,
+                            Key::PlacementOverlay.text(self.language),
+                        ),
+                        (
+                            OverlayPlacement::Manual,
+                            Key::PlacementManual.text(self.language),
+                        ),
+                    ],
+                )
+            {
                 if placement == OverlayPlacement::Manual && !has_manual {
                     self.positioner_message =
                         Some(Key::OverlayPreviewPlaceFirst.text(self.language).to_owned());
@@ -127,8 +132,13 @@ impl SettingsApp {
             let style = self.draft.config().overlay.style.clone();
             let position = self.draft.config().overlay.position;
             let output = self.preview_output();
-            self.preview
-                .show_canvas(ui, &style, &position, &output, self.language);
+            if in_place {
+                self.preview
+                    .show_in_place_canvas(ui, &style, &output, self.language);
+            } else {
+                self.preview
+                    .show_canvas(ui, &style, &position, &output, self.language);
+            }
             if let Some(caption) = self.preview.caption() {
                 theme::help_text(ui, caption);
             }
@@ -140,6 +150,18 @@ impl SettingsApp {
     }
 
     fn overlay_inspector(&mut self, ui: &mut egui::Ui) {
+        self.overlay_mode_card(ui);
+        if !panel_controls_visible(self.draft.config().overlay.mode) {
+            ui.add_space(12.0);
+            self.overlay_text_card(ui);
+            ui.add_space(12.0);
+            self.in_place_min_visible_card(ui);
+            ui.add_space(12.0);
+            self.in_place_previous_card(ui);
+            ui.add_space(12.0);
+            theme::help_text(ui, Key::OverlayModePanelOnly.text(self.language));
+            return;
+        }
         let current = presets::current(&self.draft.config().overlay.style);
         theme::card(ui, |ui| {
             theme::section_title(
@@ -300,46 +322,7 @@ impl SettingsApp {
         });
 
         ui.add_space(12.0);
-        theme::card(ui, |ui| {
-            theme::section_title(ui, Key::OverlayTextTitle.text(self.language), None);
-            self.font_family_picker(ui);
-            ui.add_space(4.0);
-            self.draft.edit_if_changed(|config| {
-                let mut changed = false;
-                let mut size = config.overlay.style.font_size;
-                ui.horizontal(|ui| {
-                    if ui.button("A−").clicked() {
-                        size = (size - 1.0).max(6.0);
-                        changed = true;
-                    }
-                    ui.label(
-                        RichText::new(format!("{size:.0} px"))
-                            .monospace()
-                            .color(theme::TEXT),
-                    );
-                    if ui.button("A+").clicked() {
-                        size = (size + 1.0).min(72.0);
-                        changed = true;
-                    }
-                });
-                if changed {
-                    config.overlay.style.font_size = size;
-                }
-                changed |= theme::slider_row(
-                    ui,
-                    Key::OverlayTextSize.text(self.language),
-                    &mut config.overlay.style.font_size,
-                    6.0..=72.0,
-                    " px",
-                );
-                changed |= color_edit(
-                    ui,
-                    Key::OverlayTextColor.text(self.language),
-                    &mut config.overlay.style.text_color,
-                );
-                changed
-            });
-        });
+        self.overlay_text_card(ui);
 
         ui.add_space(12.0);
         theme::card(ui, |ui| {
@@ -367,7 +350,6 @@ impl SettingsApp {
                     0.0..=64.0,
                     " px",
                 );
-                changed |= background_edit(ui, &mut config.overlay.style.background, self.language);
                 changed
             });
         });
@@ -552,6 +534,131 @@ impl SettingsApp {
             {
                 self.draft.edit(presets::reset_overlay_section);
             }
+        });
+    }
+
+    fn in_place_min_visible_card(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                Key::OverlayBehaviorTitle.text(self.language),
+                Some(Key::OverlayInPlaceMinVisibleHelp.text(self.language)),
+            );
+            self.draft.edit_if_changed(|config| {
+                theme::slider_row(
+                    ui,
+                    Key::OverlayMinVisible.text(self.language),
+                    &mut config.dialogue.min_visible_ms,
+                    0..=10_000,
+                    " мс",
+                )
+            });
+        });
+    }
+
+    fn in_place_previous_card(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                Key::OverlayInPlacePreviousTitle.text(self.language),
+                Some(Key::OverlayInPlacePreviousHelp.text(self.language)),
+            );
+            self.draft.edit_if_changed(|config| {
+                let mut changed = false;
+                let mut percent = config.overlay.style.previous_alpha * 100.0;
+                changed |= theme::slider_row(
+                    ui,
+                    Key::OverlayInPlacePreviousOpacity.text(self.language),
+                    &mut percent,
+                    0.0..=100.0,
+                    " %",
+                );
+                if changed {
+                    config.overlay.style.previous_alpha = (percent / 100.0).clamp(0.0, 1.0);
+                }
+                changed |= theme::slider_row(
+                    ui,
+                    Key::OverlayInPlacePreviousDuration.text(self.language),
+                    &mut config.pipeline.linger_ms,
+                    0..=60_000,
+                    " мс",
+                );
+                changed
+            });
+        });
+    }
+
+    fn overlay_mode_card(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                Key::OverlayModeTitle.text(self.language),
+                Some(Key::OverlayModeHelp.text(self.language)),
+            );
+            let mut mode = self.draft.config().overlay.mode;
+            if theme::segmented(
+                ui,
+                &mut mode,
+                &[
+                    (
+                        OverlayMode::Panel,
+                        Key::OverlayModePanel.text(self.language),
+                    ),
+                    (
+                        OverlayMode::InPlace,
+                        Key::OverlayModeInPlace.text(self.language),
+                    ),
+                ],
+            ) {
+                self.draft.edit(|config| config.overlay.mode = mode);
+            }
+            if mode == OverlayMode::InPlace {
+                theme::help_text(ui, Key::OverlayModeInPlaceHelp.text(self.language));
+            }
+        });
+    }
+
+    fn overlay_text_card(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, |ui| {
+            theme::section_title(ui, Key::OverlayTextTitle.text(self.language), None);
+            self.font_family_picker(ui);
+            ui.add_space(4.0);
+            self.draft.edit_if_changed(|config| {
+                let mut changed = false;
+                let mut size = config.overlay.style.font_size;
+                ui.horizontal(|ui| {
+                    if ui.button("A−").clicked() {
+                        size = (size - 1.0).max(6.0);
+                        changed = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("{size:.0} px"))
+                            .monospace()
+                            .color(theme::TEXT),
+                    );
+                    if ui.button("A+").clicked() {
+                        size = (size + 1.0).min(72.0);
+                        changed = true;
+                    }
+                });
+                if changed {
+                    config.overlay.style.font_size = size;
+                }
+                changed |= theme::slider_row(
+                    ui,
+                    Key::OverlayTextSize.text(self.language),
+                    &mut config.overlay.style.font_size,
+                    6.0..=72.0,
+                    " px",
+                );
+                changed |= color_edit(
+                    ui,
+                    Key::OverlayTextColor.text(self.language),
+                    &mut config.overlay.style.text_color,
+                );
+                changed |= background_edit(ui, &mut config.overlay.style.background, self.language);
+                changed
+            });
         });
     }
 
@@ -741,6 +848,10 @@ pub(crate) fn position_source_label(
     }
 }
 
+pub(crate) fn panel_controls_visible(mode: OverlayMode) -> bool {
+    mode == OverlayMode::Panel
+}
+
 pub(crate) fn use_wide_layout(content_width: f32) -> bool {
     content_width >= 820.0
 }
@@ -762,6 +873,29 @@ mod tests {
         assert!(!use_wide_layout(536.0));
         assert!(use_wide_layout(820.0));
         assert!(use_wide_layout(900.0));
+    }
+
+    #[test]
+    fn panel_only_controls_are_hidden_in_place() {
+        assert!(panel_controls_visible(OverlayMode::Panel));
+        assert!(!panel_controls_visible(OverlayMode::InPlace));
+    }
+
+    #[test]
+    fn display_mode_has_user_facing_labels() {
+        use overglot_core::OverlayMode;
+
+        assert!(OverlayMode::Panel.as_str() == "panel");
+        assert!(OverlayMode::InPlace.as_str() == "in_place");
+        assert_eq!(
+            Key::OverlayModeInPlace.text(Language::Russian),
+            "Поверх текста"
+        );
+        assert_eq!(Key::OverlayModePanel.text(Language::English), "Panel");
+        assert_eq!(
+            Key::OverlayModePanelOnly.text(Language::Russian),
+            "Эти настройки относятся только к режиму панели."
+        );
     }
 
     #[test]

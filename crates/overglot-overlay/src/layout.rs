@@ -3,10 +3,12 @@ use std::{
     sync::OnceLock,
 };
 
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, fontdb};
+use cosmic_text::{
+    Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, fontdb,
+};
 use overglot_core::{
-    HistoryEntry, HistoryState, OverlayError, OverlayStyle, PanelContent, PanelEntry,
-    PanelEntryKind, PlaceholderMode, Rgba,
+    HistoryEntry, HistoryState, InPlaceContent, OverlayError, OverlayStyle, PanelContent,
+    PanelEntry, PanelEntryKind, PlaceholderMode, Rgba,
 };
 use overglot_i18n::{Key, Language};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
@@ -248,6 +250,22 @@ impl PanelScratch {
                 })
             })
             .collect()
+    }
+}
+
+/// Reusable render state for the region-sized in-place surface. Every update
+/// repaints the whole transparent surface because cards move with their source
+/// blocks and cannot be addressed as panel slots.
+#[derive(Default)]
+pub struct InPlaceScratch {
+    surface: Option<Pixmap>,
+    content_version: u64,
+}
+
+impl InPlaceScratch {
+    /// Premultiplied RGBA pixels of the last in-place surface.
+    pub fn pixels(&self) -> Option<&[u8]> {
+        self.surface.as_ref().map(Pixmap::data)
     }
 }
 
@@ -683,6 +701,152 @@ impl TextRenderer {
         })
     }
 
+    /// Rasterizes translated blocks over a transparent region-sized surface.
+    /// Each block gets an opaque square patch on the configured background;
+    /// text wraps, shrinks to a legibility floor, then ellipsizes.
+    pub fn render_in_place_into(
+        &mut self,
+        content: &InPlaceContent,
+        style: &OverlayStyle,
+        width: u32,
+        height: u32,
+        scratch: &mut InPlaceScratch,
+    ) -> Result<PanelRender, OverlayError> {
+        style.validate()?;
+        if content.is_empty() {
+            return Err(OverlayError::Render("empty in-place content".into()));
+        }
+        if width == 0 || height == 0 {
+            return Err(OverlayError::Render("in-place surface is empty".into()));
+        }
+        let previous_content_version = scratch.content_version;
+        if scratch
+            .surface
+            .as_ref()
+            .is_none_or(|pixmap| pixmap.width() != width || pixmap.height() != height)
+        {
+            scratch.surface =
+                Some(Pixmap::new(width, height).ok_or_else(|| {
+                    OverlayError::Render("could not allocate card surface".into())
+                })?);
+        }
+        let pixmap = scratch
+            .surface
+            .as_mut()
+            .ok_or_else(|| OverlayError::Render("card surface is missing".into()))?;
+        pixmap.data_mut().fill(0);
+
+        let faint = (style.previous_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if let Some(previous) = content.previous() {
+            self.draw_in_place_block(pixmap, previous, style, faint, width, height)?;
+        }
+        for block in content.blocks() {
+            self.draw_in_place_block(pixmap, block, style, 255, width, height)?;
+        }
+        scratch.content_version = scratch.content_version.saturating_add(1);
+        Ok(PanelRender {
+            width,
+            height,
+            lines: 0,
+            text_width: 0.0,
+            damage: RenderDamage::Full,
+            content_version: scratch.content_version,
+            previous_content_version,
+        })
+    }
+
+    fn draw_in_place_block(
+        &mut self,
+        pixmap: &mut Pixmap,
+        block: &overglot_core::InPlaceBlock,
+        style: &OverlayStyle,
+        alpha: u8,
+        width: u32,
+        height: u32,
+    ) -> Result<(), OverlayError> {
+        let source = block.rect();
+        let left = source.x().min(width.saturating_sub(1));
+        let top = source.y().min(height.saturating_sub(1));
+        let right = source.right().min(width);
+        let bottom = source.bottom().min(height);
+        if right <= left || bottom <= top {
+            return Ok(());
+        }
+        let [red, green, blue, _] = style.background.0;
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(red, green, blue, alpha);
+        paint.anti_alias = false;
+        let card = Rect::from_xywh(
+            left as f32,
+            top as f32,
+            (right - left) as f32,
+            (bottom - top) as f32,
+        )
+        .ok_or_else(|| OverlayError::Render("card rectangle is invalid".into()))?;
+        pixmap.fill_rect(card, &paint, Transform::identity(), None);
+
+        let padding = in_place_padding(style, right - left, bottom - top);
+        let available_width = ((right - left) as f32 - 2.0 * padding).max(1.0);
+        let available_height = ((bottom - top) as f32 - 2.0 * padding).max(1.0);
+        let (mut buffer, _, _, fitted_size) =
+            self.fit_card_text(block.text(), style, available_width, available_height)?;
+        tracing::debug!(
+            x = left,
+            y = top,
+            width = right - left,
+            height = bottom - top,
+            fitted_size,
+            alpha,
+            text = block.text(),
+            "in-place card fit"
+        );
+        let text_color = style.text_color.0;
+        draw_buffer_at(
+            &mut self.font_system,
+            &mut self.swash,
+            pixmap,
+            &mut buffer,
+            (left as f32 + padding).round() as i32,
+            (top as f32 + padding).round() as i32,
+            [text_color[0], text_color[1], text_color[2]],
+            (u16::from(text_color[3]) * u16::from(alpha) / 255) as u8,
+        );
+        Ok(())
+    }
+
+    /// Padding is capped relative to the OCR box. A fixed padding larger than
+    /// a short box would leave no line height and force the font to its floor.
+    fn fit_card_text(
+        &mut self,
+        text: &str,
+        style: &OverlayStyle,
+        available_width: f32,
+        available_height: f32,
+    ) -> Result<(Buffer, usize, f32, f32), OverlayError> {
+        let floor = in_place_font_floor(style, available_height);
+        let mut size = in_place_font_size(style, available_height).max(floor);
+        loop {
+            let mut candidate = style.clone();
+            candidate.font_size = size;
+            let line_height = size * 1.25;
+            let max_lines = (available_height / line_height).floor().max(1.0) as usize;
+            let family = resolved_family(&self.font_system, &candidate);
+            let metrics = Metrics::new(size, line_height);
+            let buffer =
+                self.shape_aligned(text, metrics, available_width, family, Some(Align::Center));
+            let (lines, width) = measure(&buffer);
+            if lines <= max_lines && lines as f32 * line_height <= available_height + 0.5 {
+                return Ok((buffer, lines, width, size));
+            }
+            if size <= floor + f32::EPSILON {
+                let fitted =
+                    self.shape_fitted_centered(text, &candidate, available_width, max_lines)?;
+                return Ok((fitted.0, fitted.1, fitted.2, size));
+            }
+            size = (size - 2.0).max(floor);
+        }
+    }
+
     /// Shapes `text`, truncating it with an ellipsis when it needs more than
     /// `max_lines`. Returns the buffer, its line count, and its widest line.
     fn shape_fitted(
@@ -692,14 +856,39 @@ impl TextRenderer {
         available_width: f32,
         max_lines: usize,
     ) -> Result<(Buffer, usize, f32), OverlayError> {
-        self.ensure_shape_signature(style, available_width);
-        if let Some(cached) = self.shapes.get(text, max_lines) {
-            return Ok((cached.buffer, cached.lines, cached.width));
+        self.shape_fitted_aligned(text, style, available_width, max_lines, None)
+    }
+
+    /// In-place cards center each line inside the card. Panels keep the
+    /// shared left-aligned cache, so centered shapes bypass it.
+    fn shape_fitted_centered(
+        &mut self,
+        text: &str,
+        style: &OverlayStyle,
+        available_width: f32,
+        max_lines: usize,
+    ) -> Result<(Buffer, usize, f32), OverlayError> {
+        self.shape_fitted_aligned(text, style, available_width, max_lines, Some(Align::Center))
+    }
+
+    fn shape_fitted_aligned(
+        &mut self,
+        text: &str,
+        style: &OverlayStyle,
+        available_width: f32,
+        max_lines: usize,
+        align: Option<Align>,
+    ) -> Result<(Buffer, usize, f32), OverlayError> {
+        if align.is_none() {
+            self.ensure_shape_signature(style, available_width);
+            if let Some(cached) = self.shapes.get(text, max_lines) {
+                return Ok((cached.buffer, cached.lines, cached.width));
+            }
         }
 
         let family = resolved_family(&self.font_system, style);
         let metrics = Metrics::new(style.font_size, style.font_size * 1.25);
-        let buffer = self.shape(text, metrics, available_width, family);
+        let buffer = self.shape_aligned(text, metrics, available_width, family, align);
         let (lines, width) = measure(&buffer);
         let (buffer, lines, width) = if lines <= max_lines {
             (buffer, lines, width)
@@ -711,7 +900,8 @@ impl TextRenderer {
             while low <= high {
                 let mid = (low + high) / 2;
                 let candidate = truncate_with_ellipsis(&chars, mid);
-                let shaped = self.shape(&candidate, metrics, available_width, family);
+                let shaped =
+                    self.shape_aligned(&candidate, metrics, available_width, family, align);
                 if measure(&shaped).0 <= max_lines {
                     best = mid;
                     low = mid + 1;
@@ -721,20 +911,22 @@ impl TextRenderer {
             }
             let best = best.max(1);
             let candidate = truncate_with_ellipsis(&chars, best);
-            let shaped = self.shape(&candidate, metrics, available_width, family);
+            let shaped = self.shape_aligned(&candidate, metrics, available_width, family, align);
             let (lines, width) = measure(&shaped);
             (shaped, lines, width)
         };
 
-        self.shapes.insert(
-            text.to_owned(),
-            max_lines,
-            CachedShape {
-                buffer: buffer.clone(),
-                lines,
-                width,
-            },
-        );
+        if align.is_none() {
+            self.shapes.insert(
+                text.to_owned(),
+                max_lines,
+                CachedShape {
+                    buffer: buffer.clone(),
+                    lines,
+                    width,
+                },
+            );
+        }
         Ok((buffer, lines, width))
     }
 
@@ -788,16 +980,17 @@ impl TextRenderer {
         }
     }
 
-    fn shape(
+    fn shape_aligned(
         &mut self,
         text: &str,
         metrics: Metrics,
         available_width: f32,
         family: Family<'_>,
+        align: Option<Align>,
     ) -> Buffer {
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(Some(available_width), None);
-        buffer.set_text(text, &Attrs::new().family(family), Shaping::Advanced, None);
+        buffer.set_text(text, &Attrs::new().family(family), Shaping::Advanced, align);
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
     }
@@ -1285,6 +1478,29 @@ pub fn render_panel(
     TextRenderer::new().render_panel(panel, style, output_width)
 }
 
+fn in_place_padding(style: &OverlayStyle, width: u32, height: u32) -> f32 {
+    style
+        .padding
+        .max(0.0)
+        .min(width as f32 * 0.08)
+        .min(height as f32 * 0.06)
+        .min((width.saturating_sub(1)) as f32 / 2.0)
+        .min((height.saturating_sub(1)) as f32 / 2.0)
+}
+
+/// In-place cards replace text whose size follows the game, not the panel
+/// setting. Use the card height as the target while limiting growth so a tall
+/// box does not look oversized. Never shrink below what the configured text
+/// size allows, unless the card itself is shorter than one line.
+fn in_place_font_floor(style: &OverlayStyle, available_height: f32) -> f32 {
+    (available_height / 1.25).min(style.font_size).max(10.0)
+}
+
+fn in_place_font_size(style: &OverlayStyle, available_height: f32) -> f32 {
+    in_place_font_floor(style, available_height)
+        .max((available_height / 1.25).min(style.font_size * 1.5))
+}
+
 fn default_render_height(style: &OverlayStyle, output_width: u32) -> Result<u32, OverlayError> {
     let maximum = PanelLayout::new(style, output_width)?;
     let line_height = style.font_size * 1.25;
@@ -1317,6 +1533,7 @@ fn rounded_rect(width: f32, height: f32, radius: f32) -> Option<tiny_skia::Path>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use overglot_core::{InPlaceBlock, PixelRect};
 
     #[test]
     fn font_families_are_deduplicated_case_insensitively_and_sorted() {
@@ -1357,6 +1574,160 @@ mod tests {
             padding: 8.0,
             ..OverlayStyle::default()
         }
+    }
+
+    #[test]
+    fn in_place_render_draws_opaque_cards_and_transparent_gaps() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = InPlaceScratch::default();
+        let mut style = test_style();
+        style.background = Rgba([10, 20, 30, 80]);
+        let content = InPlaceContent::new(vec![
+            InPlaceBlock::new("Имя", PixelRect::new(10, 10, 80, 30).unwrap()).unwrap(),
+            InPlaceBlock::new("Уровень", PixelRect::new(120, 60, 60, 30).unwrap()).unwrap(),
+        ]);
+
+        let render = renderer
+            .render_in_place_into(&content, &style, 200, 100, &mut scratch)
+            .unwrap();
+
+        assert_eq!((render.width, render.height), (200, 100));
+        let pixels = scratch.pixels().unwrap();
+        let pixel = |x: u32, y: u32| {
+            let index = ((y * 200 + x) * 4) as usize;
+            &pixels[index..index + 4]
+        };
+        assert_eq!(pixel(10, 10), &[10, 20, 30, 255]);
+        assert_eq!(pixel(89, 39), &[10, 20, 30, 255]);
+        assert_eq!(pixel(100, 50)[3], 0);
+    }
+
+    #[test]
+    fn in_place_draws_the_previous_card_semi_transparent() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = InPlaceScratch::default();
+        let mut style = test_style();
+        style.background = Rgba([10, 20, 30, 80]);
+        style.previous_alpha = 0.5;
+        let content = InPlaceContent::new(vec![
+            InPlaceBlock::new("Сейчас", PixelRect::new(10, 60, 100, 30).unwrap()).unwrap(),
+        ])
+        .with_previous(
+            InPlaceBlock::new("Было", PixelRect::new(10, 10, 100, 30).unwrap()).unwrap(),
+        );
+
+        renderer
+            .render_in_place_into(&content, &style, 200, 100, &mut scratch)
+            .unwrap();
+
+        let pixels = scratch.pixels().unwrap();
+        let alpha = |x: u32, y: u32| pixels[((y * 200 + x) * 4 + 3) as usize];
+        assert_eq!(alpha(10, 10), 128);
+        assert_eq!(alpha(10, 60), 255);
+    }
+
+    #[test]
+    fn short_in_place_cards_do_not_collapse_to_the_font_floor() {
+        let mut renderer = TextRenderer::new();
+        let style = OverlayStyle {
+            font_size: 28.0,
+            padding: 12.0,
+            ..test_style()
+        };
+        let padding = in_place_padding(&style, 180, 40);
+        let (_, _, _, size) = renderer
+            .fit_card_text(
+                "Короткая реплика",
+                &style,
+                180.0 - 2.0 * padding,
+                40.0 - 2.0 * padding,
+            )
+            .unwrap();
+        assert!(
+            size >= 24.0,
+            "a 40 px card must keep a readable font, fitted {size} px"
+        );
+    }
+
+    #[test]
+    fn tall_in_place_cards_use_a_larger_font() {
+        let mut renderer = TextRenderer::new();
+        let style = OverlayStyle {
+            font_size: 28.0,
+            padding: 12.0,
+            ..test_style()
+        };
+        let padding = in_place_padding(&style, 600, 68);
+        let (_, _, _, size) = renderer
+            .fit_card_text(
+                "Короткая реплика",
+                &style,
+                600.0 - 2.0 * padding,
+                68.0 - 2.0 * padding,
+            )
+            .unwrap();
+        assert!(
+            size > style.font_size,
+            "a tall card should use the space, got {size} px"
+        );
+    }
+
+    #[test]
+    fn in_place_card_text_is_centered() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = InPlaceScratch::default();
+        let mut style = test_style();
+        style.background = Rgba([10, 20, 30, 255]);
+        style.text_color = Rgba([255, 255, 255, 255]);
+        let content = InPlaceContent::new(vec![
+            InPlaceBlock::new("Я", PixelRect::new(0, 0, 400, 80).unwrap()).unwrap(),
+        ]);
+
+        renderer
+            .render_in_place_into(&content, &style, 400, 80, &mut scratch)
+            .unwrap();
+
+        let pixels = scratch.pixels().unwrap();
+        let mut min_x = 400u32;
+        let mut max_x = 0u32;
+        for y in 0..80 {
+            for x in 0..400 {
+                let index = ((y * 400 + x) * 4) as usize;
+                if &pixels[index..index + 3] != &[10, 20, 30] {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        let left = min_x;
+        let right = 399 - max_x;
+        assert!(
+            left.abs_diff(right) < 30,
+            "text should be centered, left margin {left}, right margin {right}"
+        );
+    }
+
+    #[test]
+    fn in_place_render_clamps_cards_to_the_surface() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = InPlaceScratch::default();
+        let style = test_style();
+        let content = InPlaceContent::new(vec![
+            InPlaceBlock::new(
+                "длинный текст для переноса и уменьшения",
+                PixelRect::new(180, 80, 80, 60).unwrap(),
+            )
+            .unwrap(),
+        ]);
+
+        let render = renderer
+            .render_in_place_into(&content, &style, 200, 100, &mut scratch)
+            .unwrap();
+
+        assert_eq!((render.width, render.height), (200, 100));
+        let pixels = scratch.pixels().unwrap();
+        let last = ((99 * 200 + 199) * 4) as usize;
+        assert_eq!(pixels[last + 3], 255);
     }
 
     #[test]

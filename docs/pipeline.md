@@ -444,6 +444,37 @@ settings changes also reset the ladder.
 Frame gating has its own tests in `tests/frame_gate.rs`. Concurrent scheduling
 at the service level is covered by `translation_service` unit tests.
 
+## In-place mode
+
+When the active profile selects `overlay.mode = "in_place"`, the pipeline leaves
+the panel line state machine and translates recognized OCR blocks directly. Each
+block is one translation unit; unchanged text and overlapping geometry reuse the
+existing translation, moved blocks keep it and update their rectangle, and
+disappearing blocks cancel or discard their request. Requests are queued in
+reading order and bounded by the configured in-flight limit.
+
+In-place mode has no display slots, pending placeholders, or translation
+history. Only blocks with a ready translation are emitted; blocks
+that are pending or failed leave the original game text visible. Recognized
+lines that stack with a small vertical gap and overlapping horizontal extents
+are grouped before translation: the combined source text is translated once and
+drawn as one card covering the union of the source rectangles. In-place requests
+use game notes and the configured style, but no previous-line context, because
+menu labels are not a dialogue sequence. Each rendered card stays for at least
+`pipeline.min_visible_ms` (1 second by default); a newer dialogue waits its turn
+instead of replacing a card that just appeared. A single-card dialogue keeps the
+largest footprint seen during the chain: if the next line appears within the
+visible minimum, its card does not shrink. After a longer pause the next line
+starts from its own box. A missing OCR frame keeps the cards
+for 500 ms, so a single failed detection does not blink the overlay. The
+previous single-card phrase is placed directly above the current card and
+fades to `overlay.style.previous_alpha`; it expires after
+`pipeline.linger_ms` (2.5 seconds by default).
+
+A dense grid of at least four short labels in two or more rows is treated as a
+game menu, not dialogue. Menus are ignored: no item is translated or drawn, and
+an existing card is hidden. In-place cards resume when dialogue returns.
+
 ## Profile switches
 
 Selecting a game profile is a configuration reset. The runtime applies the new

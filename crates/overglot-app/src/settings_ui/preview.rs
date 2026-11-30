@@ -210,6 +210,69 @@ impl OverlayPreview {
         self.error = None;
     }
 
+    pub(crate) fn show_in_place_canvas(
+        &mut self,
+        ui: &mut Ui,
+        style: &OverlayStyle,
+        output: &OutputInfo,
+        language: Language,
+    ) {
+        let width = ui.available_width().max(240.0);
+        let height = (width * 0.58).clamp(220.0, 420.0);
+        let (canvas, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+        let painter = ui.painter().with_clip_rect(canvas);
+        painter.rect_filled(
+            canvas,
+            CornerRadius::same(8),
+            Color32::from_rgb(0x0B, 0x0F, 0x16),
+        );
+        let region = match mock_region(output, style) {
+            Ok(region) => region,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.draw_error(&painter, canvas, language);
+                return;
+            }
+        };
+        let focus = Rect::from_min_max(
+            pos2(
+                (region.x() as f32 - 48.0).max(0.0),
+                (region.y() as f32 - 48.0).max(0.0),
+            ),
+            pos2(
+                (region.right() as f32 + 48.0).min(output.logical_width() as f32),
+                (region.bottom() as f32 + 48.0).min(output.logical_height() as f32),
+            ),
+        );
+        let scale = ((canvas.width() - 28.0) / focus.width().max(1.0))
+            .min((canvas.height() - 28.0) / focus.height().max(1.0))
+            .min(1.0);
+        let origin = canvas.center() - focus.center().to_vec2() * scale;
+        self.draw_scene(&painter, canvas);
+        for (rect, text) in in_place_preview_blocks(region) {
+            let screen = Rect::from_min_max(
+                origin + vec2(rect.x() as f32, rect.y() as f32) * scale,
+                origin + vec2(rect.right() as f32, rect.bottom() as f32) * scale,
+            );
+            let [r, g, b, _] = style.background.0;
+            painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgb(r, g, b));
+            painter.text(
+                screen.min + vec2(5.0 * scale, 4.0 * scale),
+                Align2::LEFT_TOP,
+                text,
+                FontId::proportional((style.font_size * scale).clamp(6.0, 30.0)),
+                Color32::from_rgb(
+                    style.text_color.0[0],
+                    style.text_color.0[1],
+                    style.text_color.0[2],
+                ),
+            );
+        }
+        self.error = None;
+        self.caption = Some(caption(output, 1.0, language));
+        theme::help_text(ui, Key::OverlayPreviewInPlaceHelp.text(language));
+    }
+
     fn draw_scene(&self, painter: &egui::Painter, canvas: Rect) {
         let mut mesh = egui::Mesh::default();
         let top = Color32::from_rgb(0x1A, 0x23, 0x33);
@@ -295,6 +358,25 @@ impl OverlayPreview {
     fn rendered_size(&self) -> Option<(u32, u32)> {
         self.rendered_size
     }
+}
+
+pub(crate) fn in_place_preview_blocks(region: PixelRect) -> Vec<(PixelRect, &'static str)> {
+    let rect = |fx: f32, fy: f32, fw: f32, fh: f32| {
+        PixelRect::new(
+            region.x() + (region.width() as f32 * fx) as u32,
+            region.y() + (region.height() as f32 * fy) as u32,
+            ((region.width() as f32 * fw) as u32).max(8),
+            ((region.height() as f32 * fh) as u32).max(8),
+        )
+    };
+    vec![
+        (rect(0.04, 0.12, 0.26, 0.26).unwrap_or(region), "Имя"),
+        (rect(0.36, 0.12, 0.42, 0.26).unwrap_or(region), "Уровень 12"),
+        (
+            rect(0.04, 0.52, 0.86, 0.34).unwrap_or(region),
+            "Переведённый текст",
+        ),
+    ]
 }
 
 fn caption(output: &OutputInfo, scale: f32, language: Language) -> String {
@@ -520,6 +602,21 @@ mod tests {
                 .iter()
                 .any(|entry| entry.kind() == PanelEntryKind::Pending)
         );
+    }
+
+    #[test]
+    fn in_place_preview_blocks_stay_inside_the_region() {
+        let output = output();
+        let region = mock_region(&output, &OverlayStyle::default()).unwrap();
+        let blocks = in_place_preview_blocks(region);
+        assert_eq!(blocks.len(), 3);
+        for (rect, text) in blocks {
+            assert!(!text.is_empty());
+            assert!(rect.x() >= region.x());
+            assert!(rect.y() >= region.y());
+            assert!(rect.right() <= region.right());
+            assert!(rect.bottom() <= region.bottom());
+        }
     }
 
     #[test]

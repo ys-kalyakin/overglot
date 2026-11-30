@@ -2,11 +2,12 @@ use std::sync::{Arc, Mutex};
 
 use overglot_core::{
     CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, ColorError, ContextLine, Cutout,
-    CutoutError, EngineKind, Frame, FrameError, FrameSource, GeometryError, Language, OcrEngine,
-    OcrError, OcrOutcome, OutputInfo, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle,
-    OverlayPlacement, OverlayPosition, OverlayRequest, OverlayStyle, PanelContent, PanelEntry,
-    PanelEntryKind, PixelRect, Region, Rgba, SourceLanguage, Stage, StatusEvent,
-    TranslationContext, TranslationError, TranslationRequest, TranslationStyle, Translator,
+    CutoutError, EngineKind, Frame, FrameError, FrameSource, GeometryError, InPlaceBlock,
+    InPlaceContent, Language, OcrBlock, OcrEngine, OcrError, OcrOutcome, OutputInfo,
+    OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayMode, OverlayPlacement,
+    OverlayPosition, OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind,
+    PixelRect, Region, Rgba, SourceLanguage, Stage, StatusEvent, TranslationContext,
+    TranslationError, TranslationRequest, TranslationStyle, Translator,
 };
 
 #[test]
@@ -254,6 +255,51 @@ fn ocr_text_outcome_trims_and_validates() {
     );
     assert!(!OcrOutcome::NoText.is_text());
     assert_eq!(OcrOutcome::NoText.text(), None);
+}
+
+#[test]
+fn ocr_blocks_expose_geometry_and_attach_to_text_outcome() {
+    let rect = PixelRect::new(120, 40, 300, 48).unwrap();
+    let block = OcrBlock::new("Name", 0.9, rect).unwrap();
+    assert_eq!(block.text(), "Name");
+    assert_eq!(block.confidence(), 0.9);
+    assert_eq!(block.rect(), rect);
+
+    let outcome = OcrOutcome::from_text("Name", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![block.clone()]);
+    assert_eq!(outcome.blocks(), Some(&[block][..]));
+
+    assert_eq!(OcrBlock::new("   ", 0.9, rect), Err(OcrError::EmptyText));
+    assert_eq!(
+        OcrBlock::new("Name", 1.5, rect),
+        Err(OcrError::InvalidConfidence)
+    );
+}
+
+#[test]
+fn overlay_mode_defaults_to_panel_and_serializes_in_place() {
+    assert_eq!(OverlayMode::default(), OverlayMode::Panel);
+    assert_eq!(OverlayMode::Panel.as_str(), "panel");
+    assert_eq!(OverlayMode::InPlace.as_str(), "in_place");
+
+    let json = serde_json::to_value(OverlayMode::InPlace).unwrap();
+    assert_eq!(json, "in_place");
+    let parsed: OverlayMode = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, OverlayMode::InPlace);
+}
+
+#[test]
+fn in_place_content_preserves_order_and_rejects_empty_text() {
+    let first = InPlaceBlock::new("Name", PixelRect::new(10, 20, 100, 30).unwrap()).unwrap();
+    let second = InPlaceBlock::new("Dialogue", PixelRect::new(10, 60, 300, 40).unwrap()).unwrap();
+    let content = InPlaceContent::new(vec![first.clone(), second.clone()]);
+    assert_eq!(content.blocks(), &[first, second]);
+    assert!(!content.is_empty());
+    assert_eq!(content.len(), 2);
+
+    assert!(InPlaceContent::default().is_empty());
+    assert!(InPlaceBlock::new("   ", PixelRect::new(0, 0, 1, 1).unwrap()).is_err());
 }
 
 #[test]

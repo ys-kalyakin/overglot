@@ -1,6 +1,48 @@
 use thiserror::Error;
 
-use crate::{Frame, Language};
+use crate::{Frame, Language, PixelRect};
+
+/// One recognized physical text block and its frame-local rectangle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcrBlock {
+    text: String,
+    confidence: f32,
+    rect: PixelRect,
+}
+
+impl OcrBlock {
+    pub fn new(
+        text: impl Into<String>,
+        confidence: f32,
+        rect: PixelRect,
+    ) -> Result<Self, OcrError> {
+        let text = text.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(OcrError::EmptyText);
+        }
+        if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+            return Err(OcrError::InvalidConfidence);
+        }
+        Ok(Self {
+            text: trimmed.to_owned(),
+            confidence,
+            rect,
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn confidence(&self) -> f32 {
+        self.confidence
+    }
+
+    pub fn rect(&self) -> PixelRect {
+        self.rect
+    }
+}
 
 /// The result of one OCR pass.
 #[derive(Clone, Debug, PartialEq)]
@@ -9,6 +51,7 @@ pub enum OcrOutcome {
         text: String,
         confidence: f32,
         language: Language,
+        blocks: Vec<OcrBlock>,
     },
     NoText,
 }
@@ -47,7 +90,25 @@ impl OcrOutcome {
             text: trimmed.to_owned(),
             confidence,
             language,
+            blocks: Vec::new(),
         })
+    }
+
+    pub fn with_blocks(mut self, blocks: Vec<OcrBlock>) -> Self {
+        if let Self::Text {
+            blocks: current, ..
+        } = &mut self
+        {
+            *current = blocks;
+        }
+        self
+    }
+
+    pub fn blocks(&self) -> Option<&[OcrBlock]> {
+        match self {
+            Self::Text { blocks, .. } => Some(blocks),
+            Self::NoText => None,
+        }
     }
 
     pub fn is_text(&self) -> bool {

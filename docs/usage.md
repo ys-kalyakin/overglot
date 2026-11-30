@@ -352,9 +352,11 @@ the same line.
   maximum footprint used for placement; the newest entry can then grow beyond
   that footprint within the output space. The live preview reports the same
   placement error.
-- **Поверх** and overlapping **Вручную** positions require KWin scripting and
-  `Window.excludeFromCapture`. If they are unavailable, the app reports that
-  overlap needs capture exclusion and keeps **Снизу**/**Сверху** working.
+- **Поверх**, overlapping **Вручную**, and the **In place** display mode
+  require KWin scripting and `Window.excludeFromCapture`. If they are
+  unavailable, the app reports that overlap needs capture exclusion and keeps
+  **Снизу**/**Сверху** working. In-place mode shows opaque cards over the
+  recognized text and has no placement, history, or pending controls.
 - On a single-monitor 100% setup the default region and style work. Fractional
   150/200% alignment is covered by unit tests but the manual KDE check is
   pending; treat it as unverified.

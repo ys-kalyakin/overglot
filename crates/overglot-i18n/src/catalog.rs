@@ -257,6 +257,13 @@ catalog! {
     ProfileDefaultCannotDelete => "Профиль default нельзя удалить", "The default profile cannot be deleted";
 
     // Overlay page and preview.
+    OverlayModeTitle => "Режим оверлея", "Overlay mode";
+    OverlayModeHelp => "Профиль выбирает панель или непрозрачные карточки на месте распознанного текста.", "The profile chooses a panel or opaque cards over the recognized text.";
+    OverlayModePanel => "Панель", "Panel";
+    OverlayModeInPlace => "Поверх текста", "In place";
+    OverlayModeInPlaceHelp => "Непрозрачные карточки поверх исходных подписей. История, отступы и размещение панели не используются; нужен KWin capture exclusion.", "Opaque cards over the source labels. Panel history, gap, and placement are unused; KWin capture exclusion is required.";
+    OverlayModePanelOnly => "Эти настройки относятся только к режиму панели.", "These controls apply to panel mode only.";
+    OverlayPreviewInPlaceHelp => "Карточки рисуются на месте распознанных блоков; история и размещение панели не показываются.", "Cards are drawn at the recognized block positions; panel history and placement are not shown.";
     OverlayPreviewTitle => "Предпросмотр", "Preview";
     OverlayPreviewHelp => "Панель рисуется тем же кодом, что и настоящий оверлей.", "The panel is drawn by the same code as the live overlay.";
     OverlayPreviewHistory => "История", "History";
@@ -327,6 +334,11 @@ catalog! {
     OverlayRevealHelp => "«Сразу» отключает ожидание стабилизации и дописывание для этого профиля. «Печатается» использует задержки из расширенных настроек; если OCR поймал фрагмент, возможен повторный перевод.", "“Instant” disables stabilization and growth waits for this profile. “Typewriter” uses the delays from Advanced; if OCR catches a fragment, a line may be translated twice.";
     OverlayMinVisible => "Минимальное время показа", "Minimum display time";
     OverlayMinVisibleHelp => "В ручном режиме минимальное время не применяется.", "The minimum display time does not apply in manual mode.";
+    OverlayInPlaceMinVisibleHelp => "Карточка не сменится раньше этого времени, даже если диалог уже изменился.", "A card stays for at least this long before the next dialogue replaces it.";
+    OverlayInPlacePreviousTitle => "Предыдущая реплика", "Previous phrase";
+    OverlayInPlacePreviousHelp => "Прошлая реплика висит над текущей полупрозрачной карточкой. Время 0 отключает её.", "The previous phrase sits above the current card, semi-transparent. A display time of 0 turns it off.";
+    OverlayInPlacePreviousOpacity => "Прозрачность", "Opacity";
+    OverlayInPlacePreviousDuration => "Время показа", "Display time";
     OverlayResetTitle => "Сброс", "Reset";
     OverlayResetText => "Текст", "Text";
     OverlayResetPanel => "Панель", "Panel";

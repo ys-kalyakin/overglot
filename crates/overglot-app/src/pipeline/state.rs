@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use overglot_core::{
-    AdvanceMode, ContextLine, EngineKind, Frame, HistoryEntry, Language, OcrError, OcrOutcome,
-    PanelContent, PanelEntry, PlaceholderMode, Region, Stage, StatusEvent, TranslationContext,
-    TranslationError, TranslationRequest, TranslationStyle,
+    AdvanceMode, ContextLine, EngineKind, Frame, HistoryEntry, InPlaceBlock, InPlaceContent,
+    Language, OcrBlock, OcrError, OcrOutcome, OverlayMode, PanelContent, PanelEntry, PixelRect,
+    PlaceholderMode, Region, Stage, StatusEvent, TranslationContext, TranslationError,
+    TranslationRequest, TranslationStyle,
 };
 use overglot_translation::cache::{CacheKey, TranslationCache, cache_key, plain_cache_key};
 use overglot_translation::hygiene::{decode_html_entities, visible_partial_translation};
@@ -29,6 +30,10 @@ pub struct TranslationTag {
     pub revision: u64,
 }
 
+/// OCR regularly drops a label for one or two frames while the game keeps
+/// drawing it. Hiding immediately makes the in-place cards blink.
+const IN_PLACE_HIDE_GRACE_MS: u64 = 500;
+
 /// One entry of the fallback chain as the pipeline sees it: the engine kind
 /// plus the cache-key components for that engine's settings identity.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +57,7 @@ pub struct EngineOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineConfig {
+    pub overlay_mode: OverlayMode,
     pub settle_ms: u64,
     pub growth_settle_ms: u64,
     pub similarity: f32,
@@ -83,6 +89,7 @@ pub struct PipelineConfig {
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
+            overlay_mode: OverlayMode::Panel,
             settle_ms: 500,
             growth_settle_ms: 1000,
             similarity: 0.85,
@@ -110,6 +117,139 @@ impl Default for PipelineConfig {
             idle: IdleParams::default(),
         }
     }
+}
+
+fn rects_overlap(a: PixelRect, b: PixelRect) -> bool {
+    a.x() < b.right() && b.x() < a.right() && a.y() < b.bottom() && b.y() < a.bottom()
+}
+
+fn union_rect(a: PixelRect, b: PixelRect) -> PixelRect {
+    let x = a.x().min(b.x());
+    let y = a.y().min(b.y());
+    PixelRect::new(
+        x,
+        y,
+        a.right().max(b.right()) - x,
+        a.bottom().max(b.bottom()) - y,
+    )
+    .expect("union of two valid rectangles is valid")
+}
+
+fn in_place_texts_match(a: &InPlaceContent, b: &InPlaceContent) -> bool {
+    a.blocks().len() == b.blocks().len()
+        && a.blocks()
+            .iter()
+            .zip(b.blocks())
+            .all(|(a, b)| a.text() == b.text())
+}
+
+/// A menu is a grid of short labels, not a sentence split across two lines.
+/// Requiring two rows and at least four short blocks keeps ordinary dialogue
+/// on the in-place card path.
+fn is_menu_grid(blocks: &[OcrBlock]) -> bool {
+    if blocks.len() < 4 {
+        return false;
+    }
+    if !blocks.iter().all(|block| {
+        let chars = identity_key(block.text()).chars().count();
+        (1..=24).contains(&chars)
+    }) {
+        return false;
+    }
+    let mut sorted: Vec<&OcrBlock> = blocks.iter().collect();
+    sorted.sort_by_key(|block| (block.rect().center_y(), block.rect().x()));
+    let mut rows: Vec<(u32, u32)> = Vec::new();
+    for block in sorted {
+        let center = block.rect().center_y();
+        let height = block.rect().height().max(1);
+        if let Some((row_center, row_height)) = rows.last_mut()
+            && center.abs_diff(*row_center) <= (*row_height).max(height) / 2
+        {
+            *row_height = (*row_height).max(height);
+            continue;
+        }
+        rows.push((center, height));
+    }
+    rows.len() >= 2
+}
+
+fn menu_rows(items: &[InPlaceState]) -> Vec<Vec<&InPlaceState>> {
+    let mut sorted: Vec<&InPlaceState> = items.iter().collect();
+    sorted.sort_by_key(|item| (item.rect.center_y(), item.rect.x()));
+    let mut rows: Vec<(u32, u32, Vec<&InPlaceState>)> = Vec::new();
+    for item in sorted {
+        let center = item.rect.center_y();
+        let height = item.rect.height().max(1);
+        if let Some((row_center, row_height, row)) = rows.last_mut()
+            && center.abs_diff(*row_center) <= (*row_height).max(height) / 2
+        {
+            *row_height = (*row_height).max(height);
+            row.push(item);
+            continue;
+        }
+        rows.push((center, height, vec![item]));
+    }
+    rows.into_iter().map(|(_, _, row)| row).collect()
+}
+
+/// Two physically separate OCR lines of one subtitle are closer than menu
+/// rows. Treat a small vertical gap with horizontal overlap as one block: it
+/// must be translated once, otherwise the two passes produce near-duplicates
+/// that cannot be matched reliably after translation.
+fn merge_stacked_ocr_blocks(blocks: Vec<OcrBlock>) -> Vec<OcrBlock> {
+    let mut merged: Vec<OcrBlock> = Vec::new();
+    for block in blocks {
+        let stacked = merged
+            .iter()
+            .rposition(|previous| rects_stack(previous.rect(), block.rect()));
+        let Some(index) = stacked else {
+            merged.push(block);
+            continue;
+        };
+        let previous = merged[index].rect();
+        let text = format!("{}\n{}", merged[index].text(), block.text());
+        let x = previous.x().min(block.rect().x());
+        let y = previous.y().min(block.rect().y());
+        let rect = PixelRect::new(
+            x,
+            y,
+            previous.right().max(block.rect().right()) - x,
+            previous.bottom().max(block.rect().bottom()) - y,
+        );
+        if let Ok(rect) = rect {
+            merged[index] = OcrBlock::new(
+                text,
+                merged[index].confidence().min(block.confidence()),
+                rect,
+            )
+            .expect("grouped text was already valid");
+        }
+    }
+    merged
+}
+
+fn rects_stack(a: PixelRect, b: PixelRect) -> bool {
+    let (upper, lower) = if a.y() <= b.y() { (a, b) } else { (b, a) };
+    let gap = lower.y().saturating_sub(upper.bottom());
+    let height = upper.height().max(lower.height()).max(1);
+    gap <= height / 2 && a.x() < b.right() && b.x() < a.right()
+}
+
+/// Same cards in the same places, within OCR jitter. A real merge or move
+/// changes at least one dimension beyond this tolerance.
+fn in_place_content_settled(a: &InPlaceContent, b: &InPlaceContent) -> bool {
+    a.blocks().len() == b.blocks().len()
+        && a.blocks().iter().zip(b.blocks()).all(|(a, b)| {
+            a.text() == b.text()
+                && dimension_close(a.rect().x(), b.rect().x(), 12)
+                && dimension_close(a.rect().y(), b.rect().y(), 12)
+                && dimension_close(a.rect().width(), b.rect().width(), 0)
+                && dimension_close(a.rect().height(), b.rect().height(), 0)
+        })
+}
+
+fn dimension_close(a: u32, b: u32, minimum: u32) -> bool {
+    a.abs_diff(b) <= minimum.max(a.max(b) / 5)
 }
 
 fn compile_custom_filters(patterns: &[String]) -> Vec<Regex> {
@@ -164,6 +304,7 @@ pub enum PipelineAction {
     },
     CancelAllTranslations,
     ShowPanel(PanelContent),
+    ShowInPlace(InPlaceContent),
     Hide,
     DestroyOverlay,
     /// A dialogue line entered the visible history or changed translation
@@ -241,6 +382,25 @@ pub enum PipelineEvent {
     Shutdown {
         now_ms: u64,
     },
+}
+
+impl PipelineEvent {
+    fn timestamp(&self) -> Option<u64> {
+        match self {
+            Self::Frame { now_ms, .. }
+            | Self::Tick { now_ms }
+            | Self::OcrResult { now_ms, .. }
+            | Self::TranslationDelta { now_ms, .. }
+            | Self::TranslationResult { now_ms, .. }
+            | Self::Pause { now_ms }
+            | Self::Resume { now_ms }
+            | Self::SourceEnded { now_ms }
+            | Self::RegionChanged { now_ms, .. }
+            | Self::SettingsChanged { now_ms, .. }
+            | Self::Shutdown { now_ms } => Some(*now_ms),
+            Self::OverlayStats { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -364,6 +524,30 @@ fn history_entry_for(line: &Line) -> HistoryEntry {
     }
 }
 
+/// The largest single card in a dialogue chain. A following line that appears
+/// before the hold expires keeps that footprint instead of shrinking the card.
+#[derive(Clone, Copy, Debug)]
+struct InPlaceSizeHold {
+    rect: PixelRect,
+    until_ms: u64,
+}
+
+/// The last phrase is drawn faintly above the current card until this deadline.
+#[derive(Clone)]
+struct InPlacePrevious {
+    block: InPlaceBlock,
+    until_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+struct InPlaceState {
+    id: u64,
+    source: String,
+    language: Language,
+    rect: PixelRect,
+    translation: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 struct PendingRequest {
     keys: Box<[CacheKey]>,
@@ -396,6 +580,21 @@ pub struct Pipeline {
     translation_queue: VecDeque<(u64, u64)>,
     pending_requests: HashMap<(u64, u64), PendingRequest>,
     context: Vec<(u64, ContextLine)>,
+    in_place: Vec<InPlaceState>,
+    in_place_queue: VecDeque<u64>,
+    in_place_pending: HashMap<u64, PendingRequest>,
+    last_in_place: Option<InPlaceContent>,
+    in_place_next: Option<InPlaceContent>,
+    in_place_hide_deadline: Option<u64>,
+    in_place_show_deadline: Option<u64>,
+    in_place_visible_since_ms: Option<u64>,
+    in_place_size_hold: Option<InPlaceSizeHold>,
+    in_place_previous: Option<InPlacePrevious>,
+    /// A dense grid of short labels is a menu, not dialogue. Menu items are
+    /// translated separately and shown in one panel above the capture region.
+    in_place_menu: bool,
+    last_menu: Option<PanelContent>,
+    now_ms: u64,
     last_shown: Option<PanelContent>,
     last_partial_refresh_ms: u64,
     source_present: bool,
@@ -440,6 +639,19 @@ impl Pipeline {
             translation_queue: VecDeque::new(),
             pending_requests: HashMap::new(),
             context: Vec::new(),
+            in_place: Vec::new(),
+            in_place_queue: VecDeque::new(),
+            in_place_pending: HashMap::new(),
+            last_in_place: None,
+            in_place_next: None,
+            in_place_hide_deadline: None,
+            in_place_show_deadline: None,
+            in_place_visible_since_ms: None,
+            in_place_size_hold: None,
+            in_place_previous: None,
+            in_place_menu: false,
+            last_menu: None,
+            now_ms: 0,
             last_shown: None,
             last_partial_refresh_ms: 0,
             source_present: false,
@@ -489,6 +701,9 @@ impl Pipeline {
     }
 
     pub fn handle(&mut self, event: PipelineEvent) -> Vec<PipelineAction> {
+        if let Some(now_ms) = event.timestamp() {
+            self.now_ms = now_ms;
+        }
         let mut actions = Vec::new();
         match event {
             PipelineEvent::Frame { now_ms, frame } => self.on_frame(now_ms, frame, &mut actions),
@@ -655,6 +870,7 @@ impl Pipeline {
                 text,
                 confidence,
                 language,
+                blocks,
             }) => {
                 tracing::debug!(
                     chars = text.chars().count(),
@@ -663,14 +879,22 @@ impl Pipeline {
                     text = %text,
                     "OCR text"
                 );
-                self.handle_text(now_ms, text, confidence, language, actions);
+                let chars = if self.config.overlay_mode == OverlayMode::InPlace {
+                    self.handle_in_place(now_ms, blocks, language, actions);
+                    self.in_place
+                        .iter()
+                        .map(|block| block.source.chars().count())
+                        .sum()
+                } else {
+                    self.handle_text(now_ms, text, confidence, language, actions);
+                    self.lines
+                        .back()
+                        .map_or(0, |line| line.source.chars().count())
+                };
                 actions.push(PipelineAction::Status(StatusEvent::Ocr {
                     language,
                     confidence,
-                    chars: self
-                        .lines
-                        .back()
-                        .map_or(0, |line| line.source.chars().count()),
+                    chars,
                     duration_ms,
                 }));
             }
@@ -927,7 +1151,431 @@ impl Pipeline {
         self.linger_expired = false;
     }
 
+    fn handle_in_place(
+        &mut self,
+        now_ms: u64,
+        blocks: Vec<OcrBlock>,
+        language: Language,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        if is_menu_grid(&blocks) {
+            self.clear_in_place(actions);
+            return;
+        }
+        if self.in_place_menu {
+            self.in_place_menu = false;
+            self.last_menu = None;
+        }
+        let blocks = merge_stacked_ocr_blocks(blocks);
+        if blocks.is_empty() {
+            self.defer_in_place_hide(now_ms, actions);
+            return;
+        }
+        self.in_place_hide_deadline = None;
+        let old = std::mem::take(&mut self.in_place);
+        let mut next = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let source = block.text().trim().to_owned();
+            if source.is_empty() {
+                continue;
+            }
+            let rect = block.rect();
+            let source_key = identity_key(&source);
+            if let Some(mut existing) = old
+                .iter()
+                .find(|state| {
+                    identity_key(&state.source) == source_key && rects_overlap(state.rect, rect)
+                })
+                .cloned()
+            {
+                existing.rect = rect;
+                existing.language = language;
+                next.push(existing);
+            } else {
+                let id = self.next_seq;
+                self.next_seq += 1;
+                self.in_place_queue.push_back(id);
+                next.push(InPlaceState {
+                    id,
+                    source,
+                    language,
+                    rect,
+                    translation: None,
+                });
+            }
+        }
+
+        for stale in &old {
+            if !next.iter().any(|state| state.id == stale.id) {
+                self.in_place_pending.remove(&stale.id);
+                self.in_place_queue.retain(|id| *id != stale.id);
+                actions.push(PipelineAction::CancelTranslation {
+                    seq: stale.id,
+                    revision: 0,
+                });
+            }
+        }
+        self.in_place = next;
+        self.source_present = true;
+        self.linger_deadline = None;
+        self.linger_expired = false;
+        self.pump_in_place(now_ms, actions);
+        if self.in_place_menu {
+            self.refresh_menu_panel(actions);
+        } else {
+            self.refresh_in_place(actions);
+        }
+    }
+
+    fn refresh_menu_panel(&mut self, actions: &mut Vec<PipelineAction>) {
+        if self.in_place.is_empty() {
+            self.defer_in_place_hide(self.now_ms, actions);
+            return;
+        }
+        let rows = menu_rows(&self.in_place);
+        let text = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|item| item.translation.as_deref().unwrap_or(&item.source))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.is_empty() {
+            return;
+        }
+        let panel = PanelContent::new(vec![PanelEntry::current(text)]);
+        if self.last_menu.as_ref() == Some(&panel) {
+            return;
+        }
+        self.last_menu = Some(panel.clone());
+        actions.push(PipelineAction::ShowPanel(panel));
+    }
+
+    fn pump_in_place(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        while self.in_place_pending.len() < self.config.max_in_flight.max(1) {
+            let Some(id) = self.in_place_queue.pop_front() else {
+                break;
+            };
+            let Some(block) = self
+                .in_place
+                .iter()
+                .find(|block| block.id == id && block.translation.is_none())
+            else {
+                continue;
+            };
+            let source_text = block.source.clone();
+            let language = block.language;
+            let context = match TranslationContext::new(
+                Vec::new(),
+                self.config.game_notes.clone(),
+                self.config.target_language.clone(),
+            ) {
+                Ok(context) => context,
+                Err(_) => continue,
+            };
+            let request =
+                match TranslationRequest::new(source_text.clone(), context, self.generation) {
+                    Ok(request) => request,
+                    Err(_) => continue,
+                };
+            let keys = self.build_keys(&request, language);
+            if let Some(cached) = self
+                .cache
+                .lookup_chain(&keys)
+                .map(|(_, text)| decode_html_entities(&text))
+            {
+                self.diagnostics.cache_hits += 1;
+                if let Some(block) = self.in_place.iter_mut().find(|block| block.id == id) {
+                    block.translation = Some(cached);
+                }
+                continue;
+            }
+            self.diagnostics.translation_requests += 1;
+            self.in_place_pending.insert(
+                id,
+                PendingRequest {
+                    keys,
+                    source_text: source_text.clone(),
+                    context_pairs: Vec::new(),
+                    raw_partial: String::new(),
+                },
+            );
+            self.state = PipelineState::Translating;
+            actions.push(PipelineAction::Status(StatusEvent::Translating {
+                chars: source_text.chars().count(),
+                generation: self.generation,
+            }));
+            actions.push(PipelineAction::Translate {
+                request: Box::new(request),
+                keys: self
+                    .in_place_pending
+                    .get(&id)
+                    .expect("pending in-place request")
+                    .keys
+                    .clone(),
+                tag: TranslationTag {
+                    generation: self.generation,
+                    seq: id,
+                    revision: 0,
+                },
+            });
+            let _ = now_ms;
+        }
+    }
+
+    fn on_in_place_result(
+        &mut self,
+        tag: TranslationTag,
+        result: Result<String, TranslationError>,
+        duration_ms: u64,
+        engine: Option<EngineKind>,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let Some(pending) = self.in_place_pending.remove(&tag.seq) else {
+            self.diagnostics.late_results += 1;
+            return;
+        };
+        self.diagnostics.last_translation_ms = Some(duration_ms);
+        match result {
+            Ok(text) => {
+                let text = decode_html_entities(&text);
+                if let Some(key) = self.serving_key(&pending.keys, engine) {
+                    self.cache.store(key, text.clone());
+                }
+                if let Some(block) = self.in_place.iter_mut().find(|block| block.id == tag.seq) {
+                    block.translation = Some(text);
+                } else {
+                    self.diagnostics.late_results += 1;
+                }
+            }
+            Err(_) => {
+                self.diagnostics.translation_errors += 1;
+                self.in_place.retain(|block| block.id != tag.seq);
+            }
+        }
+        self.refresh_in_place(actions);
+    }
+
+    /// Keeps the visible cards through a short OCR miss, but still hides them
+    /// once the text is really gone and the visible minimum has elapsed.
+    fn defer_in_place_hide(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        self.in_place_next = None;
+        self.in_place_show_deadline = None;
+        if self.last_in_place.is_none() && self.last_menu.is_none() {
+            self.clear_in_place(actions);
+            return;
+        }
+        let hide_after = now_ms.saturating_add(IN_PLACE_HIDE_GRACE_MS);
+        let visible_until = if self.in_place_menu {
+            now_ms
+        } else {
+            self.in_place_visible_since_ms
+                .map(|shown| shown.saturating_add(self.config.min_visible_ms))
+                .unwrap_or(now_ms)
+        };
+        self.in_place_hide_deadline = Some(match self.in_place_hide_deadline {
+            None => hide_after.max(visible_until),
+            // Repeated misses keep the original grace deadline; otherwise a
+            // game that keeps animating without subtitles would never hide.
+            Some(current) => current.max(visible_until),
+        });
+    }
+
+    fn emit_in_place(&mut self, content: InPlaceContent, actions: &mut Vec<PipelineAction>) {
+        let content = self.attach_in_place_previous(content);
+        self.in_place_menu = false;
+        self.last_menu = None;
+        self.last_in_place = Some(content.clone());
+        self.in_place_visible_since_ms = Some(self.now_ms);
+        self.in_place_next = None;
+        self.in_place_show_deadline = None;
+        self.in_place_hide_deadline = None;
+        actions.push(PipelineAction::ShowInPlace(content));
+    }
+
+    /// Remembers the last single-card phrase and places it directly above the
+    /// next one. It expires after the configured linger, independent of the
+    /// current card's minimum visible time.
+    fn attach_in_place_previous(&mut self, content: InPlaceContent) -> InPlaceContent {
+        if content.len() != 1 {
+            self.in_place_previous = None;
+            return content;
+        }
+        if self.config.linger_ms == 0 {
+            self.in_place_previous = None;
+            return content;
+        }
+        let current = content.blocks()[0].clone();
+        if let Some(last) = &self.last_in_place
+            && last.len() == 1
+            && identity_key(last.blocks()[0].text()) != identity_key(current.text())
+        {
+            self.in_place_previous = Some(InPlacePrevious {
+                block: last.blocks()[0].clone(),
+                until_ms: self.now_ms.saturating_add(self.config.linger_ms),
+            });
+        }
+        let Some(previous) = self.in_place_previous.clone() else {
+            return content;
+        };
+        if self.now_ms >= previous.until_ms {
+            self.in_place_previous = None;
+            return content;
+        }
+        let gap = 8;
+        let Some(y) = current
+            .rect()
+            .y()
+            .checked_sub(previous.block.rect().height().saturating_add(gap))
+        else {
+            return content;
+        };
+        let Ok(rect) = PixelRect::new(
+            current.rect().x(),
+            y,
+            current.rect().width(),
+            previous.block.rect().height(),
+        ) else {
+            return content;
+        };
+        match InPlaceBlock::new(previous.block.text(), rect) {
+            Ok(previous) => content.with_previous(previous),
+            Err(_) => content,
+        }
+    }
+
+    fn refresh_in_place(&mut self, actions: &mut Vec<PipelineAction>) {
+        if self.in_place_menu {
+            self.refresh_menu_panel(actions);
+            return;
+        }
+        let previous_expired = self
+            .in_place_previous
+            .as_ref()
+            .is_some_and(|previous| self.now_ms >= previous.until_ms);
+        if previous_expired {
+            self.in_place_previous = None;
+        }
+        let blocks: Vec<InPlaceBlock> = self
+            .in_place
+            .iter()
+            .filter_map(|state| {
+                let text = state.translation.as_ref()?;
+                InPlaceBlock::new(text.clone(), state.rect).ok()
+            })
+            .collect();
+        let content = if blocks.is_empty() {
+            None
+        } else {
+            Some(InPlaceContent::new(blocks))
+        };
+        let Some(content) = content else {
+            if self.last_in_place.is_some()
+                && self.in_place_pending.is_empty()
+                && self.in_place_queue.is_empty()
+            {
+                self.defer_in_place_hide(self.now_ms, actions);
+            }
+            return;
+        };
+        if let Some(previous) = &self.last_in_place {
+            // Detection boxes jitter by a few pixels every frame. Redrawing
+            // for that alone makes the cards visibly crawl and resize.
+            if in_place_texts_match(&content, previous)
+                && in_place_content_settled(&content, previous)
+                && !previous_expired
+            {
+                self.last_in_place = Some(content);
+                self.in_place_next = None;
+                self.in_place_show_deadline = None;
+                return;
+            }
+        }
+        let content = self.hold_in_place_size(content);
+        if let Some(previous) = &self.last_in_place {
+            if in_place_content_settled(&content, previous) && !previous_expired {
+                self.last_in_place = Some(content);
+                self.in_place_next = None;
+                self.in_place_show_deadline = None;
+                return;
+            }
+            if let Some(shown) = self.in_place_visible_since_ms {
+                let ready_at = shown.saturating_add(self.config.min_visible_ms);
+                if self.now_ms < ready_at {
+                    self.in_place_next = Some(content);
+                    self.in_place_show_deadline = Some(ready_at);
+                    return;
+                }
+            }
+        }
+        self.emit_in_place(content, actions);
+    }
+
+    /// A one-card dialogue keeps the largest footprint for one visible period.
+    /// If the next line arrives sooner, it inherits that footprint; after a
+    /// pause the next line starts from its own box again.
+    fn hold_in_place_size(&mut self, content: InPlaceContent) -> InPlaceContent {
+        if content.len() != 1 {
+            self.in_place_size_hold = None;
+            self.in_place_previous = None;
+            return content;
+        }
+        let block = &content.blocks()[0];
+        let rect = block.rect();
+        let held = match self.in_place_size_hold {
+            Some(hold) if self.now_ms <= hold.until_ms && rects_overlap(hold.rect, rect) => {
+                union_rect(hold.rect, rect)
+            }
+            _ => rect,
+        };
+        let until_ms = self.now_ms.saturating_add(self.config.min_visible_ms);
+        self.in_place_size_hold = Some(InPlaceSizeHold {
+            rect: held,
+            until_ms,
+        });
+        if held == rect {
+            return content;
+        }
+        let text = block.text().to_owned();
+        InPlaceContent::new(vec![
+            InPlaceBlock::new(text, held).expect("an existing card text remains valid"),
+        ])
+    }
+
+    fn clear_in_place(&mut self, actions: &mut Vec<PipelineAction>) {
+        for id in self.in_place_pending.keys() {
+            actions.push(PipelineAction::CancelTranslation {
+                seq: *id,
+                revision: 0,
+            });
+        }
+        self.in_place.clear();
+        self.in_place_queue.clear();
+        self.in_place_pending.clear();
+        self.in_place_next = None;
+        self.in_place_hide_deadline = None;
+        self.in_place_show_deadline = None;
+        self.in_place_visible_since_ms = None;
+        self.in_place_size_hold = None;
+        self.in_place_previous = None;
+        self.in_place_menu = false;
+        let had_card = self.last_in_place.take().is_some();
+        let had_menu = self.last_menu.take().is_some();
+        if had_card || had_menu {
+            actions.push(PipelineAction::Hide);
+        }
+    }
+
     fn handle_no_text(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        if self.config.overlay_mode == OverlayMode::InPlace {
+            self.defer_in_place_hide(now_ms, actions);
+            self.update_state();
+            return;
+        }
+        self.clear_in_place(actions);
         self.idle.note_ocr_text(now_ms, None);
         // A line that never survived its settle window is an OCR false
         // positive, not part of the dialogue history.
@@ -1020,6 +1668,12 @@ impl Pipeline {
             } else {
                 self.clear_dialogue(actions);
             }
+        }
+
+        if let Some(deadline) = self.in_place_hide_deadline
+            && now_ms >= deadline
+        {
+            self.clear_in_place(actions);
         }
 
         self.update_state();
@@ -1411,7 +2065,7 @@ impl Pipeline {
         elapsed_ms: u64,
         actions: &mut Vec<PipelineAction>,
     ) {
-        if tag.generation != self.generation {
+        if tag.generation != self.generation || self.config.overlay_mode == OverlayMode::InPlace {
             return;
         }
         let Some((revision, state)) = self.line(tag.seq).map(|line| (line.revision, line.state))
@@ -1464,6 +2118,16 @@ impl Pipeline {
     ) {
         self.record_engine_diagnostics(&outcome);
         let engine = outcome.engine;
+        if self.config.overlay_mode == OverlayMode::InPlace
+            && self.in_place_pending.contains_key(&tag.seq)
+        {
+            if tag.generation == self.generation {
+                self.on_in_place_result(tag, result, duration_ms, engine, actions);
+            } else {
+                self.diagnostics.late_results += 1;
+            }
+            return;
+        }
         let pending = self.pending_requests.remove(&(tag.seq, tag.revision));
         if pending.is_none() || tag.generation != self.generation {
             self.diagnostics.late_results += 1;
@@ -1679,6 +2343,7 @@ impl Pipeline {
         self.source_present = false;
         self.linger_deadline = None;
         self.linger_expired = false;
+        self.clear_in_place(actions);
         if self.last_shown.take().is_some() {
             actions.push(PipelineAction::Hide);
         }
@@ -1777,6 +2442,18 @@ impl Pipeline {
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.context.clear();
+        self.in_place.clear();
+        self.in_place_queue.clear();
+        self.in_place_pending.clear();
+        self.last_in_place = None;
+        self.in_place_next = None;
+        self.in_place_hide_deadline = None;
+        self.in_place_show_deadline = None;
+        self.in_place_visible_since_ms = None;
+        self.in_place_size_hold = None;
+        self.in_place_previous = None;
+        self.in_place_menu = false;
+        self.last_menu = None;
         self.idle.reset();
         self.diagnostics.idle_lock_active = false;
         self.state = PipelineState::Idle;
@@ -1799,6 +2476,16 @@ impl Pipeline {
         if matches!(self.state, PipelineState::Error { .. }) {
             return;
         }
+        if self.config.overlay_mode == OverlayMode::InPlace {
+            self.state = if !self.in_place_pending.is_empty() || !self.in_place_queue.is_empty() {
+                PipelineState::Translating
+            } else if !self.in_place.is_empty() {
+                PipelineState::Showing
+            } else {
+                PipelineState::Watching
+            };
+            return;
+        }
         if self.lines.iter().any(|line| line.settle_deadline.is_some()) {
             self.state = PipelineState::Settling;
         } else if !self.pending_requests.is_empty() || !self.translation_queue.is_empty() {
@@ -1811,6 +2498,10 @@ impl Pipeline {
     }
 
     fn refresh_panel(&mut self, actions: &mut Vec<PipelineAction>) {
+        if self.config.overlay_mode == OverlayMode::InPlace {
+            self.refresh_in_place(actions);
+            return;
+        }
         let panel = self.panel_content();
         match (&panel, &self.last_shown) {
             (None, None) => {}

@@ -81,6 +81,8 @@ spike scripts under `spikes/` are not part of the application.
   history reader, or quit; it cannot inject arbitrary commands.
 - A stale socket file is detected by a failed connect and replaced.
 - A second instance cannot start a second capture session or overlay.
+- In-place overlay blocks contain only translated text; they are rendered
+  locally and are excluded from KWin capture like overlapping panels.
 
 ## Checklist
 

@@ -9,8 +9,8 @@ use std::{
 };
 
 use overglot_core::{
-    OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayPlacement, OverlayRequest,
-    OverlayStyle, PanelContent, PixelRect,
+    InPlaceContent, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayMode,
+    OverlayPlacement, OverlayRequest, OverlayStyle, PanelContent, PixelRect,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
@@ -47,7 +47,7 @@ use wayland_client::{
 use smithay_client_toolkit::reexports::calloop::ping::PingSource;
 
 use crate::layout::{
-    DamageRect, PanelLayout, PanelRender, PanelScratch, RenderDamage, TextRenderer,
+    DamageRect, InPlaceScratch, PanelLayout, PanelRender, PanelScratch, RenderDamage, TextRenderer,
 };
 use crate::placement::{PanelAnchor, anchor, anchored_rect};
 
@@ -148,29 +148,38 @@ impl CaptureGate {
     }
 }
 
-/// The only content waiting to be rendered. Submitting a newer panel replaces
+#[derive(Clone, Debug, PartialEq)]
+enum OverlayContent {
+    Panel(PanelContent),
+    InPlace(InPlaceContent),
+}
+
+/// The only content waiting to be rendered. Submitting newer content replaces
 /// it, so a burst of streamed updates collapses to the newest one.
 #[derive(Default)]
 struct LatestShow {
-    pending: Option<PanelContent>,
+    pending: Option<OverlayContent>,
 }
 
 impl LatestShow {
-    /// Stores the panel and returns 1 when it replaced an older pending panel.
-    fn submit(&mut self, panel: PanelContent) -> u64 {
-        if self.pending.replace(panel).is_some() {
+    fn submit(&mut self, content: OverlayContent) -> u64 {
+        if self.pending.replace(content).is_some() {
             1
         } else {
             0
         }
     }
 
-    fn take(&mut self) -> Option<PanelContent> {
+    fn take(&mut self) -> Option<OverlayContent> {
         self.pending.take()
     }
 
     fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    fn in_place_pending(&self) -> bool {
+        matches!(self.pending, Some(OverlayContent::InPlace(_)))
     }
 
     /// Drops a pending panel and returns 1 when one was present.
@@ -246,7 +255,21 @@ impl OverlayHandle for LayerShellHandle {
                 .latest
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            latest.submit(panel.clone())
+            latest.submit(OverlayContent::Panel(panel.clone()))
+        };
+        self.notify_superseded(superseded);
+        self.wake.ping();
+        Ok(())
+    }
+
+    fn show_in_place(&mut self, content: &InPlaceContent) -> Result<(), OverlayError> {
+        self.ensure_open()?;
+        let superseded = {
+            let mut latest = self
+                .latest
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            latest.submit(OverlayContent::InPlace(content.clone()))
         };
         self.notify_superseded(superseded);
         self.wake.ping();
@@ -316,6 +339,7 @@ impl Drop for LayerShellHandle {
 struct Prepared {
     render: PanelRender,
     entry_texts: Vec<String>,
+    in_place: bool,
 }
 
 const BUFFER_RING_CAPACITY: usize = 3;
@@ -610,11 +634,47 @@ impl PanelGeometry {
     }
 }
 
+/// Geometry of the transparent surface that exactly covers the OCR region.
+/// Block rectangles are surface-local logical pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InPlaceGeometry {
+    scale: u32,
+    logical_width: u32,
+    logical_height: u32,
+    physical_width: u32,
+    physical_height: u32,
+    placed: PixelRect,
+}
+
+impl InPlaceGeometry {
+    fn new(request: &OverlayRequest) -> Result<Self, OverlayError> {
+        let scale = request.output().scale_factor().round().clamp(1.0, 4.0) as u32;
+        let placed = request.avoid_region();
+        let logical_width = placed.width();
+        let logical_height = placed.height();
+        Ok(Self {
+            scale,
+            logical_width,
+            logical_height,
+            physical_width: logical_width.saturating_mul(scale).max(1),
+            physical_height: logical_height.saturating_mul(scale).max(1),
+            placed,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CurrentPanel {
     physical_width: u32,
     physical_height: u32,
     placed: PixelRect,
+}
+
+/// The in-place surface is created at the region size before any content is
+/// accepted, so the first content must not trigger a resize. KWin does not
+/// send another configure for an unchanged size, leaving the surface blank.
+fn in_place_geometry_changed(current: Option<CurrentPanel>, next: CurrentPanel) -> bool {
+    current.is_some_and(|current| current != next)
 }
 
 fn run_thread(request: OverlayRequest, setup_tx: SetupSender, events: EventSender<OverlayEvent>) {
@@ -662,7 +722,9 @@ fn setup(request: OverlayRequest, events: EventSender<OverlayEvent>) -> SetupRes
         .map_err(|error| OverlayError::Unavailable(format!("wl_shm: {error}")))?;
     let pool = SlotPool::new(8 * 1024 * 1024, &shm)
         .map_err(|error| OverlayError::Unavailable(format!("shared memory pool: {error}")))?;
+    let mode = request.mode();
     let geometry = PanelGeometry::new(&request)?;
+    let in_place_geometry = InPlaceGeometry::new(&request)?;
     let (wake, wake_source) = make_ping()
         .map_err(|error| OverlayError::Unavailable(format!("overlay wake source: {error}")))?;
     let latest = Arc::new(Mutex::new(LatestShow::default()));
@@ -685,9 +747,12 @@ fn setup(request: OverlayRequest, events: EventSender<OverlayEvent>) -> SetupRes
         output_name: request.output().name().to_owned(),
         layer: None,
         gate_buffer: None,
+        mode,
         geometry,
+        in_place_geometry,
         renderer: TextRenderer::new(),
         scratch: PanelScratch::default(),
+        in_place_scratch: InPlaceScratch::default(),
         pacer: CommitPacer::default(),
         force_full: false,
         prepared: None,
@@ -769,9 +834,12 @@ struct State {
     output_name: String,
     layer: Option<LayerSurface>,
     gate_buffer: Option<Buffer>,
+    mode: OverlayMode,
     geometry: PanelGeometry,
+    in_place_geometry: InPlaceGeometry,
     renderer: TextRenderer,
     scratch: PanelScratch,
+    in_place_scratch: InPlaceScratch,
     pacer: CommitPacer,
     force_full: bool,
     prepared: Option<Prepared>,
@@ -815,18 +883,21 @@ impl State {
             return;
         }
 
-        let panel = {
+        let content = {
             let mut latest = self
                 .latest
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             latest.take()
         };
-        let Some(panel) = panel else {
+        let Some(content) = content else {
             return;
         };
         let started = Instant::now();
-        let result = self.show(&panel);
+        let result = match &content {
+            OverlayContent::Panel(panel) => self.show(panel),
+            OverlayContent::InPlace(content) => self.show_in_place(content),
+        };
         let duration_ms = started.elapsed().as_millis() as u64;
         let event = completion_event(result, duration_ms);
         let _ = self.events.send(event);
@@ -836,8 +907,22 @@ impl State {
         if self.layer.is_some() {
             return Ok(());
         }
-        let placed = self.geometry.maximum_placed()?;
-        self.prepare_surface(self.geometry.max_logical_height, placed)
+        let in_place = {
+            let latest = self
+                .latest
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            latest.in_place_pending()
+        };
+        if in_place {
+            self.mode = OverlayMode::InPlace;
+            let placed = self.in_place_geometry.placed;
+            self.prepare_surface(self.in_place_geometry.logical_height, placed)
+        } else {
+            self.mode = OverlayMode::Panel;
+            let placed = self.geometry.maximum_placed()?;
+            self.prepare_surface(self.geometry.max_logical_height, placed)
+        }
     }
 
     /// Attaches a fully transparent buffer after the layer-shell configure
@@ -850,13 +935,26 @@ impl State {
         if self.gate_buffer.is_some() {
             return Ok(());
         }
-        let scale = self.geometry.scale;
-        let width = self.geometry.logical_width.saturating_mul(scale).max(1);
-        let height = self
-            .geometry
-            .max_logical_height
-            .saturating_mul(scale)
-            .max(1);
+        let (width, height) = match self.mode {
+            OverlayMode::Panel => (
+                self.geometry
+                    .logical_width
+                    .saturating_mul(self.geometry.scale)
+                    .max(1),
+                self.geometry
+                    .max_logical_height
+                    .saturating_mul(self.geometry.scale)
+                    .max(1),
+            ),
+            OverlayMode::InPlace => (
+                self.in_place_geometry.physical_width,
+                self.in_place_geometry.physical_height,
+            ),
+        };
+        let scale = match self.mode {
+            OverlayMode::Panel => self.geometry.scale,
+            OverlayMode::InPlace => self.in_place_geometry.scale,
+        };
         let stride = width as i32 * 4;
         let (buffer, canvas) = self
             .pool
@@ -876,7 +974,6 @@ impl State {
         surface.damage_buffer(0, 0, width as i32, height as i32);
         layer.commit();
         self.gate_buffer = Some(buffer);
-        self.configured = false;
         Ok(())
     }
 
@@ -899,7 +996,11 @@ impl State {
         layer.set_anchor(Anchor::TOP | Anchor::LEFT);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_exclusive_zone(-1);
-        layer.set_size(self.geometry.logical_width, logical_height);
+        let logical_width = match self.mode {
+            OverlayMode::Panel => self.geometry.logical_width,
+            OverlayMode::InPlace => self.in_place_geometry.logical_width,
+        };
+        layer.set_size(logical_width, logical_height);
         layer.set_margin(placed.y() as i32, 0, 0, placed.x() as i32);
         let empty = Region::new(&self.compositor)
             .map_err(|error| OverlayError::Render(error.to_string()))?;
@@ -918,6 +1019,7 @@ impl State {
                 "overlay surface was closed".into(),
             ));
         }
+        self.mode = OverlayMode::Panel;
         let epoch = RenderEpoch::current(&self.epoch);
         let budget = self.geometry.render_height_budget();
         let render = self.renderer.render_panel_into_bounded(
@@ -946,6 +1048,7 @@ impl State {
                 .iter()
                 .map(|entry| entry.text().to_owned())
                 .collect(),
+            in_place: false,
         });
         self.hidden = false;
 
@@ -960,6 +1063,65 @@ impl State {
             };
             layer.set_size(self.geometry.logical_width, logical_height);
             layer.set_margin(placed.y() as i32, 0, 0, placed.x() as i32);
+            layer.commit();
+            self.configured = false;
+            return Ok(());
+        }
+
+        if self.configured {
+            self.draw(epoch)?;
+        }
+        Ok(())
+    }
+
+    fn show_in_place(&mut self, content: &InPlaceContent) -> Result<(), OverlayError> {
+        if self.closed {
+            return Err(OverlayError::Unavailable(
+                "overlay surface was closed".into(),
+            ));
+        }
+        let epoch = RenderEpoch::current(&self.epoch);
+        let geometry = &self.in_place_geometry;
+        let render = self.renderer.render_in_place_into(
+            content,
+            &self.geometry.scaled_style,
+            geometry.physical_width,
+            geometry.physical_height,
+            &mut self.in_place_scratch,
+        )?;
+        if !epoch.is_current(&self.epoch) {
+            return Ok(());
+        }
+        let current = CurrentPanel {
+            physical_width: render.width,
+            physical_height: render.height,
+            placed: geometry.placed,
+        };
+        let geometry_changed = in_place_geometry_changed(self.current, current);
+        self.current = Some(current);
+        self.prepared = Some(Prepared {
+            render,
+            entry_texts: content
+                .blocks()
+                .iter()
+                .map(|block| block.text().to_owned())
+                .collect(),
+            in_place: true,
+        });
+        self.mode = OverlayMode::InPlace;
+        self.hidden = false;
+
+        if self.layer.is_none() {
+            self.prepare_surface(geometry.logical_height, geometry.placed)?;
+            return Ok(());
+        }
+
+        if geometry_changed {
+            let Some(layer) = &self.layer else {
+                return Ok(());
+            };
+            layer.set_size(geometry.logical_width, geometry.logical_height);
+            layer.set_margin(geometry.placed.y() as i32, 0, 0, geometry.placed.x() as i32);
             layer.commit();
             self.configured = false;
             return Ok(());
@@ -999,6 +1161,7 @@ impl State {
             return Ok(());
         };
         let render = &prepared.render;
+        let in_place = prepared.in_place;
         if !repaint_required(&render.damage, self.force_full) {
             return Ok(());
         }
@@ -1017,10 +1180,12 @@ impl State {
             .buffers
             .canvas(buffer, &mut self.pool)
             .ok_or_else(|| OverlayError::Render("panel buffer is not writable".into()))?;
-        let pixels = self
-            .scratch
-            .pixels()
-            .ok_or_else(|| OverlayError::Render("panel pixels are missing".into()))?;
+        let pixels = if in_place {
+            self.in_place_scratch.pixels()
+        } else {
+            self.scratch.pixels()
+        }
+        .ok_or_else(|| OverlayError::Render("overlay pixels are missing".into()))?;
         let surface = layer.wl_surface();
         surface.set_buffer_scale(self.geometry.scale as i32);
         let damage_rects = match &render.damage {
@@ -1620,12 +1785,78 @@ mod tests {
     }
 
     #[test]
+    fn in_place_geometry_exactly_covers_the_region_at_output_scale() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.5).unwrap();
+        let region = PixelRect::new(100, 200, 800, 150).unwrap();
+        let request = OverlayRequest::new_with_mode(
+            output,
+            region,
+            OverlayStyle::default(),
+            overglot_core::OverlayPosition::default(),
+            OverlayMode::InPlace,
+        )
+        .unwrap();
+        let geometry = InPlaceGeometry::new(&request).unwrap();
+
+        assert_eq!(geometry.scale, 2);
+        assert_eq!(
+            (geometry.logical_width, geometry.logical_height),
+            (800, 150)
+        );
+        assert_eq!(
+            (geometry.physical_width, geometry.physical_height),
+            (1600, 300)
+        );
+        assert_eq!(geometry.placed, region);
+    }
+
+    #[test]
+    fn in_place_geometry_keeps_an_edge_region_inside_the_output() {
+        let output = overglot_core::OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let region = PixelRect::new(1000, 900, 900, 180).unwrap();
+        let request = OverlayRequest::new_with_mode(
+            output,
+            region,
+            OverlayStyle::default(),
+            overglot_core::OverlayPosition::default(),
+            OverlayMode::InPlace,
+        )
+        .unwrap();
+        let geometry = InPlaceGeometry::new(&request).unwrap();
+
+        assert_eq!(geometry.placed.right(), 1900);
+        assert_eq!(geometry.placed.bottom(), 1080);
+    }
+
+    #[test]
+    fn latest_show_keeps_in_place_content_distinct_from_a_panel() {
+        let mut latest = LatestShow::default();
+        let content = InPlaceContent::new(vec![
+            overglot_core::InPlaceBlock::new("Имя", PixelRect::new(1, 2, 30, 40).unwrap()).unwrap(),
+        ]);
+        assert_eq!(latest.submit(OverlayContent::InPlace(content.clone())), 0);
+        assert!(latest.in_place_pending());
+        assert_eq!(latest.take(), Some(OverlayContent::InPlace(content)));
+    }
+
+    fn submit_panel(latest: &mut LatestShow, text: &str) -> u64 {
+        latest.submit(OverlayContent::Panel(test_panel(text)))
+    }
+
+    fn take_panel(latest: &mut LatestShow) -> Option<PanelContent> {
+        match latest.take() {
+            Some(OverlayContent::Panel(panel)) => Some(panel),
+            _ => None,
+        }
+    }
+
+    #[test]
     fn latest_show_keeps_only_the_newest_panel() {
         let mut latest = LatestShow::default();
-        assert_eq!(latest.submit(test_panel("one")), 0);
-        assert_eq!(latest.submit(test_panel("two")), 1);
+        assert_eq!(submit_panel(&mut latest, "one"), 0);
+        assert_eq!(submit_panel(&mut latest, "two"), 1);
 
-        let taken = latest.take().expect("the newest panel");
+        let taken = take_panel(&mut latest).expect("the newest panel");
         assert_eq!(taken.current().unwrap().text(), "two");
         assert!(latest.take().is_none());
     }
@@ -1647,7 +1878,7 @@ mod tests {
     fn latest_show_counts_superseded_and_discarded_panels() {
         let mut latest = LatestShow::default();
         assert_eq!(latest.discard(), 0);
-        assert_eq!(latest.submit(test_panel("one")), 0);
+        assert_eq!(submit_panel(&mut latest, "one"), 0);
         assert_eq!(latest.discard(), 1);
         assert!(latest.take().is_none());
     }
@@ -1676,7 +1907,7 @@ mod tests {
             handle.poll_event(),
             Some(OverlayEvent::Superseded { count: 1 })
         );
-        let accepted = latest.lock().unwrap().take().expect("the newest panel");
+        let accepted = take_panel(&mut latest.lock().unwrap()).expect("the newest panel");
         assert_eq!(accepted.current().unwrap().text(), "two");
         assert_eq!(handle.poll_event(), None);
     }
@@ -1774,7 +2005,7 @@ mod tests {
     #[test]
     fn hide_discards_a_pending_show_and_bumps_the_epoch() {
         let mut test = TestHandle::new();
-        test.latest.lock().unwrap().submit(test_panel("one"));
+        submit_panel(&mut test.latest.lock().unwrap(), "one");
 
         test.handle.hide().unwrap();
 
@@ -1789,12 +2020,37 @@ mod tests {
     #[test]
     fn destroy_discards_a_pending_show_and_bumps_the_epoch() {
         let mut test = TestHandle::new();
-        test.latest.lock().unwrap().submit(test_panel("one"));
+        submit_panel(&mut test.latest.lock().unwrap(), "one");
 
         test.handle.destroy();
 
         assert!(test.latest.lock().unwrap().take().is_none());
         assert_eq!(test.epoch.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn first_in_place_content_does_not_resize_the_region_surface() {
+        let next = CurrentPanel {
+            physical_width: 800,
+            physical_height: 300,
+            placed: PixelRect::new(100, 200, 800, 300).unwrap(),
+        };
+        assert!(!in_place_geometry_changed(None, next));
+    }
+
+    #[test]
+    fn in_place_content_resizes_after_a_geometry_change() {
+        let next = CurrentPanel {
+            physical_width: 800,
+            physical_height: 300,
+            placed: PixelRect::new(100, 200, 800, 300).unwrap(),
+        };
+        let changed = CurrentPanel {
+            physical_width: 900,
+            physical_height: 300,
+            placed: next.placed,
+        };
+        assert!(in_place_geometry_changed(Some(changed), next));
     }
 
     #[test]

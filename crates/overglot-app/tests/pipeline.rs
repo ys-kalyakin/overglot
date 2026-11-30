@@ -4,8 +4,9 @@ use overglot_app::pipeline::state::{
     TranslationTag,
 };
 use overglot_core::{
-    AdvanceMode, EngineKind, Frame, Language, OcrError, OcrOutcome, OverlayStyle, PanelContent,
-    PlaceholderMode, Region, Stage, StatusEvent, TranslationError, TranslationStyle,
+    AdvanceMode, EngineKind, Frame, Language, OcrBlock, OcrError, OcrOutcome, OverlayMode,
+    OverlayStyle, PanelContent, PixelRect, PlaceholderMode, Region, Stage, StatusEvent,
+    TranslationError, TranslationStyle,
 };
 use overglot_overlay::layout::{PanelLayout, render_panel};
 use overglot_translation::cache::{
@@ -14,6 +15,7 @@ use overglot_translation::cache::{
 
 fn config() -> PipelineConfig {
     PipelineConfig {
+        overlay_mode: OverlayMode::Panel,
         settle_ms: 500,
         growth_settle_ms: 1000,
         similarity: 0.85,
@@ -3369,5 +3371,490 @@ fn a_fallback_served_line_does_not_reorder_the_chain() {
         next.iter()
             .any(|action| matches!(action, PipelineAction::Translate { .. })),
         "the next line is dispatched through the configured chain again"
+    );
+}
+
+#[test]
+fn in_place_mode_shows_ready_blocks_without_history() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame(0);
+    let blocks = vec![
+        OcrBlock::new("名前", 0.9, PixelRect::new(10, 10, 80, 30).unwrap()).unwrap(),
+        OcrBlock::new("レベル", 0.9, PixelRect::new(10, 100, 80, 30).unwrap()).unwrap(),
+    ];
+    let outcome = OcrOutcome::from_text("名前\nレベル", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(blocks);
+    let actions = h.ocr(Ok(outcome));
+    assert_eq!(h.tags.len(), 2);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PipelineAction::History(_))),
+        "in-place mode must not record history"
+    );
+
+    let tags = h.tags.clone();
+    let actions = h.translation_ok(tags[0], "Name");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("first ready block should be shown");
+    assert_eq!(content.len(), 1);
+    assert_eq!(content.blocks()[0].text(), "Name");
+
+    let actions = h.translation_ok(tags[1], "Level");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("second ready block should be shown");
+    assert_eq!(content.len(), 2);
+    assert_eq!(content.blocks()[1].text(), "Level");
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PipelineAction::History(_))),
+        "in-place translations must stay out of the history reader"
+    );
+
+    let moved = PixelRect::new(14, 12, 84, 30).unwrap();
+    let moved_outcome = OcrOutcome::from_text("名前\nレベル", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("名前", 0.9, moved).unwrap(),
+            OcrBlock::new("レベル", 0.9, PixelRect::new(10, 100, 80, 30).unwrap()).unwrap(),
+        ]);
+    let actions = h.ocr(Ok(moved_outcome));
+    assert_eq!(h.tags.len(), 2, "moved blocks reuse their translations");
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PipelineAction::ShowInPlace(_))),
+        "pixel jitter with unchanged translations must not repaint"
+    );
+
+    let actions = h.ocr(Ok(OcrOutcome::NoText));
+    assert!(
+        !has_hide(&actions),
+        "a single empty OCR frame must not hide in-place cards"
+    );
+    let actions = h.tick(499);
+    assert!(
+        !has_hide(&actions),
+        "cards stay while OCR briefly misses the text"
+    );
+    let actions = h.tick(1);
+    assert!(
+        has_hide(&actions),
+        "cards hide after the OCR miss grace period"
+    );
+
+    let mut bounded = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        max_in_flight: 2,
+        settle_ms: 0,
+        ..config()
+    });
+    bounded.frame(0);
+    let blocks = (0..4)
+        .map(|index| {
+            OcrBlock::new(
+                format!("a long standalone dialogue fragment number {index}"),
+                0.9,
+                PixelRect::new(10, 10 + index * 100, 80, 30).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let outcome = OcrOutcome::from_text("labels", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(blocks);
+    bounded.ocr(Ok(outcome));
+    assert_eq!(bounded.tags.len(), 2, "in-place requests respect the bound");
+}
+
+#[test]
+fn in_place_translates_stacked_lines_as_one_block() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame(0);
+    let outcome = OcrOutcome::from_text("一行目\n二行目", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("一行目", 0.9, PixelRect::new(10, 10, 180, 30).unwrap()).unwrap(),
+            OcrBlock::new("二行目", 0.9, PixelRect::new(20, 50, 160, 30).unwrap()).unwrap(),
+        ]);
+    let actions = h.ocr(Ok(outcome));
+    assert_eq!(
+        h.tags.len(),
+        1,
+        "two stacked lines must be translated as one text"
+    );
+    let request = actions
+        .iter()
+        .find_map(|action| match action {
+            PipelineAction::Translate { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("one translation request");
+    assert_eq!(request.source_text(), "一行目\n二行目");
+
+    let actions = h.translation_ok(h.tags[0], "Одна общая реплика");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("one translated card");
+    assert_eq!(content.len(), 1);
+    assert_eq!(content.blocks()[0].text(), "Одна общая реплика");
+    assert_eq!(
+        content.blocks()[0].rect(),
+        PixelRect::new(10, 10, 180, 70).unwrap()
+    );
+}
+
+#[test]
+fn in_place_keeps_the_previous_phrase_above_the_current_one() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        linger_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    let first = OcrOutcome::from_text("最初の台詞", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("最初の台詞", 0.9, PixelRect::new(10, 100, 180, 40).unwrap()).unwrap(),
+        ]);
+    h.ocr(Ok(first));
+    h.translation_ok(h.tags[0], "Первая реплика");
+
+    let second = OcrOutcome::from_text("二番目の台詞", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new(
+                "二番目の台詞",
+                0.9,
+                PixelRect::new(10, 100, 180, 40).unwrap(),
+            )
+            .unwrap(),
+        ]);
+    h.ocr(Ok(second));
+    let actions = h.translation_ok(h.tags[1], "Вторая реплика");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("second card");
+    assert_eq!(content.blocks()[0].text(), "Вторая реплика");
+    let previous = content.previous().expect("previous phrase");
+    assert_eq!(previous.text(), "Первая реплика");
+    assert_eq!(previous.rect(), PixelRect::new(10, 52, 180, 40).unwrap());
+
+    let actions = h.tick(999);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PipelineAction::ShowInPlace(_))),
+        "previous phrase stays for its timeout"
+    );
+    let actions = h.tick(1);
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("same card without the expired previous phrase");
+    assert_eq!(content.blocks()[0].text(), "Вторая реплика");
+    assert!(content.previous().is_none());
+}
+
+#[test]
+fn in_place_menu_is_ignored_then_dialogue_returns_to_cards() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame(0);
+    let labels = [
+        ("MAP", 10, 10),
+        ("BRIEF", 130, 10),
+        ("GAME", 250, 10),
+        ("STATS", 370, 10),
+        ("CONTROLS", 10, 60),
+        ("AUDIO", 170, 60),
+        ("DISPLAY", 290, 60),
+    ];
+    let blocks = labels
+        .iter()
+        .map(|(text, x, y)| {
+            OcrBlock::new(*text, 0.9, PixelRect::new(*x, *y, 100, 30).unwrap()).unwrap()
+        })
+        .collect();
+    let outcome = OcrOutcome::from_text("menu", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(blocks);
+    let actions = h.ocr(Ok(outcome));
+    assert!(h.tags.is_empty(), "menu items must not be translated");
+    assert!(
+        !actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::ShowPanel(_) | PipelineAction::ShowInPlace(_)
+        )),
+        "menu must draw nothing"
+    );
+
+    let dialogue = OcrOutcome::from_text("会話\n続き", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("会話", 0.9, PixelRect::new(10, 300, 180, 30).unwrap()).unwrap(),
+            OcrBlock::new("続き", 0.9, PixelRect::new(20, 340, 160, 30).unwrap()).unwrap(),
+        ]);
+    let _ = h.ocr(Ok(dialogue));
+    let tag = *h.tags.last().unwrap();
+    let actions = h.translation_ok(tag, "Реплика");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("dialogue returns to in-place cards");
+    assert_eq!(content.len(), 1);
+}
+
+#[test]
+fn in_place_keeps_each_dialogue_visible_for_the_minimum_time() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        min_visible_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    let rect = PixelRect::new(10, 10, 180, 30).unwrap();
+    let first = OcrOutcome::from_text("最初", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("最初", 0.9, rect).unwrap()]);
+    let _ = h.ocr(Ok(first));
+    let actions = h.translation_ok(h.tags[0], "Первый");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, PipelineAction::ShowInPlace(_))),
+        "the first card is shown immediately"
+    );
+
+    let second = OcrOutcome::from_text("次", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("次", 0.9, rect).unwrap()]);
+    let _ = h.ocr(Ok(second));
+    let actions = h.translation_ok(h.tags[1], "Второй");
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PipelineAction::ShowInPlace(_))),
+        "the next dialogue waits for the visible minimum"
+    );
+
+    let actions = h.tick(999);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PipelineAction::ShowInPlace(_)))
+    );
+    let actions = h.tick(1);
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("the queued dialogue is shown after the minimum");
+    assert_eq!(content.blocks()[0].text(), "Второй");
+}
+
+#[test]
+fn in_place_keeps_the_largest_card_size_for_a_quick_dialogue_chain() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        min_visible_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    let large = PixelRect::new(10, 10, 180, 70).unwrap();
+    let small = PixelRect::new(10, 10, 180, 30).unwrap();
+    let first = OcrOutcome::from_text("最初", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("最初", 0.9, large).unwrap()]);
+    let _ = h.ocr(Ok(first));
+    let actions = h.translation_ok(h.tags[0], "Первый");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("first card");
+    assert_eq!(content.blocks()[0].rect(), large);
+
+    let second = OcrOutcome::from_text("次", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("次", 0.9, small).unwrap()]);
+    let _ = h.ocr(Ok(second));
+    let _ = h.translation_ok(h.tags[1], "Второй");
+    let actions = h.tick(1000);
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("second card");
+    assert_eq!(
+        content.blocks()[0].rect(),
+        large,
+        "a quick next line keeps the largest card size"
+    );
+
+    let third = OcrOutcome::from_text("三", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("三", 0.9, small).unwrap()]);
+    let _ = h.ocr(Ok(third));
+    let _ = h.translation_ok(h.tags[2], "Третий");
+    let actions = h.tick(1000);
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("third card");
+    assert_eq!(
+        content.blocks()[0].rect(),
+        large,
+        "the maximum survives a continuous chain"
+    );
+
+    let _ = h.ocr(Ok(OcrOutcome::NoText));
+    let _ = h.tick(2000);
+    let fourth = OcrOutcome::from_text("四", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("四", 0.9, small).unwrap()]);
+    let _ = h.ocr(Ok(fourth));
+    let actions = h.translation_ok(h.tags[3], "Четвёртый");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("fourth card after a pause");
+    assert_eq!(
+        content.blocks()[0].rect(),
+        small,
+        "the max size resets once the dialogue stopped"
+    );
+}
+
+#[test]
+fn in_place_releases_the_largest_size_after_the_visible_timeout() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        min_visible_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    let large = PixelRect::new(10, 10, 180, 70).unwrap();
+    let small = PixelRect::new(10, 10, 180, 30).unwrap();
+    let first = OcrOutcome::from_text("最初", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("最初", 0.9, large).unwrap()]);
+    let _ = h.ocr(Ok(first));
+    let _ = h.translation_ok(h.tags[0], "Первый");
+
+    let _ = h.tick(1200);
+    let second = OcrOutcome::from_text("次", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("次", 0.9, small).unwrap()]);
+    let _ = h.ocr(Ok(second));
+    let actions = h.translation_ok(h.tags[1], "Второй");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("second card after the visible timeout");
+    assert_eq!(
+        content.blocks()[0].rect(),
+        small,
+        "the largest size expires together with the visible timeout"
+    );
+}
+
+#[test]
+fn in_place_does_not_hide_before_the_minimum_visible_time() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        min_visible_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    let rect = PixelRect::new(10, 10, 180, 30).unwrap();
+    let outcome = OcrOutcome::from_text("最初", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("最初", 0.9, rect).unwrap()]);
+    let _ = h.ocr(Ok(outcome));
+    let _ = h.translation_ok(h.tags[0], "Первый");
+
+    let actions = h.ocr(Ok(OcrOutcome::NoText));
+    assert!(!has_hide(&actions));
+    let _ = h.tick(300);
+    let _ = h.ocr(Ok(OcrOutcome::NoText));
+    let actions = h.tick(699);
+    assert!(
+        !has_hide(&actions),
+        "the 500 ms OCR grace must not cut the visible minimum short"
+    );
+    let actions = h.tick(1);
+    assert!(
+        has_hide(&actions),
+        "repeated misses must not extend the hide deadline forever"
     );
 }

@@ -145,6 +145,7 @@ impl SettingsController {
             static_content_idle: candidate.dialogue.static_content_idle,
             filter_patterns: candidate.pipeline.filter_patterns.clone(),
             position,
+            overlay_mode: candidate.overlay.mode,
         };
         profile_candidate.validate()?;
 
@@ -159,6 +160,7 @@ impl SettingsController {
         global_candidate.dialogue.static_content_idle = self.global.dialogue.static_content_idle;
         global_candidate.pipeline.filter_patterns = self.global.pipeline.filter_patterns.clone();
         global_candidate.overlay.position = self.global.overlay.position;
+        global_candidate.overlay.mode = self.global.overlay.mode;
         global_candidate.validate()?;
 
         self.profiles
@@ -777,6 +779,27 @@ mod tests {
     }
 
     #[test]
+    fn overlay_mode_is_saved_in_the_active_profile_not_the_global_default() {
+        use overglot_core::OverlayMode;
+
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.overlay.mode = OverlayMode::InPlace)
+            .unwrap();
+
+        let store = ProfileStore::new(controller.profiles_dir());
+        let (profile, warnings) = store.load(DEFAULT_PROFILE_SLUG).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(profile.overlay_mode, OverlayMode::InPlace);
+
+        let global = Config::load(controller.path()).config;
+        assert_eq!(global.overlay.mode, OverlayMode::Panel);
+
+        let reloaded = SettingsController::load(controller.path());
+        assert_eq!(reloaded.config().overlay.mode, OverlayMode::InPlace);
+    }
+
+    #[test]
     fn an_unchanged_overlay_position_stays_absent_from_an_older_profile() {
         let (_dir, mut controller) = controller();
         let mut older = controller.profile.clone();
@@ -884,6 +907,26 @@ mod tests {
         assert_eq!(controller.config().overlay.position, global);
         let reloaded = SettingsController::load(controller.path());
         assert_eq!(reloaded.config().overlay.position, global);
+    }
+
+    #[test]
+    fn clearing_the_profile_position_preserves_in_place_mode() {
+        use overglot_core::{OverlayMode, OverlayPosition};
+
+        let (_dir, mut controller) = controller_with_global(OverlayPosition::default());
+        controller
+            .update(|config| config.overlay.mode = OverlayMode::InPlace)
+            .unwrap();
+        controller
+            .set_overlay_position(OverlayPosition::default())
+            .unwrap();
+
+        controller.clear_overlay_position_override().unwrap();
+
+        assert_eq!(controller.active_profile_overlay_position(), None);
+        assert_eq!(controller.config().overlay.mode, OverlayMode::InPlace);
+        let reloaded = SettingsController::load(controller.path());
+        assert_eq!(reloaded.config().overlay.mode, OverlayMode::InPlace);
     }
 
     #[test]

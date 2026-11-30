@@ -41,8 +41,10 @@ The settings window has a left navigation rail:
   actions, and configuration warnings.
 - **Profiles** — active profile, the full profile list, create, duplicate,
   rename, delete, select, and the stable slug used by launch options.
-- **Overlay** — live appearance preview, presets, position, text, panel,
-  history, pending placeholder, and dialogue behavior.
+- **Overlay** — per-profile Panel / In place mode, live preview, presets,
+  position, text, panel, history, pending placeholder, and dialogue behavior.
+  In place mode shows only the mode, text, minimum-display, and previous-phrase
+  controls.
 - **Translation** — source and target languages, translation style, context,
   game information, the engine chain (enable, order, primary), the selected
   engine's own panel (OpenAI-compatible, Ollama, DeepL, Google, Bergamot
@@ -118,26 +120,30 @@ configuration version bump or profile migration is required.
 
 The global file also keeps
 `[general]`, `[region]`, `[dialogue].advance_mode`,
-`[dialogue].text_reveal`, and the `[overlay]` placement/gap as defaults for
-newly created profiles; `[setup]` is retained for the default-profile
+`[dialogue].text_reveal`, and the `[overlay]` mode/placement/gap as defaults
+for newly created profiles; `[setup]` is retained for the default-profile
 migration. A profile file owns the game-specific values for one game, including
 `general.translation_style` and an optional `[overlay]` positioning block.
 Creating a profile starts from the global defaults with unconfirmed region and
 languages; duplicating a profile copies its values and confirmations. Switching
 profiles does not clear the translation cache.
 
-A profile without `[overlay]` keeps using the global placement and gap until
-its position is edited. The optional block accepts:
+A profile without `[overlay]` keeps using the global mode, placement, and gap
+until one of them is edited. The optional block accepts:
 
 ```toml
 [overlay]
-placement = "manual" # below | above | overlay | manual
+mode = "panel"        # panel | in_place
+placement = "manual"  # below | above | overlay | manual
 gap_px = 24
-manual_x = 320       # logical output pixels; required for manual
+manual_x = 320        # logical output pixels; required for manual
 manual_y = 640
 ```
 
-`overlay` centers the panel on the captured subtitle region and may cover it;
+A mode-only `[overlay]` block is valid and does not create a position override;
+clearing the position keeps the profile's mode. `in_place` draws opaque cards
+over the recognized text and ignores placement and gap. `overlay` centers the
+panel on the captured subtitle region and may cover it;
 `manual` places the top-left of the maximum footprint at `manual_x`/`manual_y`.
 The live panel keeps its bottom edge at that footprint's bottom and grows
 upward, so the newest line stays where the positioning session placed it.
@@ -419,12 +425,17 @@ larger timeout.
 
 ## Overlay appearance editor
 
-The **Overlay** page is the primary place to tune the panel. Its live preview is
-rendered with the same layout and text renderer as the real overlay. The preview
+The **Overlay** page is the primary place to tune the display. Its live preview
 uses a stylized game scene rather than a captured frame, so it works before
 capture permission, a region, or a running pipeline exists.
 
-- The preview shows the panel for the active profile's position:
+- **Режим оверлея** selects **Панель** or **Поверх текста** for the active
+  profile. The mode is saved to the profile, not to the global default. In
+  place mode shows opaque cards over mock recognized labels and hides the
+  panel-only placement, history, pending, and pacing controls; font, text
+  color, and background remain editable. Switching back to Panel restores the
+  saved panel controls unchanged.
+- In panel mode the preview shows the panel for the active profile's position:
   **Снизу** и **Сверху** place it next to the mock subtitle region, **Поверх**
   centers it over the region, and **Вручную** uses the saved maximum-footprint
   top-left and keeps the live panel's bottom edge fixed. **История** and
@@ -454,11 +465,11 @@ capture permission, a region, or a running pipeline exists.
   session clamps it to the output and pauses OCR frame forwarding. With a
   running instance the request goes through the control channel; without one
   the settings process opens the session itself.
-- Overlapping placement requires KWin capture exclusion. The app marks the
-  overlay surface with `excludeFromCapture` before its first visible draw; if
-  KWin scripting or the property is unavailable, **Поверх** and an overlapping
-  **Вручную** position are refused with an explanation and adjacent placement
-  keeps working. The exclusion is active only while overlap is needed, so
+- Overlapping placement and every in-place overlay require KWin capture
+  exclusion. The app marks the overlay surface with `excludeFromCapture` before
+  its first visible draw; if KWin scripting or the property is unavailable,
+  **Поверх**, an overlapping **Вручную** position, and **Поверх текста** are
+  refused with an explanation and adjacent panel placement keeps working. The exclusion is active only while overlap is needed, so
   adjacent panels remain visible to other screen recordings.
 - The Text group includes a **Шрифт** picker with a **Поиск шрифта** field.
   **Системный** uses the system sans-serif default; any installed family can
@@ -466,11 +477,12 @@ capture permission, a region, or a running pipeline exists.
   fallback warning until another family or the system default is chosen.
 - Font presets preserve the selected family. Resetting the Text group or the
   whole Overlay page restores the system default.
-- All values map to the existing `overlay.*` keys plus
+- All values map to the existing `overlay.*` keys plus `overlay.mode`,
   `overlay.font_family`, `overlay.placement`, `overlay.gap_px`,
   `overlay.manual_x`, `overlay.manual_y`, `dialogue.advance_mode`,
   `dialogue.text_reveal`, and `dialogue.min_visible_ms`. Appearance changes
-  apply globally; position changes are saved to the active profile. Changes
+  apply globally; display mode and position changes are saved to the active
+  profile. Changes
   reach the live overlay after the normal auto-save.
 
 ## Dialogue panel and pacing
@@ -495,9 +507,14 @@ page.
   line at once (`instant`). `instant` disables the settle and growth waits for
   that profile; `typewriter` uses the global `pipeline.settle_ms` and
   `pipeline.growth_settle_ms`.
-- **Minimum visible time** (`dialogue.min_visible_ms`, default 1000, auto only)
-  keeps a newly filled translation on screen before the history scrolls. Manual
-  mode does not force a timeout.
+- **Minimum visible time** (`dialogue.min_visible_ms`, default 1000, auto only
+  for the panel) keeps a newly filled translation on screen before the history
+  scrolls. Manual panel mode does not force a timeout. In place mode applies the
+  same value to every card regardless of advance mode: a newer dialogue waits
+  until the visible card has had its minimum time.
+- **Previous phrase** (in place mode) uses `overlay.previous_alpha` (0–100%,
+  default 50%) for its opacity and `pipeline.linger_ms` for how long it stays
+  above the current card. A display time of 0 turns it off.
 - **Maximum pending lines** (`dialogue.max_pending_lines`, default 12) bounds
   the display queue. On overflow the oldest line that has not been displayed
   yet is dropped, an error is reported, and `display_drops` is incremented; the

@@ -15,6 +15,27 @@ pub enum OverlayPlacement {
     Manual,
 }
 
+/// How the overlay presents recognized text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayMode {
+    /// One panel with history, pacing, and placeholders.
+    #[default]
+    Panel,
+    /// Opaque translated blocks at their recognized source positions.
+    #[serde(rename = "in_place")]
+    InPlace,
+}
+
+impl OverlayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Panel => "panel",
+            Self::InPlace => "in_place",
+        }
+    }
+}
+
 impl OverlayPlacement {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -316,6 +337,73 @@ impl PanelContent {
 }
 
 /// The output the overlay is placed on, in logical coordinates.
+/// One translated block placed at its recognized source rectangle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InPlaceBlock {
+    text: String,
+    rect: PixelRect,
+}
+
+impl InPlaceBlock {
+    pub fn new(text: impl Into<String>, rect: PixelRect) -> Result<Self, OverlayError> {
+        let text = text.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(OverlayError::InvalidContent { field: "text" });
+        }
+        Ok(Self {
+            text: trimmed.to_owned(),
+            rect,
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn rect(&self) -> PixelRect {
+        self.rect
+    }
+}
+
+/// Ordered in-place blocks, first in reading order. `previous` is the last
+/// phrase, drawn faintly above the current block for a short while.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InPlaceContent {
+    blocks: Vec<InPlaceBlock>,
+    previous: Option<InPlaceBlock>,
+}
+
+impl InPlaceContent {
+    pub fn new(blocks: Vec<InPlaceBlock>) -> Self {
+        Self {
+            blocks,
+            previous: None,
+        }
+    }
+
+    pub fn with_previous(mut self, previous: InPlaceBlock) -> Self {
+        self.previous = Some(previous);
+        self
+    }
+
+    pub fn blocks(&self) -> &[InPlaceBlock] {
+        &self.blocks
+    }
+
+    pub fn previous(&self) -> Option<&InPlaceBlock> {
+        self.previous.as_ref()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputInfo {
     name: String,
@@ -461,6 +549,7 @@ pub struct OverlayRequest {
     avoid_region: PixelRect,
     style: OverlayStyle,
     position: OverlayPosition,
+    mode: OverlayMode,
 }
 
 impl OverlayRequest {
@@ -469,6 +558,16 @@ impl OverlayRequest {
         avoid_region: PixelRect,
         style: OverlayStyle,
         position: OverlayPosition,
+    ) -> Result<Self, OverlayError> {
+        Self::new_with_mode(output, avoid_region, style, position, OverlayMode::Panel)
+    }
+
+    pub fn new_with_mode(
+        output: OutputInfo,
+        avoid_region: PixelRect,
+        style: OverlayStyle,
+        position: OverlayPosition,
+        mode: OverlayMode,
     ) -> Result<Self, OverlayError> {
         style.validate()?;
         position.validate()?;
@@ -482,6 +581,7 @@ impl OverlayRequest {
             avoid_region,
             style,
             position,
+            mode,
         })
     }
 
@@ -500,6 +600,10 @@ impl OverlayRequest {
     pub fn position(&self) -> OverlayPosition {
         self.position
     }
+
+    pub fn mode(&self) -> OverlayMode {
+        self.mode
+    }
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -510,6 +614,8 @@ pub enum OverlayError {
     InvalidRegion,
     #[error("overlay style field {field} is invalid")]
     InvalidStyle { field: &'static str },
+    #[error("overlay content field {field} is invalid")]
+    InvalidContent { field: &'static str },
     #[error("overlay backend is unavailable: {0}")]
     Unavailable(String),
     #[error("overlay placement failed: {0}")]
@@ -535,6 +641,17 @@ pub enum OverlayEvent {
 /// the surface.
 pub trait OverlayHandle: Send {
     fn show(&mut self, panel: &PanelContent) -> Result<(), OverlayError>;
+
+    /// Replaces the surface content with positioned opaque cards. Backends
+    /// that only implement the panel layout reject this without affecting the
+    /// active panel.
+    fn show_in_place(&mut self, content: &InPlaceContent) -> Result<(), OverlayError> {
+        let _ = content;
+        Err(OverlayError::Unavailable(
+            "in-place overlay is not supported".into(),
+        ))
+    }
+
     fn hide(&mut self) -> Result<(), OverlayError>;
     fn destroy(&mut self);
 
@@ -623,6 +740,30 @@ mod tests {
                 field: "manual_position"
             })
         );
+    }
+
+    #[test]
+    fn overlay_request_defaults_to_panel_and_accepts_in_place() {
+        let output = OutputInfo::new("HDMI-A-1", 1920, 1080, 1.0).unwrap();
+        let region = PixelRect::new(100, 100, 800, 100).unwrap();
+        let panel = OverlayRequest::new(
+            output.clone(),
+            region,
+            OverlayStyle::default(),
+            OverlayPosition::default(),
+        )
+        .unwrap();
+        assert_eq!(panel.mode(), OverlayMode::Panel);
+
+        let in_place = OverlayRequest::new_with_mode(
+            output,
+            region,
+            OverlayStyle::default(),
+            OverlayPosition::default(),
+            OverlayMode::InPlace,
+        )
+        .unwrap();
+        assert_eq!(in_place.mode(), OverlayMode::InPlace);
     }
 
     #[test]

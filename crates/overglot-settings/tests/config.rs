@@ -940,3 +940,50 @@ h = 0.1
     assert!(warnings[0].contains("touch an edge"), "{warnings:?}");
     assert_eq!(config.region, Region::new(0.2, 0.2, 0.6, 0.4).unwrap());
 }
+
+#[test]
+fn overlay_mode_defaults_to_panel_and_roundtrips_in_place() {
+    use overglot_core::OverlayMode;
+
+    let config = Config::default();
+    assert_eq!(config.overlay.mode, OverlayMode::Panel);
+
+    let (mut config, warnings) = Config::parse_str(
+        r#"
+version = 2
+[overlay]
+mode = "in_place"
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.overlay.mode, OverlayMode::InPlace);
+
+    config.overlay.mode = OverlayMode::InPlace;
+    let toml = config.to_toml_string().unwrap();
+    assert!(toml.contains("mode = \"in_place\""), "{toml}");
+    let (roundtrip, warnings) = Config::parse_str(&toml).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(roundtrip.overlay.mode, OverlayMode::InPlace);
+}
+
+#[test]
+fn invalid_overlay_mode_warns_and_falls_back_to_panel() {
+    use overglot_core::OverlayMode;
+
+    let (config, warnings) = Config::parse_str(
+        r#"
+version = 2
+[overlay]
+mode = "sometimes"
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.overlay.mode, OverlayMode::Panel);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("overlay.mode")),
+        "{warnings:?}"
+    );
+}

@@ -7,7 +7,10 @@ use std::{
 use overglot_bergamot::{
     BergamotModels, BergamotSidecar, BergamotTranslator, SidecarConfig, default_bergamot_root,
 };
-use overglot_core::{EngineKind, OcrError, OverlayEvent, OverlayRequest, PanelContent, Translator};
+use overglot_core::{
+    EngineKind, InPlaceContent, OcrError, OverlayEvent, OverlayHandle, OverlayMode, OverlayRequest,
+    PanelContent, Translator,
+};
 use overglot_ocr::engine::PpOcrV6Config;
 use overglot_ocr::engine::PpOcrV6Engine;
 use overglot_ocr::lexicon;
@@ -30,6 +33,35 @@ use crate::kwin::KwinCaptureExclusion;
 use crate::ocr_service::{OcrEvent, OcrService};
 use crate::pipeline::state::{HistoryEvent, PipelineAction, PipelineEvent};
 use crate::translation_service::{TranslationEvent, TranslationService};
+
+pub(super) enum LatestOverlay {
+    Panel(PanelContent),
+    InPlace(InPlaceContent),
+}
+
+enum OverlayView<'a> {
+    Panel(&'a PanelContent),
+    InPlace(&'a InPlaceContent),
+}
+
+impl OverlayView<'_> {
+    fn mode(&self) -> OverlayMode {
+        match self {
+            Self::Panel(_) => OverlayMode::Panel,
+            Self::InPlace(_) => OverlayMode::InPlace,
+        }
+    }
+}
+
+fn show_view_on(
+    overlay: &mut dyn OverlayHandle,
+    view: &OverlayView<'_>,
+) -> Result<(), overglot_core::OverlayError> {
+    match view {
+        OverlayView::Panel(panel) => overlay.show(panel),
+        OverlayView::InPlace(content) => overlay.show_in_place(content),
+    }
+}
 
 fn verify_ocr_models(manager: &ModelManager) -> Result<(), OcrError> {
     manager.verify().map_err(|error| {
@@ -303,6 +335,7 @@ impl Runtime {
                     }
                 }
                 PipelineAction::ShowPanel(panel) => self.show_overlay(&panel),
+                PipelineAction::ShowInPlace(content) => self.show_in_place(&content),
                 PipelineAction::Hide => self.hide_overlay(),
                 PipelineAction::DestroyOverlay => self.destroy_overlay(),
                 PipelineAction::History(event) => self.record_history(event),
@@ -333,17 +366,69 @@ impl Runtime {
         }
     }
 
+    pub(super) fn latest_overlay(&self) -> Option<LatestOverlay> {
+        self.latest_panel
+            .clone()
+            .map(LatestOverlay::Panel)
+            .or_else(|| self.latest_in_place.clone().map(LatestOverlay::InPlace))
+    }
+
+    pub(super) fn store_latest_overlay(&mut self, content: Option<LatestOverlay>) {
+        self.latest_panel = None;
+        self.latest_in_place = None;
+        match content {
+            Some(LatestOverlay::Panel(panel)) => self.latest_panel = Some(panel),
+            Some(LatestOverlay::InPlace(content)) => self.latest_in_place = Some(content),
+            None => {}
+        }
+    }
+
+    pub(super) fn restore_overlay_view(&mut self, content: Option<LatestOverlay>) {
+        match content {
+            Some(LatestOverlay::Panel(panel)) => self.show_overlay(&panel),
+            Some(LatestOverlay::InPlace(content)) => self.show_in_place(&content),
+            None => {}
+        }
+    }
+
     pub(super) fn show_overlay(&mut self, panel: &PanelContent) {
-        self.latest_panel = Some(panel.clone());
-        debug!(
-            entries = panel.len(),
-            current = panel.current().map(|entry| entry.text()),
-            "showing overlay panel"
-        );
+        self.show_view(OverlayView::Panel(panel));
+    }
+
+    pub(super) fn show_in_place(&mut self, content: &InPlaceContent) {
+        self.show_view(OverlayView::InPlace(content));
+    }
+
+    fn show_view(&mut self, view: OverlayView<'_>) {
+        let config_mode = self.controller.config().overlay.mode;
+        if config_mode != view.mode() {
+            debug!(
+                expected = config_mode.as_str(),
+                actual = view.mode().as_str(),
+                "dropping overlay content from the inactive display mode"
+            );
+            return;
+        }
+        match &view {
+            OverlayView::Panel(panel) => {
+                self.latest_panel = Some((*panel).clone());
+                self.latest_in_place = None;
+                debug!(
+                    entries = panel.len(),
+                    current = panel.current().map(|entry| entry.text()),
+                    "showing overlay panel"
+                );
+            }
+            OverlayView::InPlace(content) => {
+                self.latest_in_place = Some((*content).clone());
+                self.latest_panel = None;
+                debug!(blocks = content.len(), "showing in-place overlay");
+            }
+        }
         if self.picker.is_some() || self.positioner.is_some() || self.history_reader.is_some() {
             return;
         }
-        let overlap = match self.ensure_overlay() {
+        let overlap = match self.ensure_overlay(view.mode()) {
             Ok(overlap) => overlap,
             Err(error) => {
                 self.set_error(format!("overlay is unavailable: {error}"));
@@ -353,7 +438,7 @@ impl Runtime {
         if overlap {
             if self.overlay_capture_excluded {
                 if let Some(overlay) = &mut self.overlay
-                    && let Err(error) = overlay.show(panel)
+                    && let Err(error) = show_view_on(overlay.as_mut(), &view)
                 {
                     self.overlay = None;
                     self.overlay_capture_excluded = false;
@@ -364,7 +449,7 @@ impl Runtime {
             #[cfg(test)]
             if self.capture_exclusion_ready_override {
                 if let Some(overlay) = &mut self.overlay
-                    && let Err(error) = overlay.show(panel)
+                    && let Err(error) = show_view_on(overlay.as_mut(), &view)
                 {
                     self.overlay = None;
                     self.set_error(format!("overlay failed: {error}"));
@@ -377,7 +462,7 @@ impl Runtime {
                 .map(KwinCaptureExclusion::report_count)
                 .unwrap_or(0);
             if let Some(overlay) = &mut self.overlay
-                && let Err(error) = overlay.show(panel)
+                && let Err(error) = show_view_on(overlay.as_mut(), &view)
             {
                 self.overlay = None;
                 self.pending_capture_gate = None;
@@ -400,7 +485,7 @@ impl Runtime {
             return;
         }
         if let Some(overlay) = &mut self.overlay
-            && let Err(error) = overlay.show(panel)
+            && let Err(error) = show_view_on(overlay.as_mut(), &view)
         {
             self.overlay = None;
             self.set_error(format!("overlay failed: {error}"));
@@ -455,9 +540,12 @@ impl Runtime {
         ));
     }
 
-    fn ensure_overlay(&mut self) -> Result<bool, String> {
+    fn ensure_overlay(&mut self, mode: OverlayMode) -> Result<bool, String> {
         if self.overlay.is_some() {
-            return Ok(self.overlay_overlap);
+            if self.overlay_mode == mode {
+                return Ok(self.overlay_overlap);
+            }
+            self.destroy_overlay_surface();
         }
         let (output, region) = {
             let mapping = self
@@ -470,16 +558,18 @@ impl Runtime {
             (mapping.output().clone(), region)
         };
         let config = self.controller.config().clone();
-        let overlap = super::capture::overlay_would_overlap(&output, region, &config);
+        let position = config.overlay.position;
+        let overlap = mode == OverlayMode::InPlace
+            || super::capture::overlay_would_overlap(&output, region, &config);
         let position_source = if self.controller.active_profile_overlay_position().is_some() {
             "profile"
         } else {
             "global"
         };
         debug!(
-            placement = ?config.overlay.position.placement,
-            gap = config.overlay.position.gap_px,
-            manual = ?config.overlay.position.manual,
+            placement = ?position.placement,
+            gap = position.gap_px,
+            manual = ?position.manual,
             position_source,
             profile = self.controller.active_profile_name(),
             ?region,
@@ -491,13 +581,9 @@ impl Runtime {
         } else {
             self.capture_exclusion = None;
         }
-        let request = OverlayRequest::new(
-            output,
-            region,
-            config.overlay.style,
-            config.overlay.position,
-        )
-        .map_err(|error| error.to_string())?;
+        let request =
+            OverlayRequest::new_with_mode(output, region, config.overlay.style, position, mode)
+                .map_err(|error| error.to_string())?;
         debug!(
             output = request.output().name(),
             region = ?request.avoid_region(),
@@ -514,12 +600,14 @@ impl Runtime {
         self.overlay = Some(overlay);
         self.overlay_overlap = overlap;
         self.overlay_capture_excluded = false;
-        debug!("overlay surface ready");
+        self.overlay_mode = mode;
+        debug!(mode = mode.as_str(), "overlay surface ready");
         Ok(overlap)
     }
 
     pub(super) fn hide_overlay(&mut self) {
         self.latest_panel = None;
+        self.latest_in_place = None;
         self.pending_capture_gate = None;
         self.hide_overlay_surface();
     }
@@ -532,6 +620,11 @@ impl Runtime {
 
     pub(super) fn destroy_overlay(&mut self) {
         self.latest_panel = None;
+        self.latest_in_place = None;
+        self.destroy_overlay_surface();
+    }
+
+    fn destroy_overlay_surface(&mut self) {
         self.overlay_overlap = false;
         self.overlay_capture_excluded = false;
         self.pending_capture_gate = None;
@@ -732,7 +825,8 @@ mod tests {
         HistoryEvent, Pipeline, PipelineAction, PipelineConfig, PipelineEvent, PipelineState,
     };
     use overglot_core::{
-        HistoryEntry, Language, OcrOutcome, OverlayError, OverlayEvent, PanelContent, PanelEntry,
+        HistoryEntry, InPlaceBlock, InPlaceContent, Language, OcrOutcome, OverlayError,
+        OverlayEvent, OverlayMode, PanelContent, PanelEntry, PixelRect,
     };
     use overglot_i18n::Language as UiLanguage;
     use overglot_ocr::lexicon_install::{LexiconInstaller, LexiconManifest};
@@ -740,7 +834,8 @@ mod tests {
 
     use super::{ensure_lexicon_with, verify_ocr_models};
     use crate::runtime::test_support::{
-        fake_history_reader, frame, test_mapping, test_runtime, test_runtime_with_overlay,
+        fake_history_reader, frame, test_mapping, test_runtime, test_runtime_with_in_place_overlay,
+        test_runtime_with_overlay,
     };
 
     #[test]
@@ -895,6 +990,139 @@ mod tests {
         assert_eq!(*creates.lock().unwrap(), 1);
         assert_eq!(shown.lock().unwrap().len(), 2);
         assert!(runtime.overlay.is_some());
+    }
+
+    fn in_place_content() -> InPlaceContent {
+        InPlaceContent::new(vec![
+            InPlaceBlock::new("Имя", PixelRect::new(10, 10, 80, 30).unwrap()).unwrap(),
+        ])
+    }
+
+    #[test]
+    fn in_place_mode_forces_capture_exclusion_and_shows_blocks() {
+        let (mut runtime, _, shown_in_place, requests) = test_runtime_with_in_place_overlay();
+        runtime.mapping = Some(test_mapping());
+        runtime.capture_exclusion_override = Some(Ok(()));
+        runtime.capture_exclusion_ready_override = true;
+        runtime
+            .controller
+            .update(|config| config.overlay.mode = OverlayMode::InPlace)
+            .unwrap();
+        let content = in_place_content();
+
+        runtime.show_in_place(&content);
+
+        assert!(runtime.overlay.is_some());
+        assert!(
+            runtime.overlay_overlap,
+            "in-place content covers the OCR region"
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].mode(), OverlayMode::InPlace);
+        assert_eq!(shown_in_place.lock().unwrap().last(), Some(&content));
+    }
+
+    #[test]
+    fn in_place_mode_drops_panel_content() {
+        let (mut runtime, shown, shown_in_place, requests) = test_runtime_with_in_place_overlay();
+        runtime.mapping = Some(test_mapping());
+        runtime.overlay_mode = OverlayMode::InPlace;
+        runtime
+            .controller
+            .update(|config| config.overlay.mode = OverlayMode::InPlace)
+            .unwrap();
+        let panel = PanelContent::new(vec![PanelEntry::current("MAP · BRIEF\nGAME · STATS")]);
+
+        runtime.show_overlay(&panel);
+
+        assert!(shown.lock().unwrap().is_empty());
+        assert!(shown_in_place.lock().unwrap().is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn closing_the_history_reader_restores_in_place_content() {
+        let (mut runtime, _, shown_in_place, _) = test_runtime_with_in_place_overlay();
+        runtime.mapping = Some(test_mapping());
+        runtime.capture_exclusion_override = Some(Ok(()));
+        runtime.capture_exclusion_ready_override = true;
+        runtime
+            .controller
+            .update(|config| config.overlay.mode = OverlayMode::InPlace)
+            .unwrap();
+        let content = in_place_content();
+        runtime.show_in_place(&content);
+
+        let (reader, _updates, _cancels, results) = fake_history_reader();
+        results.lock().unwrap().push_back(Ok(()));
+        runtime.history_reader = Some(reader);
+        runtime.hide_overlay_surface();
+        runtime.poll_history();
+
+        assert!(runtime.history_reader.is_none());
+        assert_eq!(shown_in_place.lock().unwrap().last(), Some(&content));
+    }
+
+    #[test]
+    fn switching_overlay_modes_recreates_the_surface() {
+        let (mut runtime, shown, shown_in_place, requests) = test_runtime_with_in_place_overlay();
+        runtime.mapping = Some(test_mapping());
+        runtime.capture_exclusion_override = Some(Ok(()));
+        runtime.capture_exclusion_ready_override = true;
+        let panel = PanelContent::new(vec![PanelEntry::current("Привет")]);
+
+        runtime.show_overlay(&panel);
+        runtime
+            .controller
+            .update(|config| config.overlay.mode = OverlayMode::InPlace)
+            .unwrap();
+        runtime.show_in_place(&in_place_content());
+        runtime
+            .controller
+            .update(|config| config.overlay.mode = OverlayMode::Panel)
+            .unwrap();
+        runtime.show_overlay(&panel);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].mode(), OverlayMode::InPlace);
+        assert_eq!(requests[1].mode(), OverlayMode::Panel);
+        assert_eq!(shown_in_place.lock().unwrap().len(), 1);
+        assert_eq!(shown.lock().unwrap().last(), Some(&panel));
+    }
+
+    #[test]
+    fn content_from_the_inactive_overlay_mode_is_dropped() {
+        let (mut runtime, shown, shown_in_place, _) = test_runtime_with_in_place_overlay();
+        runtime.mapping = Some(test_mapping());
+        runtime.capture_exclusion_override = Some(Ok(()));
+        runtime.capture_exclusion_ready_override = true;
+        let content = in_place_content();
+
+        runtime.show_in_place(&content);
+
+        assert!(shown_in_place.lock().unwrap().is_empty());
+        assert!(shown.lock().unwrap().is_empty());
+        assert!(!runtime.overlay_overlap);
+    }
+
+    #[test]
+    fn missing_in_place_capture_exclusion_reports_an_error_without_showing() {
+        let (mut runtime, _, shown_in_place, requests) = test_runtime_with_in_place_overlay();
+        runtime.mapping = Some(test_mapping());
+        runtime.capture_exclusion_override = Some(Err("KWin is unavailable".into()));
+        runtime
+            .controller
+            .update(|config| config.overlay.mode = OverlayMode::InPlace)
+            .unwrap();
+
+        runtime.show_in_place(&in_place_content());
+
+        assert!(shown_in_place.lock().unwrap().is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(runtime.overlay.is_none());
+        assert!(matches!(runtime.status, crate::tray::TrayStatus::Error(_)));
     }
 
     #[test]

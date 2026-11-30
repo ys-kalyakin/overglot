@@ -627,6 +627,25 @@ impl Runtime {
             self.capture_last_frame_at = Some(Instant::now());
             self.capture_frames_seen = self.capture_frames_seen.saturating_add(1);
             if forwarding {
+                if self.overlay_mode == overglot_core::OverlayMode::InPlace
+                    && self.overlay_overlap
+                    && self.overlay_capture_excluded
+                {
+                    #[cfg(test)]
+                    let health = if self.capture_exclusion_override.is_some() {
+                        Ok(())
+                    } else {
+                        check_capture_exclusion_health(&mut self.capture_exclusion)
+                    };
+                    #[cfg(not(test))]
+                    let health = check_capture_exclusion_health(&mut self.capture_exclusion);
+                    if let Err(error) = health {
+                        self.destroy_overlay();
+                        self.set_error(format!(
+                            "in-place overlay capture exclusion was lost: {error}"
+                        ));
+                    }
+                }
                 let interval = self
                     .pipeline
                     .as_ref()
@@ -694,7 +713,7 @@ impl Runtime {
             return;
         };
         self.picker = None;
-        let restore = self.latest_panel.clone();
+        let restore = self.latest_overlay();
         match result {
             Ok(PickerOutcome::Confirmed(region)) => match self.controller.set_region(region) {
                 Ok(()) => {
@@ -715,9 +734,7 @@ impl Runtime {
             }
             Err(error) => self.fail_picker(error),
         }
-        if let Some(panel) = restore {
-            self.show_overlay(&panel);
-        }
+        self.restore_overlay_view(restore);
     }
 
     pub(super) fn start_picker(&mut self) {
@@ -918,7 +935,7 @@ impl Runtime {
             return;
         };
         self.positioner = None;
-        let restore = self.latest_panel.clone();
+        let restore = self.latest_overlay();
         match result {
             Ok(PositionOutcome::Confirmed(position)) => {
                 let current = self.controller.config().overlay.position;
@@ -956,19 +973,15 @@ impl Runtime {
             }
             Err(error) => self.fail_positioner(error),
         }
-        if let Some(panel) = restore {
-            self.show_overlay(&panel);
-        }
+        self.restore_overlay_view(restore);
         self.stop_capture_exclusion_if_unneeded();
     }
 
     pub(super) fn toggle_history(&mut self) -> Result<(), String> {
         if let Some(mut reader) = self.history_reader.take() {
             reader.cancel();
-            let restore = self.latest_panel.clone();
-            if let Some(panel) = restore {
-                self.show_overlay(&panel);
-            }
+            let restore = self.latest_overlay();
+            self.restore_overlay_view(restore);
             info!("translation-history reader closed");
             return Ok(());
         }
@@ -983,7 +996,7 @@ impl Runtime {
             return;
         };
         self.history_reader = None;
-        let restore = self.latest_panel.clone();
+        let restore = self.latest_overlay();
         match result {
             Ok(()) => info!("translation-history reader closed"),
             Err(error) => {
@@ -991,9 +1004,7 @@ impl Runtime {
                 self.set_error(self.history_error(&error));
             }
         }
-        if let Some(panel) = restore {
-            self.show_overlay(&panel);
-        }
+        self.restore_overlay_view(restore);
     }
 
     pub(super) fn start_history(&mut self) -> Result<(), String> {
@@ -1131,6 +1142,19 @@ pub(super) fn overlay_would_overlap(
     )
     .map(|maximum| maximum.intersects(&region))
     .unwrap_or(false)
+}
+
+fn check_capture_exclusion_health(
+    bridge: &mut Option<crate::kwin::KwinCaptureExclusion>,
+) -> Result<(), crate::kwin::KwinError> {
+    bridge.as_mut().map_or_else(
+        || {
+            Err(crate::kwin::KwinError::Unavailable(
+                "the exclusion bridge is not ready".into(),
+            ))
+        },
+        |bridge| bridge.check_health(),
+    )
 }
 
 #[cfg(test)]

@@ -306,6 +306,29 @@ impl KwinCaptureExclusion {
         }
     }
 
+    /// Drains bridge events without waiting and reports only whether the
+    /// exclusion service is still alive.
+    pub fn check_health(&mut self) -> Result<(), KwinError> {
+        loop {
+            match self.events.try_recv() {
+                Ok(BridgeEvent::Report { .. } | BridgeEvent::Ready) => {}
+                Ok(BridgeEvent::Unsupported(reason)) => {
+                    self.state = CaptureExclusionState::Unavailable(reason.clone());
+                    return Err(KwinError::Unavailable(reason));
+                }
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.state = CaptureExclusionState::Failed(
+                        "the capture-exclusion callback service stopped".into(),
+                    );
+                    return Err(KwinError::Unavailable(
+                        "the capture-exclusion callback service stopped".into(),
+                    ));
+                }
+            }
+        }
+    }
+
     pub fn wait_for_exclusion_since(&mut self, mark: u64) -> Result<ExclusionReport, KwinError> {
         let deadline = Instant::now() + REPORT_TIMEOUT;
         loop {

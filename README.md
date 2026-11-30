@@ -239,6 +239,7 @@ max_pending_lines = 12
 
 [overlay]
 backend = "auto"           # auto | layer-shell
+mode = "panel"             # panel | in_place
 placement = "below"        # below | above | overlay | manual
 gap_px = 24
 # manual_x = 320           # maximum-footprint top-left in logical output pixels
@@ -281,6 +282,15 @@ warnings and replaced by defaults; a malformed file is preserved for inspection
 and the application still starts. The old `overlay.max_lines` field is ignored
 with a deprecation warning; `overlay.slot_lines` replaces it.
 
+`overlay.mode` selects `panel` for the normal subtitle panel or `in_place` for
+opaque translated blocks drawn over the recognized text positions. In-place mode
+has no panel history, pending placeholders, or placement controls; it requires
+KWin capture exclusion because the blocks cover the OCR region. The mode is stored
+per profile and is independent of the optional position override, so clearing a
+profile's position does not switch it back to panel mode. In **Settings → Overlay**
+the per-profile selector offers **Panel** and **In place**; the in-place preview
+shows opaque mock cards and hides placement, history, pending, and pacing controls.
+
 `overlay.placement` selects `below` or `above` for an adjacent panel, `overlay`
 for a panel centered on the captured subtitles (it may cover them), or `manual`
 for the maximum-footprint top-left in `manual_x`/`manual_y`. A manual panel
@@ -292,6 +302,7 @@ profiles. A profile can override the whole block:
 ```toml
 # profiles/elden-ring.toml
 [overlay]
+mode = "in_place"
 placement = "manual"
 gap_px = 24
 manual_x = 320
@@ -352,9 +363,9 @@ table, and restart.
 A profile is a named, game-specific override stored in
 `$XDG_CONFIG_HOME/overglot/profiles/<slug>.toml` with mode `0600` (the
 directory is `0700`). It owns the subtitle region, source language, target
-language, game information, dialogue advance mode, translation style, overlay placement
-mode and gap, optional manual overlay coordinates, and the region/language
-setup confirmations. Provider, credentials, OCR models and tuning, capture
+language, game information, dialogue advance mode, translation style, overlay display
+mode, overlay placement mode and gap, optional manual overlay coordinates, and the
+region/language setup confirmations. Provider, credentials, OCR models and tuning, capture
 backend and output, pipeline timing, and overlay appearance remain global.
 
 `translation_style` selects a built-in genre voice for the translation prompt.

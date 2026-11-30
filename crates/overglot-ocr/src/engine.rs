@@ -131,11 +131,12 @@ impl OcrEngine for PpOcrV6Engine {
                     max_y = max_y.max(point.y());
                 }
                 let (x, y, width, height) = if has_point {
-                    (
+                    normalize_detection_box(
                         min_x,
                         min_y,
                         (max_x - min_x).max(0.0),
                         (max_y - min_y).max(0.0),
+                        self.config.upscale,
                     )
                 } else {
                     (0.0, 0.0, 0.0, 0.0)
@@ -164,6 +165,17 @@ impl OcrEngine for PpOcrV6Engine {
             },
         )
     }
+}
+
+fn normalize_detection_box(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    upscale: f32,
+) -> (f64, f64, f64, f64) {
+    let scale = f64::from(upscale);
+    (x / scale, y / scale, width / scale, height / scale)
 }
 
 /// Converts an RGBA frame to RGB and optionally upscales it for small crops.
@@ -197,6 +209,18 @@ mod tests {
             det_dir: PathBuf::from("/nonexistent/det"),
             rec_dir: PathBuf::from("/nonexistent/rec"),
         }
+    }
+
+    #[test]
+    fn detection_boxes_are_scaled_back_to_frame_coordinates() {
+        assert_eq!(
+            normalize_detection_box(10.0, 20.0, 100.0, 40.0, 2.0),
+            (5.0, 10.0, 50.0, 20.0)
+        );
+        assert_eq!(
+            normalize_detection_box(10.0, 20.0, 100.0, 40.0, 1.0),
+            (10.0, 20.0, 100.0, 40.0)
+        );
     }
 
     #[test]

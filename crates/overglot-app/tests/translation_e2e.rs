@@ -21,6 +21,7 @@ use wiremock::{
 
 fn config() -> PipelineConfig {
     PipelineConfig {
+        overlay_mode: Default::default(),
         settle_ms: 0,
         growth_settle_ms: 0,
         similarity: 0.85,

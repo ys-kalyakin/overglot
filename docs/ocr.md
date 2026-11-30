@@ -53,6 +53,22 @@ full-width variant is normalized without losing the line boundary.
 The English lexical check still runs on a flattened copy of the whole block;
 newline characters are not part of the checked text.
 
+### Block geometry
+
+The result also exposes the retained detections as ordered blocks with their
+normalized text, confidence, and frame-local rectangle. Blocks are grouped from
+horizontally adjacent boxes on the same physical line; independent labels that
+happen to share a row stay separate, so an in-place overlay can place one card
+per label instead of covering the whole row. Adjacent fragments of one label
+are merged into one block with the union of their rectangles.
+
+Coordinates are captured-frame pixels with the frame's top-left origin, not
+monitor coordinates. If `ocr.upscale` is greater than `1.0`, detector
+coordinates are divided by that factor before the blocks are exposed. The
+assembled text remains the panel-mode contract; block geometry is additional
+information for the in-place mode. A result with text but no geometry still
+works in panel mode and does not invent positions for in-place mode.
+
 ### Noise filtering
 
 After the confidence and `min_chars` checks, each line is checked for

@@ -5,9 +5,9 @@ use std::{
 };
 
 use overglot_core::{
-    AdvanceMode, Cutout, CutoutError, EngineKind, GeometryError, ManualPosition, OverlayPlacement,
-    OverlayPosition, OverlayStyle, PlaceholderMode, Region, Rgba, SecretString, SourceLanguage,
-    TextRevealMode, TranslationStyle,
+    AdvanceMode, Cutout, CutoutError, EngineKind, GeometryError, ManualPosition, OverlayMode,
+    OverlayPlacement, OverlayPosition, OverlayStyle, PlaceholderMode, Region, Rgba, SecretString,
+    SourceLanguage, TextRevealMode, TranslationStyle,
 };
 use overglot_i18n::UiLanguage;
 use serde::{Deserialize, Serialize};
@@ -187,6 +187,7 @@ impl Default for DialogueConfig {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OverlayConfig {
     pub backend: OverlayBackendKind,
+    pub mode: OverlayMode,
     #[serde(flatten)]
     pub position: OverlayPosition,
     #[serde(flatten)]
@@ -484,6 +485,7 @@ impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
             backend: OverlayBackendKind::Auto,
+            mode: OverlayMode::Panel,
             position: OverlayPosition::default(),
             style: OverlayStyle::default(),
         }
@@ -824,6 +826,14 @@ impl Config {
             _ => {
                 warn(&mut warnings, "overlay.backend", &raw.overlay.backend);
                 default.overlay.backend
+            }
+        };
+        let mode = match raw.overlay.mode.as_str() {
+            "panel" => OverlayMode::Panel,
+            "in_place" => OverlayMode::InPlace,
+            _ => {
+                warn(&mut warnings, "overlay.mode", &raw.overlay.mode);
+                default.overlay.mode
             }
         };
         let placement = match raw.overlay.placement.as_str() {
@@ -1195,6 +1205,7 @@ impl Config {
             },
             overlay: OverlayConfig {
                 backend: overlay_backend,
+                mode,
                 position,
                 style,
             },
@@ -1886,6 +1897,7 @@ impl Default for RawDialogue {
 #[serde(default)]
 struct RawOverlay {
     backend: String,
+    mode: String,
     placement: String,
     gap_px: i32,
     manual_x: Option<i32>,
@@ -1911,6 +1923,7 @@ impl Default for RawOverlay {
         let position = OverlayPosition::default();
         Self {
             backend: "auto".into(),
+            mode: OverlayMode::Panel.as_str().into(),
             placement: position.placement.as_str().into(),
             gap_px: position.gap_px,
             manual_x: None,

@@ -10,7 +10,8 @@ use std::{
 };
 
 use overglot_core::{
-    AdvanceMode, ManualPosition, OverlayPlacement, OverlayPosition, Region, TextRevealMode,
+    AdvanceMode, ManualPosition, OverlayMode, OverlayPlacement, OverlayPosition, Region,
+    TextRevealMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +41,8 @@ pub struct Profile {
     /// Positioning override. `None` means the profile has no `[overlay]`
     /// block and follows the global placement/gap defaults.
     pub position: Option<OverlayPosition>,
+    /// Panel or in-place rendering for this profile.
+    pub overlay_mode: OverlayMode,
 }
 
 impl Default for Profile {
@@ -54,6 +57,7 @@ impl Default for Profile {
             static_content_idle: false,
             filter_patterns: Vec::new(),
             position: None,
+            overlay_mode: OverlayMode::Panel,
         }
     }
 }
@@ -87,6 +91,7 @@ impl Profile {
                 gap_px: global.gap_px,
                 manual: None,
             }),
+            overlay_mode: config.overlay.mode,
         }
     }
 
@@ -101,6 +106,7 @@ impl Profile {
         if let Some(position) = self.position {
             config.overlay.position = position;
         }
+        config.overlay.mode = self.overlay_mode;
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -209,60 +215,77 @@ impl Profile {
                 default.text_reveal
             }
         };
-        let position = raw.overlay.map(|overlay| {
-            let placement = match overlay.placement.as_str() {
-                "below" => OverlayPlacement::Below,
-                "above" => OverlayPlacement::Above,
-                "overlay" => OverlayPlacement::Overlay,
-                "manual" => OverlayPlacement::Manual,
-                other => {
-                    warn(&mut warnings, "profile.overlay.placement", other);
-                    OverlayPlacement::Below
-                }
-            };
-            let gap_px = if (0..=1000).contains(&overlay.gap_px) {
-                overlay.gap_px
-            } else {
-                warn(&mut warnings, "profile.overlay.gap_px", overlay.gap_px);
-                24
-            };
-            let manual = match (overlay.manual_x, overlay.manual_y) {
-                (Some(x), Some(y)) if (0..=100_000).contains(&x) && (0..=100_000).contains(&y) => {
-                    Some(ManualPosition { x, y })
-                }
-                (Some(x), Some(y)) => {
-                    warn(
-                        &mut warnings,
-                        "profile.overlay.manual_position",
-                        format!("{x},{y}"),
-                    );
-                    None
-                }
-                (Some(value), None) => {
-                    warn(&mut warnings, "profile.overlay.manual_x", value);
-                    None
-                }
-                (None, Some(value)) => {
-                    warn(&mut warnings, "profile.overlay.manual_y", value);
-                    None
-                }
-                (None, None) => None,
-            };
-            let placement = if placement == OverlayPlacement::Manual && manual.is_none() {
-                warnings.push(
-                    "profile.overlay.placement: `manual` needs manual_x and manual_y; using `below`"
-                        .into(),
-                );
-                OverlayPlacement::Below
-            } else {
-                placement
-            };
-            OverlayPosition {
-                placement,
-                gap_px,
-                manual,
+        let (position, overlay_mode) = match raw.overlay {
+            Some(overlay) => {
+                let overlay_mode = match overlay.mode.as_str() {
+                    "panel" => OverlayMode::Panel,
+                    "in_place" => OverlayMode::InPlace,
+                    other => {
+                        warn(&mut warnings, "profile.overlay.mode", other);
+                        OverlayMode::Panel
+                    }
+                };
+                let position = overlay.placement.map(|placement| {
+                    let placement = match placement.as_str() {
+                        "below" => OverlayPlacement::Below,
+                        "above" => OverlayPlacement::Above,
+                        "overlay" => OverlayPlacement::Overlay,
+                        "manual" => OverlayPlacement::Manual,
+                        other => {
+                            warn(&mut warnings, "profile.overlay.placement", other);
+                            OverlayPlacement::Below
+                        }
+                    };
+                    let gap_px = overlay.gap_px.unwrap_or(24);
+                    let gap_px = if (0..=1000).contains(&gap_px) {
+                        gap_px
+                    } else {
+                        warn(&mut warnings, "profile.overlay.gap_px", gap_px);
+                        24
+                    };
+                    let manual = match (overlay.manual_x, overlay.manual_y) {
+                        (Some(x), Some(y))
+                            if (0..=100_000).contains(&x) && (0..=100_000).contains(&y) =>
+                        {
+                            Some(ManualPosition { x, y })
+                        }
+                        (Some(x), Some(y)) => {
+                            warn(
+                                &mut warnings,
+                                "profile.overlay.manual_position",
+                                format!("{x},{y}"),
+                            );
+                            None
+                        }
+                        (Some(value), None) => {
+                            warn(&mut warnings, "profile.overlay.manual_x", value);
+                            None
+                        }
+                        (None, Some(value)) => {
+                            warn(&mut warnings, "profile.overlay.manual_y", value);
+                            None
+                        }
+                        (None, None) => None,
+                    };
+                    let placement = if placement == OverlayPlacement::Manual && manual.is_none() {
+                        warnings.push(
+                            "profile.overlay.placement: `manual` needs manual_x and manual_y; using `below`"
+                                .into(),
+                        );
+                        OverlayPlacement::Below
+                    } else {
+                        placement
+                    };
+                    OverlayPosition {
+                        placement,
+                        gap_px,
+                        manual,
+                    }
+                });
+                (position, overlay_mode)
             }
-        });
+            None => (None, OverlayMode::Panel),
+        };
         let filter_patterns = raw.pipeline.map_or_else(Vec::new, |pipeline| {
             crate::filters::sanitize(
                 pipeline.filter_patterns,
@@ -290,6 +313,7 @@ impl Profile {
                 static_content_idle: raw.dialogue.static_content_idle,
                 filter_patterns,
                 position,
+                overlay_mode,
             },
             warnings,
         ))
@@ -310,7 +334,7 @@ impl Profile {
             pipeline: (!self.filter_patterns.is_empty()).then(|| ProfilePipelineDoc {
                 filter_patterns: &self.filter_patterns,
             }),
-            overlay: self.position.map(ProfileOverlayDoc::from),
+            overlay: ProfileOverlayDoc::new(self.position, self.overlay_mode),
             setup: self.setup.clone(),
         };
         toml::to_string_pretty(&doc).map_err(|error| ConfigError::Serialize(error.to_string()))
@@ -660,22 +684,29 @@ struct ProfilePipelineDoc<'a> {
 
 #[derive(Serialize)]
 struct ProfileOverlayDoc {
-    placement: OverlayPlacement,
-    gap_px: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement: Option<OverlayPlacement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gap_px: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     manual_x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     manual_y: Option<i32>,
+    mode: OverlayMode,
 }
 
-impl From<OverlayPosition> for ProfileOverlayDoc {
-    fn from(position: OverlayPosition) -> Self {
-        Self {
-            placement: position.placement,
-            gap_px: position.gap_px,
-            manual_x: position.manual.map(|manual| manual.x),
-            manual_y: position.manual.map(|manual| manual.y),
+impl ProfileOverlayDoc {
+    fn new(position: Option<OverlayPosition>, mode: OverlayMode) -> Option<Self> {
+        if position.is_none() && mode == OverlayMode::Panel {
+            return None;
         }
+        Some(Self {
+            placement: position.map(|position| position.placement),
+            gap_px: position.map(|position| position.gap_px),
+            manual_x: position.and_then(|position| position.manual.map(|manual| manual.x)),
+            manual_y: position.and_then(|position| position.manual.map(|manual| manual.y)),
+            mode,
+        })
     }
 }
 
@@ -731,18 +762,19 @@ impl Default for RawProfilePipeline {
 #[derive(Deserialize)]
 #[serde(default)]
 struct RawProfileOverlay {
-    placement: String,
-    gap_px: i32,
+    mode: String,
+    placement: Option<String>,
+    gap_px: Option<i32>,
     manual_x: Option<i32>,
     manual_y: Option<i32>,
 }
 
 impl Default for RawProfileOverlay {
     fn default() -> Self {
-        let position = OverlayPosition::default();
         Self {
-            placement: position.placement.as_str().to_owned(),
-            gap_px: position.gap_px,
+            mode: OverlayMode::Panel.as_str().to_owned(),
+            placement: None,
+            gap_px: None,
             manual_x: None,
             manual_y: None,
         }
@@ -820,7 +852,8 @@ struct RawProfileSetup {
 mod tests {
     use super::*;
     use overglot_core::{
-        ManualPosition, OverlayPlacement, OverlayPosition, SourceLanguage, TextRevealMode,
+        ManualPosition, OverlayMode, OverlayPlacement, OverlayPosition, SourceLanguage,
+        TextRevealMode,
     };
 
     #[test]
@@ -849,6 +882,7 @@ mod tests {
             gap_px: 24,
             manual: Some(ManualPosition { x: 320, y: 640 }),
         });
+        profile.overlay_mode = OverlayMode::InPlace;
         profile.setup.region_confirmed = true;
         let text = profile.to_toml_string().unwrap();
         assert!(text.contains("translation_style = \"neutral\""), "{text}");
@@ -857,6 +891,7 @@ mod tests {
         assert!(text.contains("[pipeline]"), "{text}");
         assert!(text.contains("filter_patterns"), "{text}");
         assert!(text.contains("[overlay]"), "{text}");
+        assert!(text.contains("mode = \"in_place\""), "{text}");
         assert!(text.contains("manual_x = 320"), "{text}");
         let (parsed, warnings) = Profile::parse_str(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -949,6 +984,57 @@ manual_y = 20
         assert_eq!(position.manual, None);
         assert!(
             warnings.iter().any(|warning| warning.contains("manual")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn missing_overlay_mode_defaults_to_panel_without_position() {
+        let (profile, warnings) = Profile::parse_str(
+            r#"
+version = 1
+name = "Legacy"
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(profile.overlay_mode, OverlayMode::Panel);
+        assert_eq!(profile.position, None);
+    }
+
+    #[test]
+    fn mode_only_overlay_roundtrips_without_a_position_override() {
+        let profile = Profile {
+            name: "Menu".into(),
+            overlay_mode: OverlayMode::InPlace,
+            ..Profile::default()
+        };
+        let text = profile.to_toml_string().unwrap();
+        assert!(text.contains("[overlay]"), "{text}");
+        assert!(text.contains("mode = \"in_place\""), "{text}");
+        assert!(!text.contains("placement ="), "{text}");
+        let (parsed, warnings) = Profile::parse_str(&text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(parsed.overlay_mode, OverlayMode::InPlace);
+        assert_eq!(parsed.position, None);
+    }
+
+    #[test]
+    fn invalid_overlay_mode_warns_and_falls_back_to_panel() {
+        let (profile, warnings) = Profile::parse_str(
+            r#"
+version = 1
+name = "Broken"
+[overlay]
+mode = "sometimes"
+"#,
+        )
+        .unwrap();
+        assert_eq!(profile.overlay_mode, OverlayMode::Panel);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("profile.overlay.mode")),
             "{warnings:?}"
         );
     }

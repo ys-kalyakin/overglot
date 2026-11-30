@@ -8,7 +8,7 @@ The overlay is a click-through `zwlr_layer_shell_v1` dialogue panel on the
 
 `crates/overglot-overlay/src/backend.rs` runs a dedicated Wayland connection
 and `calloop` event loop on its own thread. Each `OverlayRequest` names the
-target output, the OCR region to avoid, and the style.
+target output, the OCR region to avoid, the style, and the display mode.
 
 Surface properties:
 
@@ -41,6 +41,47 @@ configure, the transparent buffer is attached from the configure handler.
 
 The overlay thread keeps one `TextRenderer` (FontSystem + SwashCache) for the
 surface lifetime. The app's main thread is never involved in rendering.
+
+## In-place mode
+
+`overlay.mode = "in_place"` (stored per profile) draws opaque translated cards
+over the recognized OCR blocks instead of one dialogue panel. The surface is
+exactly the OCR region: it anchors to the region's logical origin, is sized to
+the region, and stays transparent everywhere outside a card. The OCR block
+rectangles are region-local physical pixels, so cards land on the original
+labels; the existing rounded-integer buffer scale applies.
+
+Each card uses the configured background color, forced fully opaque so the
+source text cannot show through, and the configured text color and font. Text
+is centered horizontally inside the card. The font starts from the card height,
+so a tall box gets larger text than the
+panel setting; growth is capped at 1.5× the configured size so a tall box does
+not look oversized. If the full translation does not fit, the text is wrapped
+and reduced in 2 px steps, then ellipsized when even the card-height minimum
+would overflow. Cards are square and do not sample the game background or
+match its font. A card that falls partly outside the region is clipped to the
+surface.
+
+The previous dialogue phrase is drawn above the current card with the card and
+text alpha reduced to `overlay.style.previous_alpha` (0.5 by default). It stays
+for `pipeline.linger_ms` and then disappears without moving the current card.
+
+Dense menu grids are ignored: the pipeline draws nothing over them and hides
+any current card. In-place cards resume when dialogue returns.
+
+In-place content has no history, pending slots, placement, gap, or manual
+coordinates, and the pipeline records no history for it. The mode always
+overlaps the captured region, so **KWin capture exclusion is mandatory**. If
+the KWin bridge is unavailable or fails, the app reports an actionable error
+and shows no in-place content; switching the profile back to `panel` keeps the
+adjacent **below**/**above** placements usable. Hiding or replacing the content
+leaves the surface in place and only changes its pixels.
+
+Known limits: an animated or detailed background makes a flat card more
+visible than Kizurium-style sampled patches; a long translation may need a
+smaller font or be ellipsized; and each OCR block is translated independently.
+Closely stacked source lines are grouped into one translation and one card
+covering both source rectangles.
 
 ## Update path
 
@@ -324,8 +365,8 @@ and an out-of-bounds region.
   only one physical output (2560x1440, scale 1) was available for manual
   verification. Multi-monitor and fractional-scale manual checks are still
   open.
-- **Capture exclusion:** overlapping panels require KWin scripting and
-  `Window.excludeFromCapture`. While the exclusion is active the panel is also
+- **Capture exclusion:** overlapping panels, and every in-place overlay,
+  require KWin scripting and `Window.excludeFromCapture`. While the exclusion is active the panel is also
   absent from other KWin screencasts and screenshots; adjacent modes do not
   start the integration and remain visible to recordings. The overlap decision
   uses the maximum footprint, and manual growth is bounded so a panel below the
