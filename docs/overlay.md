@@ -62,9 +62,13 @@ would overflow. Cards are square and do not sample the game background or
 match its font. A card that falls partly outside the region is clipped to the
 surface.
 
-The previous dialogue phrase is drawn above the current card with the card and
-text alpha reduced to `overlay.style.previous_alpha` (0.5 by default). It stays
-for `pipeline.linger_ms` and then disappears without moving the current card.
+The previous dialogue phrase starts at its last on-screen rectangle and slides
+above the current card over about 240 ms with an ease-out curve, while its card
+and text alpha fade to `overlay.style.previous_alpha` (0.5 by default). The
+current card is drawn first and the moving previous card is drawn on top, so a
+new line is revealed underneath as the old one moves away. The current card is
+not replaced or resized by the animation. The previous phrase then stays for
+`pipeline.linger_ms` and disappears without moving the current card.
 
 Dense menu grids are ignored: the pipeline draws nothing over them and hides
 any current card. In-place cards resume when dialogue returns.

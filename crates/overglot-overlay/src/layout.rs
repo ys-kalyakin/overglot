@@ -736,12 +736,13 @@ impl TextRenderer {
             .ok_or_else(|| OverlayError::Render("card surface is missing".into()))?;
         pixmap.data_mut().fill(0);
 
-        let faint = (style.previous_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-        if let Some(previous) = content.previous() {
-            self.draw_in_place_block(pixmap, previous, style, faint, width, height)?;
-        }
         for block in content.blocks() {
             self.draw_in_place_block(pixmap, block, style, 255, width, height)?;
+        }
+        let previous_alpha = content.previous_alpha().unwrap_or(style.previous_alpha);
+        let faint = (previous_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if let Some(previous) = content.previous() {
+            self.draw_in_place_block(pixmap, previous, style, faint, width, height)?;
         }
         scratch.content_version = scratch.content_version.saturating_add(1);
         Ok(PanelRender {
@@ -1624,6 +1625,54 @@ mod tests {
         let alpha = |x: u32, y: u32| pixels[((y * 200 + x) * 4 + 3) as usize];
         assert_eq!(alpha(10, 10), 128);
         assert_eq!(alpha(10, 60), 255);
+    }
+
+    #[test]
+    fn in_place_previous_alpha_overrides_the_style() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = InPlaceScratch::default();
+        let mut style = test_style();
+        style.background = Rgba([10, 20, 30, 80]);
+        style.previous_alpha = 0.5;
+        let content = InPlaceContent::new(vec![
+            InPlaceBlock::new("Сейчас", PixelRect::new(10, 60, 100, 30).unwrap()).unwrap(),
+        ])
+        .with_previous(InPlaceBlock::new("Было", PixelRect::new(10, 10, 100, 30).unwrap()).unwrap())
+        .with_previous_alpha(0.25);
+
+        renderer
+            .render_in_place_into(&content, &style, 200, 100, &mut scratch)
+            .unwrap();
+
+        let pixels = scratch.pixels().unwrap();
+        let alpha = |x: u32, y: u32| pixels[((y * 200 + x) * 4 + 3) as usize];
+        assert_eq!(alpha(10, 10), 64);
+    }
+
+    #[test]
+    fn in_place_previous_is_drawn_over_the_current_card() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = InPlaceScratch::default();
+        let mut style = test_style();
+        style.background = Rgba([10, 20, 30, 80]);
+        style.previous_alpha = 0.5;
+        let current =
+            InPlaceBlock::new("Сейчас", PixelRect::new(10, 10, 100, 30).unwrap()).unwrap();
+        let without_previous = InPlaceContent::new(vec![current.clone()]);
+        let with_previous = without_previous
+            .clone()
+            .with_previous(InPlaceBlock::new("Было", current.rect()).unwrap());
+
+        renderer
+            .render_in_place_into(&without_previous, &style, 200, 100, &mut scratch)
+            .unwrap();
+        let without = scratch.pixels().unwrap().to_vec();
+        renderer
+            .render_in_place_into(&with_previous, &style, 200, 100, &mut scratch)
+            .unwrap();
+        let with = scratch.pixels().unwrap();
+
+        assert_ne!(without, with);
     }
 
     #[test]

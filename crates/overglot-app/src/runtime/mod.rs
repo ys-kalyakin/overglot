@@ -578,6 +578,7 @@ impl Runtime {
                 .effective_growth_settle_ms(config.pipeline.growth_settle_ms),
             similarity: config.pipeline.similarity,
             linger_ms: config.pipeline.linger_ms,
+            previous_alpha: config.overlay.style.previous_alpha,
             min_text_chars: config.pipeline.min_text_chars,
             filter_patterns: config.pipeline.filter_patterns.clone(),
             context_lines: config.translation.openai.context_lines,

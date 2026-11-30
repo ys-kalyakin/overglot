@@ -26,6 +26,7 @@ fn config() -> PipelineConfig {
         growth_settle_ms: 0,
         similarity: 0.85,
         linger_ms: 2500,
+        previous_alpha: 0.5,
         min_text_chars: 0,
         filter_patterns: Vec::new(),
         context_lines: 3,

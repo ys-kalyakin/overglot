@@ -303,6 +303,34 @@ fn in_place_content_preserves_order_and_rejects_empty_text() {
 }
 
 #[test]
+fn in_place_previous_alpha_is_optional_and_clamped() {
+    let block = InPlaceBlock::new("Old", PixelRect::new(10, 20, 100, 30).unwrap()).unwrap();
+    let content = InPlaceContent::new(vec![block.clone()]);
+    assert_eq!(content.previous_alpha(), None);
+
+    let content = content.with_previous(block.clone());
+    assert_eq!(content.previous(), Some(&block));
+    assert_eq!(content.previous_alpha(), None);
+
+    assert_eq!(
+        content.clone().with_previous_alpha(0.4).previous_alpha(),
+        Some(0.4)
+    );
+    assert_eq!(
+        content.clone().with_previous_alpha(2.0).previous_alpha(),
+        Some(1.0)
+    );
+    assert_eq!(
+        content.clone().with_previous_alpha(-1.0).previous_alpha(),
+        Some(0.0)
+    );
+    assert_eq!(
+        content.with_previous_alpha(f32::NAN).previous_alpha(),
+        Some(0.0)
+    );
+}
+
+#[test]
 fn source_language_parses_and_formats() {
     assert_eq!(
         "auto".parse::<SourceLanguage>().unwrap(),

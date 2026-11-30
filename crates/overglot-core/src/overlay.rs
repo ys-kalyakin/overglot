@@ -368,10 +368,11 @@ impl InPlaceBlock {
 
 /// Ordered in-place blocks, first in reading order. `previous` is the last
 /// phrase, drawn faintly above the current block for a short while.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct InPlaceContent {
     blocks: Vec<InPlaceBlock>,
     previous: Option<InPlaceBlock>,
+    previous_alpha: Option<f32>,
 }
 
 impl InPlaceContent {
@@ -379,11 +380,22 @@ impl InPlaceContent {
         Self {
             blocks,
             previous: None,
+            previous_alpha: None,
         }
     }
 
     pub fn with_previous(mut self, previous: InPlaceBlock) -> Self {
         self.previous = Some(previous);
+        self
+    }
+
+    /// Absolute opacity for `previous`; `None` uses the configured style.
+    pub fn with_previous_alpha(mut self, alpha: f32) -> Self {
+        self.previous_alpha = Some(if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        });
         self
     }
 
@@ -393,6 +405,10 @@ impl InPlaceContent {
 
     pub fn previous(&self) -> Option<&InPlaceBlock> {
         self.previous.as_ref()
+    }
+
+    pub fn previous_alpha(&self) -> Option<f32> {
+        self.previous_alpha
     }
 
     pub fn is_empty(&self) -> bool {

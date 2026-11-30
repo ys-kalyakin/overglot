@@ -20,6 +20,7 @@ fn config() -> PipelineConfig {
         growth_settle_ms: 1000,
         similarity: 0.85,
         linger_ms: 2500,
+        previous_alpha: 0.5,
         min_text_chars: 0,
         filter_patterns: Vec::new(),
         context_lines: 3,
@@ -3571,9 +3572,37 @@ fn in_place_keeps_the_previous_phrase_above_the_current_one() {
     assert_eq!(content.blocks()[0].text(), "Вторая реплика");
     let previous = content.previous().expect("previous phrase");
     assert_eq!(previous.text(), "Первая реплика");
-    assert_eq!(previous.rect(), PixelRect::new(10, 52, 180, 40).unwrap());
+    assert_eq!(previous.rect(), PixelRect::new(10, 100, 180, 40).unwrap());
+    assert_eq!(content.previous_alpha(), Some(1.0));
 
-    let actions = h.tick(999);
+    let actions = h.tick(120);
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("intermediate previous frame");
+    assert_eq!(content.blocks()[0].text(), "Вторая реплика");
+    let previous = content.previous().expect("previous phrase");
+    assert_eq!(previous.rect(), PixelRect::new(10, 58, 180, 40).unwrap());
+    assert_eq!(content.previous_alpha(), Some(0.5625));
+
+    let actions = h.tick(120);
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("final previous frame");
+    let previous = content.previous().expect("previous phrase");
+    assert_eq!(previous.rect(), PixelRect::new(10, 52, 180, 40).unwrap());
+    assert_eq!(content.previous_alpha(), Some(0.5));
+
+    let actions = h.tick(759);
     assert!(
         !actions
             .iter()
@@ -3591,6 +3620,78 @@ fn in_place_keeps_the_previous_phrase_above_the_current_one() {
         .expect("same card without the expired previous phrase");
     assert_eq!(content.blocks()[0].text(), "Вторая реплика");
     assert!(content.previous().is_none());
+}
+
+#[test]
+fn in_place_defers_the_next_line_until_the_previous_transition_ends() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        linger_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    let first = OcrOutcome::from_text("最初の台詞", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("最初の台詞", 0.9, PixelRect::new(10, 100, 180, 40).unwrap()).unwrap(),
+        ]);
+    h.ocr(Ok(first));
+    h.translation_ok(h.tags[0], "Первая реплика");
+
+    let second = OcrOutcome::from_text("二番目の台詞", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new(
+                "二番目の台詞",
+                0.9,
+                PixelRect::new(10, 100, 180, 40).unwrap(),
+            )
+            .unwrap(),
+        ]);
+    h.ocr(Ok(second));
+    h.translation_ok(h.tags[1], "Вторая реплика");
+
+    h.tick(120);
+    let third = OcrOutcome::from_text("三番目の台詞", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new(
+                "三番目の台詞",
+                0.9,
+                PixelRect::new(10, 100, 180, 40).unwrap(),
+            )
+            .unwrap(),
+        ]);
+    h.ocr(Ok(third));
+    let actions = h.translation_ok(h.tags[2], "Третья реплика");
+    for action in &actions {
+        if let PipelineAction::ShowInPlace(content) = action {
+            assert_eq!(content.blocks()[0].text(), "Вторая реплика");
+        }
+    }
+
+    let actions = h.tick(119);
+    for action in &actions {
+        if let PipelineAction::ShowInPlace(content) = action {
+            assert_eq!(content.blocks()[0].text(), "Вторая реплика");
+        }
+    }
+
+    let actions = h.tick(1);
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("the deferred third card");
+    assert_eq!(content.blocks()[0].text(), "Третья реплика");
+    let previous = content.previous().expect("second card becomes previous");
+    assert_eq!(previous.text(), "Вторая реплика");
+    assert_eq!(previous.rect(), PixelRect::new(10, 100, 180, 40).unwrap());
+    assert_eq!(content.previous_alpha(), Some(1.0));
 }
 
 #[test]

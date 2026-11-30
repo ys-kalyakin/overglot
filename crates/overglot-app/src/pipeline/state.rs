@@ -34,6 +34,9 @@ pub struct TranslationTag {
 /// drawing it. Hiding immediately makes the in-place cards blink.
 const IN_PLACE_HIDE_GRACE_MS: u64 = 500;
 
+/// The previous phrase slides into its history slot over this fixed time.
+const IN_PLACE_TRANSITION_MS: u64 = 240;
+
 /// One entry of the fallback chain as the pipeline sees it: the engine kind
 /// plus the cache-key components for that engine's settings identity.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +65,7 @@ pub struct PipelineConfig {
     pub growth_settle_ms: u64,
     pub similarity: f32,
     pub linger_ms: u64,
+    pub previous_alpha: f32,
     pub min_text_chars: usize,
     /// Regular expressions whose matching fragments are removed from
     /// recognized text before line creation and translation.
@@ -94,6 +98,7 @@ impl Default for PipelineConfig {
             growth_settle_ms: 1000,
             similarity: 0.85,
             linger_ms: 2500,
+            previous_alpha: 0.5,
             min_text_chars: 15,
             filter_patterns: Vec::new(),
             context_lines: 3,
@@ -532,11 +537,54 @@ struct InPlaceSizeHold {
     until_ms: u64,
 }
 
-/// The last phrase is drawn faintly above the current card until this deadline.
-#[derive(Clone)]
+/// The last phrase slides from its on-screen rectangle into the history slot.
+#[derive(Clone, Debug)]
 struct InPlacePrevious {
-    block: InPlaceBlock,
+    text: String,
+    start: PixelRect,
+    target: PixelRect,
+    start_ms: u64,
     until_ms: u64,
+}
+
+impl InPlacePrevious {
+    fn frame(&self, now_ms: u64, target_alpha: f32) -> Option<(InPlaceBlock, f32)> {
+        self.frame_over(now_ms, target_alpha, IN_PLACE_TRANSITION_MS)
+    }
+
+    fn frame_over(
+        &self,
+        now_ms: u64,
+        target_alpha: f32,
+        duration_ms: u64,
+    ) -> Option<(InPlaceBlock, f32)> {
+        if now_ms >= self.until_ms {
+            return None;
+        }
+        let progress = if duration_ms == 0 {
+            1.0
+        } else {
+            now_ms.saturating_sub(self.start_ms).min(duration_ms) as f32 / duration_ms as f32
+        };
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        let lerp =
+            |from: u32, to: u32| (from as f32 + (to as f32 - from as f32) * eased).round() as u32;
+        let rect = PixelRect::new(
+            lerp(self.start.x(), self.target.x()),
+            lerp(self.start.y(), self.target.y()),
+            lerp(self.start.width(), self.target.width()),
+            lerp(self.start.height(), self.target.height()),
+        )
+        .ok()?;
+        let target_alpha = if target_alpha.is_finite() {
+            target_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let alpha = 1.0 + (target_alpha - 1.0) * eased;
+        let block = InPlaceBlock::new(self.text.clone(), rect).ok()?;
+        Some((block, alpha))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1396,54 +1444,55 @@ impl Pipeline {
         actions.push(PipelineAction::ShowInPlace(content));
     }
 
-    /// Remembers the last single-card phrase and places it directly above the
-    /// next one. It expires after the configured linger, independent of the
-    /// current card's minimum visible time.
+    /// Starts the previous single-card phrase from its last on-screen rectangle
+    /// and returns the first animation frame. It expires after the configured
+    /// linger, independent of the current card's minimum visible time.
     fn attach_in_place_previous(&mut self, content: InPlaceContent) -> InPlaceContent {
-        if content.len() != 1 {
-            self.in_place_previous = None;
-            return content;
-        }
-        if self.config.linger_ms == 0 {
+        if content.len() != 1 || self.config.linger_ms == 0 {
             self.in_place_previous = None;
             return content;
         }
         let current = content.blocks()[0].clone();
-        if let Some(last) = &self.last_in_place
-            && last.len() == 1
-            && identity_key(last.blocks()[0].text()) != identity_key(current.text())
-        {
-            self.in_place_previous = Some(InPlacePrevious {
-                block: last.blocks()[0].clone(),
-                until_ms: self.now_ms.saturating_add(self.config.linger_ms),
-            });
-        }
-        let Some(previous) = self.in_place_previous.clone() else {
-            return content;
-        };
-        if self.now_ms >= previous.until_ms {
+        let predecessor = self
+            .last_in_place
+            .as_ref()
+            .filter(|last| last.len() == 1)
+            .map(|last| last.blocks()[0].clone())
+            .filter(|last| identity_key(last.text()) != identity_key(current.text()));
+        let Some(predecessor) = predecessor else {
             self.in_place_previous = None;
             return content;
-        }
+        };
         let gap = 8;
         let Some(y) = current
             .rect()
             .y()
-            .checked_sub(previous.block.rect().height().saturating_add(gap))
+            .checked_sub(predecessor.rect().height().saturating_add(gap))
         else {
+            self.in_place_previous = None;
             return content;
         };
-        let Ok(rect) = PixelRect::new(
+        let Ok(target) = PixelRect::new(
             current.rect().x(),
             y,
             current.rect().width(),
-            previous.block.rect().height(),
+            predecessor.rect().height(),
         ) else {
+            self.in_place_previous = None;
             return content;
         };
-        match InPlaceBlock::new(previous.block.text(), rect) {
-            Ok(previous) => content.with_previous(previous),
-            Err(_) => content,
+        let previous = InPlacePrevious {
+            text: predecessor.text().to_owned(),
+            start: predecessor.rect(),
+            target,
+            start_ms: self.now_ms,
+            until_ms: self.now_ms.saturating_add(self.config.linger_ms),
+        };
+        let frame = previous.frame(self.now_ms, self.config.previous_alpha);
+        self.in_place_previous = Some(previous);
+        match frame {
+            Some((block, alpha)) => content.with_previous(block).with_previous_alpha(alpha),
+            None => content,
         }
     }
 
@@ -1481,6 +1530,43 @@ impl Pipeline {
             }
             return;
         };
+        let active_previous = self.in_place_previous.clone();
+        if let Some(previous) = active_previous {
+            if let Some((block, alpha)) = previous.frame(self.now_ms, self.config.previous_alpha) {
+                let current_matches = self.last_in_place.as_ref().is_some_and(|last| {
+                    in_place_texts_match(&content, last) && in_place_content_settled(&content, last)
+                });
+                // Keep the card that was shown when the transition began; a
+                // jittering OCR box must not resize the current card mid-slide.
+                let base = self
+                    .last_in_place
+                    .as_ref()
+                    .map(|last| last.blocks().to_vec())
+                    .unwrap_or_else(|| content.blocks().to_vec());
+                let frame = InPlaceContent::new(base)
+                    .with_previous(block)
+                    .with_previous_alpha(alpha);
+                let frame_changed = self.last_in_place.as_ref().is_none_or(|last| {
+                    last.blocks() != frame.blocks()
+                        || last.previous() != frame.previous()
+                        || last.previous_alpha() != frame.previous_alpha()
+                });
+                if frame_changed {
+                    self.last_in_place = Some(frame.clone());
+                    actions.push(PipelineAction::ShowInPlace(frame));
+                }
+                if current_matches {
+                    return;
+                }
+                self.in_place_next = Some(content.clone());
+                self.in_place_show_deadline = None;
+                if self.now_ms < previous.start_ms.saturating_add(IN_PLACE_TRANSITION_MS) {
+                    return;
+                }
+            } else {
+                self.in_place_previous = None;
+            }
+        }
         if let Some(previous) = &self.last_in_place {
             // Detection boxes jitter by a few pixels every frame. Redrawing
             // for that alone makes the cards visibly crawl and resize.
@@ -2676,6 +2762,39 @@ mod tests {
             linger_ms: 0,
             ..PipelineConfig::default()
         }
+    }
+
+    #[test]
+    fn in_place_previous_frame_interpolates_with_ease_out() {
+        let previous = InPlacePrevious {
+            text: "Старая".to_owned(),
+            start: PixelRect::new(10, 100, 180, 40).unwrap(),
+            target: PixelRect::new(10, 52, 180, 40).unwrap(),
+            start_ms: 1000,
+            until_ms: 5000,
+        };
+
+        let (block, alpha) = previous.frame_over(1000, 0.5, 240).unwrap();
+        assert_eq!(block.rect(), PixelRect::new(10, 100, 180, 40).unwrap());
+        assert_eq!(alpha, 1.0);
+
+        let (block, alpha) = previous.frame_over(1120, 0.5, 240).unwrap();
+        assert_eq!(block.rect(), PixelRect::new(10, 58, 180, 40).unwrap());
+        assert_eq!(alpha, 0.5625);
+
+        let (block, alpha) = previous.frame_over(1240, 0.5, 240).unwrap();
+        assert_eq!(block.rect(), PixelRect::new(10, 52, 180, 40).unwrap());
+        assert_eq!(alpha, 0.5);
+
+        let (block, alpha) = previous.frame_over(1300, 0.5, 240).unwrap();
+        assert_eq!(block.rect(), PixelRect::new(10, 52, 180, 40).unwrap());
+        assert_eq!(alpha, 0.5);
+
+        let (block, alpha) = previous.frame_over(1000, 0.5, 0).unwrap();
+        assert_eq!(block.rect(), PixelRect::new(10, 52, 180, 40).unwrap());
+        assert_eq!(alpha, 0.5);
+
+        assert!(previous.frame_over(5000, 0.5, 240).is_none());
     }
 
     fn started() -> Pipeline {

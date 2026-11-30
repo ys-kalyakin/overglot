@@ -467,9 +467,13 @@ largest footprint seen during the chain: if the next line appears within the
 visible minimum, its card does not shrink. After a longer pause the next line
 starts from its own box. A missing OCR frame keeps the cards
 for 500 ms, so a single failed detection does not blink the overlay. The
-previous single-card phrase is placed directly above the current card and
-fades to `overlay.style.previous_alpha`; it expires after
-`pipeline.linger_ms` (2.5 seconds by default).
+previous single-card phrase starts from its last on-screen rectangle, slides
+into the slot directly above the current card over about 240 ms with an
+ease-out curve, and fades to `overlay.style.previous_alpha` on the way. It then
+rests there until `pipeline.linger_ms` expires (2.5 seconds by default). If the
+next line becomes ready mid-slide, it waits for the running transition to
+finish, so two previous phrases never animate at once. `pipeline.linger_ms`
+and `overlay.style.previous_alpha` keep their existing meaning.
 
 A dense grid of at least four short labels in two or more rows is treated as a
 game menu, not dialogue. Menus are ignored: no item is translated or drawn, and
