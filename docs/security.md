@@ -8,7 +8,7 @@
 | Region crop | RGBA pixels | No |
 | OCR | Cropped pixels, recognized text | No |
 | Translation request | Subtitle text, target language, up to 3 previous lines, game notes | Yes, to the configured provider |
-| Translation cache | Recognized subtitle text, translations, game notes | No, local owner-only journal |
+| Translation cache | Recognized subtitle text, translations, game notes | No, local owner-only redb store |
 | Translation history | Source text and translations of the latest 200 displayed lines | No, memory only; cleared on exit or profile change |
 | Game profiles | Region, languages, game notes, setup confirmations | No, local owner-only files |
 | Overlay | Translated text | No |
@@ -90,7 +90,7 @@ spike scripts under `spikes/` are not part of the application.
 | No secret in logs | `overglot-app/tests/logging.rs`, config debug-redaction test |
 | Owner-only config | `overglot-settings/tests/config.rs` mode assertion |
 | Owner-only translation cache | `overglot-translation/tests/persistent.rs` mode assertion |
-| Cache text stays local | journal under `$XDG_CACHE_HOME`; no cache network path |
+| Cache text stays local | redb store under `$XDG_CACHE_HOME`; no cache network path |
 | History stays in memory | bounded `HistoryBuffer`; no disk or log writes |
 | Owner-only control socket | `control.rs` permission test |
 | Token not logged | logging test, `SecretString` redaction |

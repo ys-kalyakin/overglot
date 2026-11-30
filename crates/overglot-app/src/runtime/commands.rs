@@ -85,6 +85,25 @@ impl super::Runtime {
                                     };
                                     let _ = connection.reply(&reply);
                                 }
+                                Ok(ControlCommand::Resume) => {
+                                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                                    let sent = commands
+                                        .send(RuntimeCommand::ControlSync(
+                                            ControlCommand::Resume,
+                                            reply_tx,
+                                        ))
+                                        .is_ok();
+                                    let reply = if sent {
+                                        reply_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(
+                                            ControlReply::Error(
+                                                "the runtime did not apply the resume".into(),
+                                            ),
+                                        )
+                                    } else {
+                                        ControlReply::Error("runtime stopped".into())
+                                    };
+                                    let _ = connection.reply(&reply);
+                                }
                                 Ok(ControlCommand::PositionOverlay) => {
                                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                                     let sent = commands

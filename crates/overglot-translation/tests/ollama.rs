@@ -90,6 +90,46 @@ async fn ollama_streams_ndjson_deltas() {
 use std::sync::Arc;
 
 #[tokio::test]
+async fn a_stream_that_ends_without_done_is_a_failure() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("{\"message\":{\"content\":\"Привет\"},\"done\":false}\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let translator = request_translator(&server, true);
+    let error = translator
+        .translate_stream(&request("こんにちは"), &|_: &str| {})
+        .await
+        .expect_err("EOF without done must fail");
+    assert!(matches!(error, TranslationError::Provider(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_final_done_chunk_without_a_newline_completes() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("{\"message\":{\"content\":\"Привет\"},\"done\":true}"),
+        )
+        .mount(&server)
+        .await;
+
+    let translator = request_translator(&server, true);
+    let translated = translator
+        .translate_stream(&request("こんにちは"), &|_: &str| {})
+        .await
+        .expect("a final done chunk is a complete stream");
+    assert_eq!(translated, "Привет");
+}
+
+#[tokio::test]
 async fn ollama_lists_models_from_the_tags_endpoint() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

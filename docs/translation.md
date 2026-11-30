@@ -125,7 +125,9 @@ never leaves the machine. The engine binary is **not** built by this repository
 and is **not** part of the overglot distribution: Settings downloads it on
 demand. While the engine or the package for a pair is missing, `bergamot`
 reports an actionable error and the chain falls through; as the only engine it
-is an actionable error.
+is an actionable error. The client bounds each reply read. A sidecar that stops
+responding or sends only part of a frame fails the current request, is
+terminated, and is replaced by a fresh process before the next request.
 
 #### Engine binary
 
@@ -329,9 +331,13 @@ alter system behavior.
 With `stream = true`, the `openai` and `ollama` engines request a stream and
 forward content deltas to the pipeline as provisional text; only the cleaned
 final translation marks the line ready and enters the cache. A stream that
-stalls, errors, or ends without content is a bounded failure. First content
-must arrive within `min(2 s, timeout_ms)` and the gap between chunks must stay
-under 2 seconds.
+stalls, errors, or ends without content is a bounded failure. The configured
+`translation.openai.timeout_ms` (default 5 s) bounds the wait for the first
+content and every gap between chunks; there is no separate two-second cap. An
+OpenAI-compatible stream is complete only after `[DONE]` or a final
+`finish_reason` of `stop`; an Ollama stream is complete after `done: true`.
+EOF after partial content, or a terminal reason such as `length` or
+`content_filter`, is a failure, and the partial text is not cached.
 
 Streaming applies only to attempts whose engine streams. With a plain-text
 primary, results are final-only. If a fallback is taken after partial text was
@@ -344,8 +350,8 @@ arrived, a failure is final so text is not duplicated.
 ## Cache
 
 Translations are cached in two tiers: a bounded hot layer in memory and a
-bounded append-only journal on disk. A lookup checks the hot layer first, then
-the journal; either hit is returned without an engine request. The cache key
+bounded redb store on disk. A lookup checks the hot layer first, then the
+store; either hit is returned without an engine request. The cache key
 identity is:
 
 - normalized source text (NFKC; whitespace removed for Japanese, collapsed for
@@ -419,10 +425,10 @@ a recency timestamp and the stored key.
   least recently used entries are removed in place; the store never duplicates
   records, so no separate size bound or compaction is needed.
 - At startup the store is opened, not replayed. An existing
-  `translations.jsonl` journal from a previous version is imported once (the
+  `translations.jsonl` file from a previous version is imported once (the
   newest record per key wins, the entry limit is honored) and removed after
-  the import commits. A journal left unreadable still imports its valid
-  prefix; without any journal the store starts empty.
+  the import commits. A legacy file left unreadable still imports its valid
+  prefix; without any legacy file the store starts empty.
 - A missing store file is created without blocking startup. A file that
   cannot be opened as a valid store is moved aside (`translations.redb.corrupt`)
   and recreated empty. If the location cannot be created or written, or the
@@ -446,7 +452,7 @@ a recency timestamp and the stored key.
 Changing the engine type, its endpoint/model/settings identity, the target
 language, game notes, context line count, or minimum context length changes
 the key. Earlier entries become unreachable for the new context, but both
-tiers are preserved; switching back can reuse them. The persistent journal's
+tiers are preserved; switching back can reuse them. The persistent store's
 entry and size bounds prune old entries. Switching game profiles also
 preserves the cache. Changing other settings (advance mode, overlay layout,
 concurrency limit) keeps the cache. Pause, resume, and region changes also
@@ -482,11 +488,13 @@ completion tokens per request. The one no-context cold/network outlier was
   Predecessors that are still pending are omitted so requests can run in
   parallel.
 - Output hygiene strips code fences, labels (`Translation:`, `RU:`, `Перевод:`),
-  an echoed `<subtitle>` wrapper, wrapping quotes/guillemets, and trailing
-  explanations, and decodes HTML character references (`&lt;`, `&gt;`,
-  `&amp;`, `&quot;`, numeric forms) so the panel shows the character instead
-  of the entity; unknown references are left unchanged. Empty output is a
-  failure, not a blank overlay.
+  an echoed `<subtitle>` wrapper, wrapping quotes/guillemets, and a trailing
+  explanation separated from the translation by a blank line or code fence.
+  A trailing line that merely begins with `Note:`, `Explanation:`, `This means`,
+  `Here is`, or `I hope` is preserved as subtitle text. HTML character
+  references (`&lt;`, `&gt;`, `&amp;`, `&quot;`, numeric forms) are decoded so
+  the panel shows the character instead of the entity; unknown references are
+  left unchanged. Empty output is a failure, not a blank overlay.
 - While streaming, complete references are decoded and a trailing incomplete
   reference is withheld until it completes. Cache hits are normalized the same
   way, so entries written by earlier versions display decoded text without a

@@ -12,17 +12,16 @@ wrap fully and grow the panel within the output space, reserves slots for lines
 that are still being translated, and retains previous lines instead of dropping
 late results.
 
-**Status:** feature-complete for the MVP. Capture, OCR, translation, overlay,
-the pipeline, settings, and the tray are implemented. OCR output is filtered for
-duplicate detections and implausible text, and a line that disappears before the
-settle time is not translated. Live end-to-end verification on the KDE target
-machine is the remaining validation step; see `docs/usage.md` for the checklist
-and current limitations. A finished translation that repeats the last displayed
-rendered line is not added as a second row, and adjacent identical lines inside
-a multi-line translation render once. Diagnostics expose
-`transient_lines_dropped`, `duplicate_lines_suppressed`,
-`duplicate_outputs_suppressed`, `short_text_ignored`, and
-`truncated_variants_suppressed` for tuning.
+**Status:** code-complete for the MVP; live end-to-end validation is pending.
+Capture, OCR, translation, overlay, the pipeline, settings, and the tray are
+implemented. OCR output is filtered for duplicate detections and implausible
+text, and a line that disappears before the settle time is not translated.
+Live end-to-end verification on the KDE target machine is the remaining
+validation step; see `docs/usage.md` for the checklist and current limitations.
+Adjacent identical lines inside a single multi-line translation render once;
+different source lines keep their own rows even when their translations match.
+Diagnostics expose `transient_lines_dropped`, `duplicate_lines_suppressed`,
+`short_text_ignored`, and `truncated_variants_suppressed` for tuning.
 
 ## Target environment
 
@@ -418,8 +417,8 @@ Context components are part of the cache key. Changing the provider endpoint,
 model, target language, game notes, or context settings makes earlier entries
 unreachable for the new context, but it does not clear the store; switching
 game profiles also preserves the cache, so returning to a profile can reuse its
-translations. An existing `translations.jsonl` journal from a previous version
-is imported once on first start of the new store and removed afterwards. To
+translations. An existing `translations.jsonl` file from a previous version is
+imported once on first start of the new store and removed afterwards. To
 reset the cache manually, stop the application and delete the store file; the
 next run starts empty and recreates it. Deleting it is safe and is the rollback
 path for the persistent cache.
@@ -446,7 +445,7 @@ configured translation provider. With a local OpenAI-compatible endpoint the
 text does not leave the machine. Up to `translation.max_in_flight` lines may be
 translated at once. No image data leaves the machine. Recognized subtitle text
 and its translations are also stored locally in the owner-only translation
-cache described above; delete the journal to remove them. The translation-history
+cache described above; delete the store file to remove them. The translation-history
 reader keeps the latest 200 displayed lines in memory only: the records are
 never written to disk or logs and are cleared on exit or when the game profile
 changes.

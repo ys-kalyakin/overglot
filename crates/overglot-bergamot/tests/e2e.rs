@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use overglot_bergamot::{
     BergamotModels, BergamotRegistry, BergamotSidecar, BergamotTranslator, EngineCatalog,
@@ -77,6 +78,22 @@ fn client(root: &Path, extra_args: Vec<String>) -> BergamotSidecar {
     })
 }
 
+fn client_with_timeout(
+    root: &Path,
+    extra_args: Vec<String>,
+    read_timeout: Duration,
+) -> BergamotSidecar {
+    BergamotSidecar::new_with_read_timeout(
+        SidecarConfig {
+            binary: Some(fake_bin()),
+            data_root: root.to_path_buf(),
+            config_root: root.join("config"),
+            extra_args,
+        },
+        read_timeout,
+    )
+}
+
 #[test]
 fn the_fake_sidecar_translates_over_native_messaging() {
     let dir = tempfile::tempdir().unwrap();
@@ -90,6 +107,54 @@ fn the_fake_sidecar_translates_over_native_messaging() {
     // keep advancing.
     let again = sidecar.translate("ja", "ru", "二行目").unwrap();
     assert_eq!(again, "[fake:ja->ru] 二行目");
+}
+
+#[test]
+fn a_partial_frame_times_out_instead_of_hanging() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("partial-frame-marker");
+    let sidecar = client_with_timeout(
+        dir.path(),
+        vec![
+            "--partial-frame-once".into(),
+            marker.to_string_lossy().into_owned(),
+        ],
+        Duration::from_millis(500),
+    );
+    let started = Instant::now();
+    let error = sidecar
+        .translate("ja", "ru", "こんにちは")
+        .expect_err("a partial frame must not become a reply");
+    assert!(
+        error.to_string().contains("did not finish a reply"),
+        "{error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the read deadline was not enforced: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_request_after_a_timed_out_sidecar_starts_fresh_and_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("partial-frame-marker");
+    let sidecar = client_with_timeout(
+        dir.path(),
+        vec![
+            "--partial-frame-once".into(),
+            marker.to_string_lossy().into_owned(),
+        ],
+        Duration::from_millis(500),
+    );
+    sidecar
+        .translate("ja", "ru", "一行目")
+        .expect_err("the first request stalls");
+    let translated = sidecar
+        .translate("ja", "ru", "二行目")
+        .expect("a fresh sidecar starts after the timeout");
+    assert_eq!(translated, "[fake:ja->ru] 二行目");
 }
 
 #[test]

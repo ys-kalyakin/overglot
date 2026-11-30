@@ -79,13 +79,18 @@ also removes it.
 With a translation burst, the first line starts immediately and later lines
 start as request slots free up. The panel shows placeholders in recognition
 order while the queue drains. No live queue-depth, time-to-display, or
-concurrent-request measurement has been recorded for the new scheduler yet;
-task 7.3 of `add-dialogue-continuity` covers it.
+concurrent-request measurement has been recorded for the scheduler yet; it
+remains a live-validation item.
 
-The OpenAI-compatible client uses a 5 s total timeout, non-thinking mode for the
-DeepSeek preset, and a warm TLS connection. Streaming adds a first-content
-deadline of `min(2 s, timeout)` and a 2 s idle gap limit. Mock-server tests cover
-timeout, 429, 5xx, malformed stream, empty stream, and retries.
+The OpenAI-compatible client uses the configured
+`translation.openai.timeout_ms` (default 5 s), non-thinking mode for the
+DeepSeek preset, and a warm TLS connection. The same timeout bounds the wait for
+first stream content and every gap between chunks; there is no separate
+two-second cap. An OpenAI-compatible stream is complete only after `[DONE]` or
+a final `finish_reason` of `stop`; an Ollama stream is complete after
+`done: true`. Other terminal reasons are failures. Mock-server tests cover
+timeout, 429, 5xx, malformed stream, empty stream, truncated stream, and
+retries.
 
 Live observation (2026-11-26, DP-1 2560x1440 @ 4 fps, 2 OCR threads): the
 translated overlay for a new English line appeared roughly 2.5-3 s after the

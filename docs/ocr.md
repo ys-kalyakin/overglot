@@ -209,7 +209,7 @@ checksums above are also checked against the local models when present.
 
 ### Settings entry points
 
-The settings UI (task 8.5) calls:
+The settings UI calls:
 
 - **Inspect:** `ModelManager::status()` and `verify()`.
 - **Download / repair:** `install_with_progress()`, which reports per-file
@@ -259,7 +259,7 @@ Full log: `docs/spikes/ocr-logs/engine-bench.log`.
   threads** when the game leaves CPU headroom; it is a ~20% wall-time win at
   the same total CPU.
 - Blank frames are not free: detection still runs for ~136 ms at 4 threads.
-  The pipeline should still avoid OCR unless the frame changed (task 7.2).
+  The pipeline should still avoid OCR unless the frame changed.
 
 ### Budget check
 

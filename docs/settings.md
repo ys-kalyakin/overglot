@@ -402,7 +402,7 @@ Changing the languages, context, or game information affects the next request
 and does not clear the translation cache: entries are keyed by the active
 context, and returning to an earlier context can reuse them. Changing the
 active engine, its endpoint, or its model also changes the key; the bounded
-journal prunes old entries, and switching back reuses the earlier entries.
+store prunes old entries, and switching back reuses the earlier entries.
 The overall per-line deadline (`translation.openai.timeout_ms`, default 5 s)
 bounds every engine attempt for one line together, so a longer chain needs a
 larger timeout.

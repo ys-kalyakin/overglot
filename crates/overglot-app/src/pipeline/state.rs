@@ -2294,6 +2294,57 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_stream_is_not_ready_or_cached() {
+        let mut pipeline = started();
+        let mut actions = Vec::new();
+        pipeline.handle_text(
+            0,
+            "Первая длинная строка".to_owned(),
+            0.9,
+            Language::Ja,
+            &mut actions,
+        );
+        pipeline.on_tick(0, &mut actions);
+        let tag = actions
+            .iter()
+            .find_map(|action| match action {
+                PipelineAction::Translate { tag, .. } => Some(*tag),
+                _ => None,
+            })
+            .expect("translation tag");
+
+        pipeline.handle(PipelineEvent::TranslationDelta {
+            now_ms: 1,
+            tag,
+            text: "Перв".into(),
+            elapsed_ms: 1,
+        });
+        let actions = pipeline.handle(PipelineEvent::TranslationResult {
+            now_ms: 2,
+            tag,
+            result: Err(TranslationError::Provider(
+                "the stream ended before its completion signal".into(),
+            )),
+            duration_ms: 2,
+            engine: None,
+            fallbacks: 0,
+            failures: Vec::new(),
+        });
+
+        let line = pipeline.line(tag.seq).expect("line");
+        assert_eq!(line.state, LineState::Failed);
+        assert!(line.translation.is_none());
+        assert!(pipeline.cache().is_empty());
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::Status(StatusEvent::Error {
+                stage: Stage::Translation,
+                ..
+            })
+        )));
+    }
+
+    #[test]
     fn a_result_for_a_removed_but_displayed_line_emits_a_history_update() {
         let mut pipeline = started();
         let mut actions = Vec::new();

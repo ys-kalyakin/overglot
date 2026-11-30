@@ -335,6 +335,94 @@ async fn empty_stream_is_a_failure() {
 }
 
 #[tokio::test]
+async fn a_stream_that_ends_without_completion_is_a_failure() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"}}]}\n\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = client(
+        &server,
+        Duration::from_secs(2),
+        0,
+        OpenAiPreset::Generic,
+        true,
+        None,
+    );
+    let error = client
+        .chat_stream(messages(), &|_: &str| {})
+        .await
+        .expect_err("EOF without [DONE] or finish_reason must fail");
+    assert!(matches!(error, TranslationError::Provider(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn finish_reason_completes_a_stream_without_done() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"},\"finish_reason\":\"stop\"}]}\n\n",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let client = client(
+        &server,
+        Duration::from_secs(2),
+        0,
+        OpenAiPreset::Generic,
+        true,
+        None,
+    );
+    let completion = client
+        .chat_stream(messages(), &|_: &str| {})
+        .await
+        .expect("finish_reason is an explicit completion signal");
+    assert_eq!(completion.text, "Привет");
+}
+
+#[tokio::test]
+async fn a_length_finish_reason_is_a_failure() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"},\"finish_reason\":\"length\"}]}\n\n",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let client = client(
+        &server,
+        Duration::from_secs(2),
+        0,
+        OpenAiPreset::Generic,
+        true,
+        None,
+    );
+    let error = client
+        .chat_stream(messages(), &|_: &str| {})
+        .await
+        .expect_err("a length finish_reason is a truncated translation");
+    assert!(error.to_string().contains("length"), "{error}");
+}
+
+#[tokio::test]
 async fn timeout_is_reported_without_retry() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

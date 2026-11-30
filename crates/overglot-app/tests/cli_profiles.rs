@@ -158,7 +158,14 @@ fn profile_sends_the_name_to_the_running_instance() {
 fn launch_selects_the_profile_and_execs_the_command_with_its_arguments() {
     let env = env();
     let _controller = controller(&env);
-    let commands = serve(&env.socket, 3);
+    let commands = serve_replies(
+        &env.socket,
+        vec![
+            ControlReply::Ok,
+            ControlReply::Ok,
+            ControlReply::Capture(CaptureReply::Started),
+        ],
+    );
     let script = env._dir.path().join("game.sh");
     fs::write(
         &script,
@@ -201,6 +208,45 @@ fn launch_selects_the_profile_and_execs_the_command_with_its_arguments() {
         ]
     );
     assert_eq!(fs::read_to_string(marker).unwrap(), "first\ntwo words\n");
+}
+
+#[test]
+fn launch_does_not_exec_when_capture_is_not_confirmed() {
+    let env = env();
+    let _controller = controller(&env);
+    let _commands = serve_replies(
+        &env.socket,
+        vec![
+            ControlReply::Ok,
+            ControlReply::Ok,
+            ControlReply::Capture(CaptureReply::Error("portal refused".into())),
+        ],
+    );
+    let script = env._dir.path().join("game.sh");
+    fs::write(&script, "#!/bin/sh\ntouch \"$OVERGLOT_TEST_MARKER\"\n").unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let marker = env._dir.path().join("marker.txt");
+
+    let output = command(
+        &env,
+        &[
+            "launch",
+            "--profile",
+            "Elden Ring",
+            "--",
+            script.to_str().unwrap(),
+        ],
+    )
+    .env("OVERGLOT_TEST_MARKER", &marker)
+    .output()
+    .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("portal refused"), "{stderr}");
+    assert!(!marker.exists(), "the game must not start");
 }
 
 #[test]

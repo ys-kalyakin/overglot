@@ -307,11 +307,44 @@ fn launch_command(args: &[String]) -> Result<(), Box<dyn Error>> {
                 return Err("unexpected status reply from overglot".into());
             }
         }
-        let _ = ControlClient::send(&socket, ControlCommand::Resume);
-        let _ = ControlClient::send(&socket, ControlCommand::Capture);
+        let resume = ControlClient::send(&socket, ControlCommand::Resume);
+        let capture =
+            ControlClient::send_with_timeout(&socket, ControlCommand::Capture, CAPTURE_IO_TIMEOUT);
+        confirm_launch_replies(resume, capture)
+            .map_err(|error| -> Box<dyn Error> { error.into() })?;
     }
 
     exec_command(&command)
+}
+
+fn confirm_launch_replies(
+    resume: Result<ControlReply, ControlError>,
+    capture: Result<ControlReply, ControlError>,
+) -> Result<(), String> {
+    match resume {
+        Ok(ControlReply::Ok) => {}
+        Ok(ControlReply::Error(error)) => {
+            return Err(format!("could not resume translation: {error}"));
+        }
+        Ok(ControlReply::Status(_) | ControlReply::Capture(_)) => {
+            return Err("unexpected reply from overglot while resuming".into());
+        }
+        Err(error) => return Err(format!("could not resume translation: {error}")),
+    }
+
+    match capture {
+        Ok(ControlReply::Capture(
+            CaptureReply::Started | CaptureReply::StartedWithToken | CaptureReply::AlreadyActive,
+        )) => Ok(()),
+        Ok(ControlReply::Capture(CaptureReply::Error(error))) => {
+            Err(format!("could not start capture: {error}"))
+        }
+        Ok(ControlReply::Error(error)) => Err(format!("could not start capture: {error}")),
+        Ok(ControlReply::Ok | ControlReply::Status(_)) => {
+            Err("unexpected reply from overglot while starting capture".into())
+        }
+        Err(error) => Err(format!("could not start capture: {error}")),
+    }
 }
 
 fn parse_launch_args(args: &[String]) -> Result<(String, Vec<String>), String> {
@@ -671,6 +704,42 @@ mod tests {
                 "arg with spaces".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn launch_requires_a_confirmed_resume_and_capture() {
+        for reply in [
+            CaptureReply::Started,
+            CaptureReply::StartedWithToken,
+            CaptureReply::AlreadyActive,
+        ] {
+            assert!(
+                confirm_launch_replies(Ok(ControlReply::Ok), Ok(ControlReply::Capture(reply)))
+                    .is_ok()
+            );
+        }
+
+        for capture in [
+            Ok(ControlReply::Capture(CaptureReply::Error(
+                "portal refused".into(),
+            ))),
+            Ok(ControlReply::Error("capture is unavailable".into())),
+            Err(ControlError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "no reply",
+            ))),
+        ] {
+            let error = confirm_launch_replies(Ok(ControlReply::Ok), capture)
+                .expect_err("capture must be confirmed");
+            assert!(error.contains("capture"), "{error}");
+        }
+
+        let error = confirm_launch_replies(
+            Ok(ControlReply::Error("pipeline failed".into())),
+            Ok(ControlReply::Capture(CaptureReply::Started)),
+        )
+        .expect_err("resume must be confirmed");
+        assert!(error.contains("resume"), "{error}");
     }
 
     #[test]

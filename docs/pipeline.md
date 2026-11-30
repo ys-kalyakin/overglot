@@ -121,40 +121,18 @@ Actions on OCR text:
 
 ## Duplicate rows
 
-Three layers keep the same text from occupying two rows.
+Two layers keep duplicate text out of a row.
 
 1. **Source-level suppression** happens before a line is allocated. Exact
    repeats, same-phrase variants, growth, jitter, truncated suffixes, and
    recent duplicates are handled in the OCR-text path described above.
-2. **Output-level suppression** runs when a finished translation is accepted.
-   The translation is split into rendered physical lines. Each line is compared
-   by its whitespace-insensitive identity with the last displayed rendered line
-   and with the preceding kept line. Matching lines are dropped; if every line
-   is dropped, the new line is removed and the existing row stays. If some lines
-   remain, only those lines are stored and displayed. This handles a block such
-   as `A\nA` and spacing variants such as `-Нет` / `- Нет`. Pending placeholders,
-   partial text, and failure markers are not comparison targets, and a pending
-   row above the newest finished row does not hide the repeat: in
-   `A (ready) → B (pending) → C`, a finished `C` whose lines are all `A` is
-   dropped. The comparison is only against the last line of the newest finished
-   row, so `A → B (ready) → A` still displays the second `A`. A cache-hit repeat
-   is removed before display; a provider repeat removes the placeholder it may
-   already own. `duplicate_outputs_suppressed` counts fully removed lines and
-   the line is removed from the line table, visible history, and display queue;
-   partially filtered lines are not counted.
-3. **Display-level collapse** remains a safety net for panels assembled from
-   existing state. Each entry is first rebuilt with its adjacent duplicate
-   physical lines removed, so an entry such as `A\nA` renders one line. Rows are
-   then visited newest to oldest and an older row is skipped when its normalized
-   rendered text equals the immediately newer meaningful row. Ready
-   translations, error markers, and source placeholders participate; dots/none
-   placeholders keep their reserved slots because they are intentionally
-   identical.
-
-The display guard leaves the line table and translation context unchanged and
-keeps the newest copy. The output guard intentionally keeps the older copy: the
-overlay can lag one repeated line behind the source until a different finished
-translation appears.
+2. **Within-response collapse** runs on each finished or partial translation.
+   The text is split into rendered physical lines, and adjacent lines with the
+   same whitespace-insensitive identity are dropped, so `A\nA` renders one line
+   and spacing variants such as `-Нет` / `- Нет` count as the same line. This
+   applies inside one response only. Distinct lines and their original spacing
+   are preserved, and different source lines keep separate rows even when their
+   translations are identical.
 
 ## Multi-line subtitles
 
@@ -168,10 +146,9 @@ breaks inside that slot. Previous entries stop at `overlay.slot_lines`; the
 newest entry wraps fully and grows the panel within output space.
 
 The finished translation is also split into physical lines. Adjacent lines with
-the same whitespace-insensitive identity are dropped by output-level
-suppression, and a leading line that repeats the last displayed line is removed
-from the block. Distinct lines and their original spacing are preserved, so a
-two-line source may legitimately translate to one line or to a shorter block.
+the same whitespace-insensitive identity are collapsed within the response.
+Distinct lines and their original spacing are preserved, so a two-line source
+may legitimately translate to one line or to a shorter block.
 
 A two-line block can also arrive as two separate OCR passes. While the newest
 line is less than 1500 ms old, the pipeline merges a later pass when it is the
@@ -260,14 +237,13 @@ delta when that revision is no longer pending.
 - Partial text is stored separately from the final translation and rendered as a
   provisional pending entry. It uses the pending dim factor even when the
   placeholder mode is `none`.
-- A partial is split into rendered lines. Adjacent duplicate lines are collapsed,
-  and a line whose whitespace-insensitive identity equals the last displayed
-  rendered line is dropped. If every line is dropped, the partial is withheld and
+- A partial is split into rendered lines. Adjacent duplicate lines inside that
+  partial are collapsed. If every line is dropped, the partial is withheld and
   the slot keeps its placeholder; otherwise the remaining lines are rendered. A
   later partial that diverges is rendered normally. This is a presentation check
-  only: it does not mark the line ready, change the ready or minimum-visible-time
-  checks, or increment the duplicate counter. The final result still goes through
-  output-level duplicate suppression.
+  only: it does not mark the line ready or change the ready or
+  minimum-visible-time checks. The final result still goes through
+  within-response collapse.
 - Panel refresh is throttled to roughly 50 ms per line; the final result always
   refreshes immediately.
 - Partial text never enters dialogue context or either cache tier and does not
@@ -308,7 +284,7 @@ stored in the config).
 ## Translation scheduling
 
 - A stable pending line requests translation from the cache first: the hot
-  layer, then the persistent journal, then the provider. A journal hit is
+  layer, then the persistent redb store, then the provider. A store hit is
   promoted back into the hot layer.
 - Up to `translation.max_in_flight` requests run concurrently. A streamed
   request occupies one slot until its stream finishes or fails.
@@ -347,7 +323,7 @@ stored in the config).
 
 - `Pause` increments the generation, cancels all requests, clears the line
   table and display queue, hides the overlay, and preserves the translation
-  cache, including its persistent journal. Frames received while paused are
+  cache, including its persistent store. Frames received while paused are
   counted as `frames_skipped_paused`.
 - `Resume` resets the frame gate and starts `Watching`. A repeated line is
   served from the cache, so the panel can reappear without a provider request.
@@ -357,7 +333,7 @@ stored in the config).
 - `SettingsChanged` updates the config and prompt and performs the same reset.
   The translation cache is not cleared: context components are part of its
   key, so old entries become unreachable for the new context but remain
-  available if the context returns. The persistent journal's LRU bounds prune
+  available if the context returns. The persistent store's LRU bounds prune
   old entries. A profile switch uses this path.
 - `Shutdown` flushes the persistent cache, cancels, clears, hides, and emits
   `DestroyOverlay`; the runtime destroys the layer surface and joins its
@@ -379,16 +355,15 @@ not block others.
   `last_fuzzy_similarity`, `late_results`, `no_text`,
   `context_echo_dropped`;
 - `lines_recognized`, `transient_lines_dropped`, `duplicate_lines_suppressed`,
-  `duplicate_outputs_suppressed`, `short_text_ignored`,
-  `truncated_variants_suppressed`, `phrase_variants_suppressed`,
+  `short_text_ignored`, `truncated_variants_suppressed`,
+  `phrase_variants_suppressed`,
   `filter_fragments_removed`, `filtered_text_ignored`, `lines_translated`,
   `lines_displayed`, `multiline_blocks`, `line_fragments_merged`,
   `line_fragments_unmatched`;
 - `display_queue_depth`, `display_wait_ms`, `display_drops`;
 - `translation_in_flight`, `translation_queued`, `requests_cancelled`;
 - `last_skip_reason` (`paused`, `unchanged`, `ocr-busy`, `provisional`,
-  `duplicate`, `duplicate-output`, `short`, `truncated`, `phrase`, `filtered`,
-  `idle-lock`);
+  `duplicate`, `short`, `truncated`, `phrase`, `filtered`, `idle-lock`);
 - `idle_lock_enters`, `idle_lock_exits`, `idle_time_ms`, `idle_lock_active`,
   `cadence_transitions`, `fast_bursts`.
 
@@ -446,13 +421,11 @@ settings changes also reset the ladder.
   suppressed;
 - flicker `A → B(provisional) → A` suppression and repeats after a confirmed
   line;
-- output-level suppression of a finished translation that repeats the newest
-  visible translation, across a pending row, from cache, and after a placeholder;
-- rendered-line filtering: `A\nA` suppression and internal collapse, spacing
-  variants, mixed repeated/new blocks, distinct multi-line preservation,
-  streamed duplicate lines, and deduplicated pending source placeholders;
-- adjacent duplicate translated rows collapsing while dots placeholders keep
-  their reserved slots;
+- within-response collapse: `A\nA` suppression, spacing variants, mixed
+  repeated/new blocks, distinct multi-line preservation, streamed duplicate
+  lines, and deduplicated pending source placeholders;
+- completed rows with identical translations staying separate while dots
+  placeholders keep their reserved slots;
 - reserved placeholders and same-slot translation fills;
 - pending lines blocking eviction and preserving order;
 - out-of-order results and per-line cancellation;

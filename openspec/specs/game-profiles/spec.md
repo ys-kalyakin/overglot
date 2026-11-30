@@ -126,7 +126,7 @@ Selecting a profile SHALL apply its overrides through the running instance witho
 - **THEN** its name is visible in the tray and in the settings window
 
 ### Requirement: Launch-time profile activation
-The system SHALL provide `overglot launch --profile <name> -- <command...>`. It SHALL activate the profile, ensure capture is running, and then execute the command. It SHALL start the application detached when no instance is running. An unknown profile SHALL fail before the command is executed; an application startup failure SHALL warn and still execute the command.
+The system SHALL provide `overglot launch --profile <name> -- <command...>`. It SHALL activate the profile, ensure capture is running, and then execute the command. The wrapper SHALL wait for the application's replies to profile selection, resume, and capture requests, and SHALL treat capture as confirmed only when the reply reports capture started, restore started, or already active. It SHALL NOT execute the command when profile selection, resume, or capture fails or is not confirmed; those failures SHALL print an actionable error and exit non-zero. It SHALL start the application detached when no instance is running. An unknown profile SHALL fail before the command is executed; an application startup failure SHALL warn and still execute the command.
 
 #### Scenario: Running instance
 - **WHEN** `overglot launch --profile "Elden Ring" -- %command%` runs while an instance is active
@@ -139,6 +139,18 @@ The system SHALL provide `overglot launch --profile <name> -- <command...>`. It 
 #### Scenario: Unknown profile
 - **WHEN** the named profile does not exist
 - **THEN** the wrapper prints the available profiles, exits non-zero, and does not execute the game
+
+#### Scenario: Profile switch is rejected
+- **WHEN** the running instance rejects the profile switch
+- **THEN** the wrapper prints the error, exits non-zero, and does not execute the game
+
+#### Scenario: Capture cannot be confirmed
+- **WHEN** the profile switches but the capture request returns an error or no confirmation arrives
+- **THEN** the wrapper prints the capture error, exits non-zero, and does not execute the game
+
+#### Scenario: Resume cannot be applied
+- **WHEN** the running instance does not confirm that the pipeline resumed
+- **THEN** the wrapper prints the error, exits non-zero, and does not execute the game
 
 #### Scenario: Application startup failure
 - **WHEN** the application cannot be started

@@ -383,6 +383,10 @@ impl Runtime {
                 Err(error) => ControlReply::Error(error),
             },
             ControlCommand::Capture => ControlReply::Capture(self.request_capture()),
+            ControlCommand::Resume => {
+                self.resume();
+                ControlReply::Ok
+            }
             ControlCommand::PositionOverlay => match self.start_positioner() {
                 Ok(()) => ControlReply::Ok,
                 Err(error) => ControlReply::Error(error),
@@ -1007,6 +1011,24 @@ mod tests {
         runtime.shutdown();
 
         assert!(runtime.history.is_empty());
+    }
+
+    #[test]
+    fn a_failed_ocr_load_leaves_ocr_unavailable_and_reports_the_error() {
+        use overglot_core::OcrError;
+
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.on_ocr_loaded(Err(OcrError::ModelUnavailable(
+            "OCR model verification failed: checksum mismatch".into(),
+        )));
+
+        assert!(runtime.ocr.is_none());
+        assert!(runtime.ocr_failed);
+        assert!(!runtime.ocr_loading);
+        assert!(matches!(
+            &runtime.status,
+            TrayStatus::Error(message) if message.contains("checksum mismatch")
+        ));
     }
 
     #[test]

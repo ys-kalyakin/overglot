@@ -6,8 +6,13 @@ use std::{
     fs,
     io::BufReader,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::Mutex,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use overglot_core::TranslationError;
@@ -31,11 +36,18 @@ pub struct SidecarConfig {
     pub extra_args: Vec<String>,
 }
 
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct SidecarState {
     child: Child,
     stdin: ChildStdin,
-    reader: BufReader<ChildStdout>,
+    responses: Receiver<Result<EngineReply, ProtocolError>>,
     next_id: i32,
+}
+
+enum SidecarError {
+    Retryable(TranslationError),
+    Fatal(TranslationError),
 }
 
 impl Drop for SidecarState {
@@ -49,13 +61,22 @@ impl Drop for SidecarState {
 /// translate request starts the process and doubles as the readiness check.
 pub struct BergamotSidecar {
     config: SidecarConfig,
+    read_timeout: Duration,
     state: Mutex<Option<SidecarState>>,
 }
 
 impl BergamotSidecar {
     pub fn new(config: SidecarConfig) -> Self {
+        Self::new_with_read_timeout(config, DEFAULT_READ_TIMEOUT)
+    }
+
+    /// Overrides the per-frame read deadline. Production passes the configured
+    /// per-line timeout; tests use a short deadline to keep a stalled sidecar
+    /// check fast. [`DEFAULT_READ_TIMEOUT`] applies to other callers.
+    pub fn new_with_read_timeout(config: SidecarConfig, read_timeout: Duration) -> Self {
         Self {
             config,
+            read_timeout,
             state: Mutex::new(None),
         }
     }
@@ -72,12 +93,16 @@ impl BergamotSidecar {
         loop {
             match self.translate_once(source, target, text) {
                 Ok(text) => return Ok(text),
-                Err(error) if attempt == 0 => {
+                Err(SidecarError::Retryable(error)) if attempt == 0 => {
                     attempt += 1;
                     warn!(%error, "translateLocally failed once; restarting it");
                     self.restart();
                 }
-                Err(error) => return Err(error),
+                Err(SidecarError::Retryable(error)) => return Err(error),
+                Err(SidecarError::Fatal(error)) => {
+                    self.restart();
+                    return Err(error);
+                }
             }
         }
     }
@@ -87,28 +112,57 @@ impl BergamotSidecar {
         source: &str,
         target: &str,
         text: &str,
-    ) -> Result<String, TranslationError> {
+    ) -> Result<String, SidecarError> {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = match guard.as_mut() {
             Some(state) => state,
-            None => guard.insert(self.spawn()?),
+            None => guard.insert(self.spawn().map_err(SidecarError::Retryable)?),
         };
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
         let request = TranslateRequest::new(id, source, target, text);
         write_message(&mut state.stdin, &request).map_err(|_| {
-            TranslationError::Provider("translateLocally closed its stdin".to_owned())
+            SidecarError::Retryable(TranslationError::Provider(
+                "translateLocally closed its stdin".to_owned(),
+            ))
         })?;
+        let mut deadline = Instant::now() + self.read_timeout;
         loop {
-            let reply: EngineReply = read_message(&mut state.reader).map_err(map_protocol)?;
-            if reply.update == Some(true) {
-                continue;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.read_timeout_error());
             }
-            return reply.into_result(id).map_err(TranslationError::Provider);
+            match state.responses.recv_timeout(remaining) {
+                Ok(Ok(reply)) => {
+                    if reply.update == Some(true) {
+                        deadline = Instant::now() + self.read_timeout;
+                        continue;
+                    }
+                    return reply.into_result(id).map_err(|error| {
+                        SidecarError::Retryable(TranslationError::Provider(error))
+                    });
+                }
+                Ok(Err(error)) => {
+                    return Err(SidecarError::Retryable(map_protocol(error)));
+                }
+                Err(RecvTimeoutError::Timeout) => return Err(self.read_timeout_error()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(SidecarError::Retryable(TranslationError::Provider(
+                        "translateLocally closed its stdout".to_owned(),
+                    )));
+                }
+            }
         }
+    }
+
+    fn read_timeout_error(&self) -> SidecarError {
+        SidecarError::Fatal(TranslationError::Provider(format!(
+            "translateLocally did not finish a reply within {} ms",
+            self.read_timeout.as_millis()
+        )))
     }
 
     fn spawn(&self) -> Result<SidecarState, TranslationError> {
@@ -147,10 +201,36 @@ impl BergamotSidecar {
             .stdout
             .take()
             .ok_or_else(|| TranslationError::Provider("translateLocally has no stdout".into()))?;
+        let (responses_tx, responses) = mpsc::channel();
+        let reader = thread::Builder::new()
+            .name("overglot-bergamot-reader".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    match read_message(&mut reader) {
+                        Ok(reply) => {
+                            if responses_tx.send(Ok(reply)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = responses_tx.send(Err(error));
+                            break;
+                        }
+                    }
+                }
+            });
+        if let Err(error) = reader {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(TranslationError::Provider(format!(
+                "could not start the translateLocally reader: {error}"
+            )));
+        }
         Ok(SidecarState {
             child,
             stdin,
-            reader: BufReader::new(stdout),
+            responses,
             next_id: 1,
         })
     }

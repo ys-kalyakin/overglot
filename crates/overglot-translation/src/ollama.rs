@@ -191,18 +191,12 @@ impl OllamaClient {
         }
 
         let mut stream = response.bytes_stream();
-        let idle_timeout = self.timeout.min(Duration::from_secs(2));
         let mut buffer = String::new();
         let mut content = String::new();
-        let mut first = true;
         let mut done = false;
 
         loop {
-            let wait = if first {
-                self.timeout.min(Duration::from_secs(2))
-            } else {
-                idle_timeout
-            };
+            let wait = self.timeout;
             let next = tokio::time::timeout(wait, stream.next()).await;
             let chunk = match next {
                 Err(_) => return Err(TranslationError::Timeout),
@@ -217,7 +211,6 @@ impl OllamaClient {
                     done = true;
                     break;
                 }
-                first = false;
             }
             if done {
                 break;
@@ -225,7 +218,14 @@ impl OllamaClient {
         }
 
         if !buffer.trim().is_empty() && !done {
-            let _ = handle_ndjson_line(&buffer, &mut content, sink)?;
+            if handle_ndjson_line(&buffer, &mut content, sink)? {
+                done = true;
+            }
+        }
+        if !done {
+            return Err(TranslationError::Provider(
+                "the stream ended before its done marker".into(),
+            ));
         }
 
         let text = content.trim().to_owned();

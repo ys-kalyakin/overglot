@@ -12,6 +12,7 @@ use overglot_ocr::engine::PpOcrV6Config;
 use overglot_ocr::engine::PpOcrV6Engine;
 use overglot_ocr::lexicon;
 use overglot_ocr::lexicon_install::{LexiconInstaller, LexiconManifest, default_lexicon_root};
+use overglot_ocr::models::ModelManager;
 use overglot_settings::{ProviderPreset, resolve_credential};
 use overglot_translation::{
     client::{OpenAiClient, OpenAiClientConfig, OpenAiPreset},
@@ -30,9 +31,15 @@ use crate::ocr_service::{OcrEvent, OcrService};
 use crate::pipeline::state::{HistoryEvent, PipelineAction, PipelineEvent};
 use crate::translation_service::{TranslationEvent, TranslationService};
 
+fn verify_ocr_models(manager: &ModelManager) -> Result<(), OcrError> {
+    manager.verify().map_err(|error| {
+        OcrError::ModelUnavailable(format!("OCR model verification failed: {error}"))
+    })
+}
+
 impl Runtime {
     pub(super) fn load_ocr(&mut self) {
-        let Some(manager) = &self.manager else {
+        let Some(manager) = self.manager.clone() else {
             return;
         };
         let Some(paths) = manager.paths() else {
@@ -55,7 +62,8 @@ impl Runtime {
             .name("overglot-ocr-load".into())
             .spawn(move || {
                 ensure_lexicon();
-                let result = PpOcrV6Engine::new(&paths, engine_config)
+                let result = verify_ocr_models(&manager)
+                    .and_then(|()| PpOcrV6Engine::new(&paths, engine_config))
                     .map(|engine| OcrService::start(Box::new(engine)));
                 let _ = commands.send(RuntimeCommand::OcrLoaded(result));
             })
@@ -654,12 +662,15 @@ fn build_engine(
         EngineKind::Bergamot => {
             let root = default_bergamot_root();
             let models = BergamotModels::with_default_registry(root.clone());
-            let sidecar = BergamotSidecar::new(SidecarConfig {
-                binary: None,
-                data_root: root.clone(),
-                config_root: root.join("config"),
-                extra_args: Vec::new(),
-            });
+            let sidecar = BergamotSidecar::new_with_read_timeout(
+                SidecarConfig {
+                    binary: None,
+                    data_root: root.clone(),
+                    config_root: root.join("config"),
+                    extra_args: Vec::new(),
+                },
+                Duration::from_millis(config.translation.openai.timeout_ms),
+            );
             Ok(BuiltEngine {
                 engine: Arc::new(BergamotTranslator::new(models, sidecar)),
                 client: None,
@@ -727,10 +738,41 @@ mod tests {
     use overglot_ocr::lexicon_install::{LexiconInstaller, LexiconManifest};
     use std::time::Duration;
 
-    use super::ensure_lexicon_with;
+    use super::{ensure_lexicon_with, verify_ocr_models};
     use crate::runtime::test_support::{
         fake_history_reader, frame, test_mapping, test_runtime, test_runtime_with_overlay,
     };
+
+    #[test]
+    fn a_same_size_model_change_fails_load_verification() {
+        use overglot_core::OcrError;
+        use overglot_ocr::models::{ModelFile, ModelManager, ModelManifest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ModelManager::new(
+            dir.path(),
+            ModelManifest {
+                version: 1,
+                engine: "test-engine".into(),
+                files: vec![ModelFile {
+                    dest: "model.onnx".into(),
+                    url: "https://example.test/model.onnx".into(),
+                    sha256: "2f05d4b689d270cafb02285f35f44866f7dc8a2d368a3f9d1124373eeab31fb1"
+                        .into(),
+                    size: 3,
+                }],
+            },
+        );
+        std::fs::create_dir_all(manager.root()).unwrap();
+        let path = manager.root().join("model.onnx");
+        std::fs::write(&path, b"bad").unwrap();
+        verify_ocr_models(&manager).expect("the original model verifies");
+
+        std::fs::write(&path, b"bag").unwrap();
+        let error = verify_ocr_models(&manager).expect_err("a same-size change is corrupt");
+        assert!(matches!(error, OcrError::ModelUnavailable(_)));
+        assert!(error.to_string().contains("checksum mismatch"), "{error}");
+    }
 
     #[test]
     fn history_actions_fill_the_buffer_and_update_an_open_reader() {

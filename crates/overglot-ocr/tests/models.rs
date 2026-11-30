@@ -333,6 +333,32 @@ fn remove_frees_models_and_disables_ocr_until_reinstall() {
 }
 
 #[test]
+fn a_same_size_change_is_a_checksum_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let payloads = tiny_payloads();
+    let (manager, _) = manager(&dir, &payloads);
+    let good = FakeDownloader {
+        payloads,
+        ..Default::default()
+    };
+    manager.install(&good, true).unwrap();
+    let paths = manager.paths().unwrap();
+    let path = paths.det_dir.join("inference.onnx");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&path, &bytes).unwrap();
+
+    assert_eq!(manager.status(), ModelStatus::Ready);
+    assert!(manager.paths().is_some());
+    match manager.verify() {
+        Err(ModelError::ChecksumMismatch { file, .. }) => {
+            assert_eq!(file, "small_det/inference.onnx");
+        }
+        other => panic!("expected a checksum error, got {other:?}"),
+    }
+}
+
+#[test]
 fn repair_replaces_corrupt_models() {
     let dir = tempfile::tempdir().unwrap();
     let payloads = tiny_payloads();

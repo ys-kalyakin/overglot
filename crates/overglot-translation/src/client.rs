@@ -243,8 +243,15 @@ impl OpenAiClient {
             }
         }
 
-        if !buffer.trim().is_empty() && !done {
-            let _ = handle_sse_line(&buffer, &mut content, sink)?;
+        if !buffer.trim().is_empty() {
+            if handle_sse_line(&buffer, &mut content, sink)? {
+                done = true;
+            }
+        }
+        if !done {
+            return Err(TranslationError::Provider(
+                "the stream ended before its completion signal".into(),
+            ));
         }
 
         let text = content.trim().to_owned();
@@ -370,7 +377,17 @@ fn handle_sse_line(
         content.push_str(delta);
         sink.send(delta);
     }
-    Ok(false)
+    match value
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
+    {
+        Some("stop") => Ok(true),
+        Some(reason) => Err(TranslationError::Provider(format!(
+            "the provider stopped the stream with finish_reason `{reason}`"
+        ))),
+        None => Ok(false),
+    }
 }
 
 async fn sleep_backoff(base: Duration, attempt: u32) {

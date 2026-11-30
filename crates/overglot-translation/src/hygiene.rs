@@ -15,22 +15,7 @@ pub fn clean_output(raw: &str) -> Result<String, TranslationError> {
         }
     }
 
-    let paragraph = text.split("\n\n").next().unwrap_or("").trim();
-    let mut lines: Vec<&str> = paragraph.lines().collect();
-    while let Some(last) = lines.last() {
-        let lower = last.trim().to_ascii_lowercase();
-        if lower.starts_with("note:")
-            || lower.starts_with("explanation:")
-            || lower.starts_with("this means")
-            || lower.starts_with("here is")
-            || lower.starts_with("i hope")
-        {
-            lines.pop();
-        } else {
-            break;
-        }
-    }
-    let mut text = lines.join("\n").trim().to_owned();
+    let mut text = text.split("\n\n").next().unwrap_or("").trim().to_owned();
     text = strip_quotes(&text);
     text = text.trim().to_owned();
     if text.is_empty() {
@@ -349,6 +334,28 @@ mod tests {
         assert_eq!(
             clean_output("&lt;subtitle&gt;Привет.&lt;/subtitle&gt;").unwrap(),
             "Привет."
+        );
+    }
+
+    #[test]
+    fn a_note_like_subtitle_line_is_preserved() {
+        assert_eq!(
+            clean_output("Note: the door is locked").unwrap(),
+            "Note: the door is locked"
+        );
+    }
+
+    #[test]
+    fn a_multi_line_dialogue_keeps_its_last_note_like_line() {
+        let raw = "Я проверю дверь.\nNote: the door is locked";
+        assert_eq!(clean_output(raw).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_blank_line_separated_explanation_is_still_stripped() {
+        assert_eq!(
+            clean_output("Дверь заперта.\n\nNote: the door is locked").unwrap(),
+            "Дверь заперта."
         );
     }
 

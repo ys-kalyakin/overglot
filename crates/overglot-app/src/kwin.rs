@@ -11,7 +11,11 @@ use std::{
     fs,
     path::PathBuf,
     process,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     time::{Duration, Instant},
 };
 
@@ -62,7 +66,10 @@ pub struct ExclusionReport {
 #[derive(Debug)]
 enum BridgeEvent {
     Ready,
-    Report(ExclusionReport),
+    Report {
+        sequence: u64,
+        report: ExclusionReport,
+    },
     Unsupported(String),
 }
 
@@ -82,6 +89,7 @@ pub enum KwinError {
 
 struct ExclusionService {
     events: Sender<BridgeEvent>,
+    sequence: Arc<AtomicU64>,
 }
 
 #[interface(name = "org.overglot.CaptureExclusion")]
@@ -91,14 +99,18 @@ impl ExclusionService {
     }
 
     fn report(&self, pid: i32, excluded: bool, x: i32, y: i32, width: i32, height: i32) {
-        let _ = self.events.send(BridgeEvent::Report(ExclusionReport {
-            pid,
-            excluded,
-            x,
-            y,
-            width,
-            height,
-        }));
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.events.send(BridgeEvent::Report {
+            sequence,
+            report: ExclusionReport {
+                pid,
+                excluded,
+                x,
+                y,
+                width,
+                height,
+            },
+        });
     }
 
     fn unsupported(&self, reason: String) {
@@ -113,7 +125,7 @@ pub struct KwinCaptureExclusion {
     connection: Option<Connection>,
     runtime: Option<tokio::runtime::Runtime>,
     events: Receiver<BridgeEvent>,
-    reports: u64,
+    reports: Arc<AtomicU64>,
     state: CaptureExclusionState,
 }
 
@@ -178,7 +190,11 @@ impl KwinCaptureExclusion {
         }
 
         let (events_tx, events_rx) = mpsc::channel();
-        let service = ExclusionService { events: events_tx };
+        let report_sequence = Arc::new(AtomicU64::new(0));
+        let service = ExclusionService {
+            events: events_tx,
+            sequence: Arc::clone(&report_sequence),
+        };
         connection
             .object_server()
             .at("/", service)
@@ -206,7 +222,7 @@ impl KwinCaptureExclusion {
                     let _ = fs::remove_file(&script_path);
                     return Err(KwinError::Unavailable(reason));
                 }
-                Ok(BridgeEvent::Report(_)) => reports += 1,
+                Ok(BridgeEvent::Report { .. }) => reports += 1,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     unload(&connection, &plugin_name);
                     let _ = fs::remove_file(&script_path);
@@ -234,7 +250,7 @@ impl KwinCaptureExclusion {
             connection: Some(connection),
             runtime: Some(runtime),
             events: events_rx,
-            reports,
+            reports: report_sequence,
             state: CaptureExclusionState::Ready,
         })
     }
@@ -244,7 +260,7 @@ impl KwinCaptureExclusion {
     }
 
     pub fn report_count(&self) -> u64 {
-        self.reports
+        self.reports.load(Ordering::Relaxed)
     }
 
     /// Waits for a new report after `mark` whose window is excluded. KWin
@@ -252,14 +268,13 @@ impl KwinCaptureExclusion {
     /// before creating a surface and waits for the next report.
     /// Drains already-arrived reports without blocking. Returns `None` when
     /// KWin has not confirmed a matching report yet.
-    pub fn try_exclusion_since(
-        &mut self,
-        _mark: u64,
-    ) -> Result<Option<ExclusionReport>, KwinError> {
+    pub fn try_exclusion_since(&mut self, mark: u64) -> Result<Option<ExclusionReport>, KwinError> {
         loop {
             match self.events.try_recv() {
-                Ok(BridgeEvent::Report(report)) => {
-                    self.reports = self.reports.saturating_add(1);
+                Ok(BridgeEvent::Report { sequence, report }) => {
+                    if sequence <= mark {
+                        continue;
+                    }
                     tracing::debug!(
                         pid = report.pid,
                         excluded = report.excluded,
@@ -294,13 +309,6 @@ impl KwinCaptureExclusion {
     pub fn wait_for_exclusion_since(&mut self, mark: u64) -> Result<ExclusionReport, KwinError> {
         let deadline = Instant::now() + REPORT_TIMEOUT;
         loop {
-            if self.reports > mark
-                && let Some(report) = self.next_report()
-                && report.excluded
-                && report.pid == process::id() as i32
-            {
-                return Ok(report);
-            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.state = CaptureExclusionState::Failed(
@@ -309,8 +317,10 @@ impl KwinCaptureExclusion {
                 return Err(KwinError::Timeout);
             }
             match self.events.recv_timeout(remaining) {
-                Ok(BridgeEvent::Report(report)) => {
-                    self.reports = self.reports.saturating_add(1);
+                Ok(BridgeEvent::Report { sequence, report }) => {
+                    if sequence <= mark {
+                        continue;
+                    }
                     tracing::debug!(
                         pid = report.pid,
                         excluded = report.excluded,
@@ -344,17 +354,6 @@ impl KwinCaptureExclusion {
                     ));
                 }
             }
-        }
-    }
-
-    fn next_report(&mut self) -> Option<ExclusionReport> {
-        match self.events.try_recv() {
-            Ok(BridgeEvent::Report(report)) => {
-                self.reports = self.reports.saturating_add(1);
-                Some(report)
-            }
-            Ok(BridgeEvent::Ready) | Ok(BridgeEvent::Unsupported(_)) => None,
-            Err(_) => None,
         }
     }
 
@@ -514,6 +513,57 @@ mod tests {
     fn service_name_is_valid_and_process_unique() {
         assert_eq!(service_name(1234), "org.overglot.CaptureExclusion.p1234");
         assert_ne!(service_name(1), service_name(2));
+    }
+
+    #[test]
+    fn stale_report_does_not_satisfy_a_new_mark() {
+        let report = ExclusionReport {
+            pid: process::id() as i32,
+            excluded: true,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 20,
+        };
+        let (sender, events) = mpsc::channel();
+        sender
+            .send(BridgeEvent::Report {
+                sequence: 1,
+                report: report.clone(),
+            })
+            .unwrap();
+        let reports = Arc::new(AtomicU64::new(1));
+        let mut bridge = KwinCaptureExclusion {
+            plugin_name: String::new(),
+            script_path: PathBuf::new(),
+            connection: None,
+            runtime: None,
+            events,
+            reports: Arc::clone(&reports),
+            state: CaptureExclusionState::Ready,
+        };
+        let mark = bridge.report_count();
+
+        assert_eq!(
+            bridge
+                .try_exclusion_since(mark)
+                .expect("stale report is drained"),
+            None
+        );
+
+        reports.store(2, Ordering::Relaxed);
+        sender
+            .send(BridgeEvent::Report {
+                sequence: 2,
+                report: report.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            bridge
+                .try_exclusion_since(mark)
+                .expect("new report is accepted"),
+            Some(report)
+        );
     }
 
     #[test]

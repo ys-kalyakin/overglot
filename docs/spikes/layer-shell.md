@@ -88,7 +88,7 @@ surface.
 - Keyboard interactivity was `none`; the strip never took keyboard focus.
 - The surface was sized to the strip, not the full output.
 - Only scale 1 and a single output were tested here. Fractional-scale and
-  multi-output placement remain for task 6.5.
+  multi-output placement remain open.
 - The spike uses software `wl_shm` buffers. The production overlay will use
   `cosmic-text` + `tiny-skia` into the same kind of buffer.
 - `Layer::Overlay` works above a fullscreen `xdg_toplevel` on KWin 6.8.3.

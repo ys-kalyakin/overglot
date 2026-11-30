@@ -1,7 +1,12 @@
 //! A fake `translateLocally -p` for protocol, sidecar, and translator tests.
 //! It speaks Firefox native messaging and never touches a model or the network.
 
-use std::io::BufReader;
+use std::{
+    fs,
+    io::{BufReader, Write},
+    path::PathBuf,
+    time::Duration,
+};
 
 use overglot_bergamot::{read_message, write_message};
 use serde_json::{Value, json};
@@ -9,12 +14,14 @@ use serde_json::{Value, json};
 struct Args {
     crash_after: Option<usize>,
     fail_pair: Option<String>,
+    partial_frame_once: Option<PathBuf>,
 }
 
 fn parse_args() -> Args {
     let mut args = Args {
         crash_after: None,
         fail_pair: None,
+        partial_frame_once: None,
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
@@ -23,6 +30,9 @@ fn parse_args() -> Args {
                 args.crash_after = arguments.next().and_then(|value| value.parse().ok());
             }
             "--fail-pair" => args.fail_pair = arguments.next(),
+            "--partial-frame-once" => {
+                args.partial_frame_once = arguments.next().map(PathBuf::from);
+            }
             "--version" => {
                 let _ = arguments.next();
             }
@@ -52,6 +62,18 @@ fn main() {
         let target = data.get("trg").and_then(Value::as_str).unwrap_or("");
         let text = data.get("text").and_then(Value::as_str).unwrap_or("");
         let pair = format!("{source}-{target}");
+        if let Some(marker) = &args.partial_frame_once
+            && !marker.exists()
+        {
+            let _ = fs::write(marker, b"stalled");
+            out.write_all(&1024u32.to_le_bytes()).unwrap();
+            out.write_all(br#"{"id":7,"success":true,"data":{"target":{"text":"partial"#)
+                .unwrap();
+            out.flush().unwrap();
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
         if args.crash_after.is_some_and(|limit| served >= limit) {
             std::process::exit(1);
         }

@@ -23,10 +23,14 @@ fn strips_explanations_but_preserves_intentional_lines() {
         "Привет"
     );
     assert_eq!(
-        clean_output("Привет\nExplanation: a common greeting").unwrap(),
+        clean_output("Привет\n\nExplanation: a common greeting").unwrap(),
         "Привет"
     );
     assert_eq!(clean_output("Привет\nМир").unwrap(), "Привет\nМир");
+    assert_eq!(
+        clean_output("Привет\nExplanation: a common greeting").unwrap(),
+        "Привет\nExplanation: a common greeting"
+    );
 }
 
 #[test]

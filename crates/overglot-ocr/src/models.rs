@@ -143,6 +143,7 @@ impl ModelManifest {
 }
 
 /// Installs, verifies, and removes the OCR model files.
+#[derive(Clone)]
 pub struct ModelManager {
     root: PathBuf,
     manifest: ModelManifest,

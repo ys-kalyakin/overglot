@@ -136,7 +136,7 @@ this hardware, the model is pure Rust with no native runtime, and the blank
 frame behaves correctly. The ONNX Runtime fallback (`oar-ocr`) is not required
 by this spike.
 
-Follow-ups for task 4.5:
+Follow-ups:
 
 - Test a 2x upscale on Japanese crops to fix the small-tsu error.
 - Repeat with more real game frames before treating the 0.970 similarity as
