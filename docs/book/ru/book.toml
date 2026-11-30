@@ -1,0 +1,13 @@
+[book]
+title = "Overglot"
+authors = ["Overglot contributors"]
+language = "ru"
+src = "src"
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+site-url = "/overglot/ru/"
+git-repository-url = "https://github.com/ys-kalyakin/overglot"
+edit-url-template = "https://github.com/ys-kalyakin/overglot/edit/main/docs/book/ru/{path}"
+additional-js = ["lang-switch.js"]

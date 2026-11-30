@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Overglot — documentation</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1220;
+      --card: #131e31;
+      --border: #263754;
+      --fg: #e6edf7;
+      --muted: #9fb0c8;
+      --accent: #5aa9e6;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 2rem;
+      background: radial-gradient(circle at 50% 0%, #16294a 0%, var(--bg) 60%);
+      color: var(--fg);
+      font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    main { width: min(40rem, 100%); text-align: center; }
+    h1 { margin: 0 0 .5rem; font-size: clamp(2rem, 6vw, 3rem); letter-spacing: -.02em; }
+    p { margin: 0 0 2rem; color: var(--muted); }
+    .languages { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); }
+    a.language {
+      display: block;
+      padding: 1.5rem;
+      border: 1px solid var(--border);
+      border-radius: .75rem;
+      background: var(--card);
+      color: var(--fg);
+      text-decoration: none;
+      transition: border-color .15s, transform .15s;
+    }
+    a.language:hover, a.language:focus-visible { border-color: var(--accent); transform: translateY(-2px); }
+    a.language strong { display: block; font-size: 1.25rem; margin-bottom: .25rem; }
+    a.language span { color: var(--muted); font-size: .9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Overglot</h1>
+    <p>Documentation · Документация</p>
+    <div class="languages">
+      <a class="language" href="en/"><strong>English</strong><span>Read the guide</span></a>
+      <a class="language" href="ru/"><strong>Русский</strong><span>Открыть руководство</span></a>
+    </div>
+  </main>
+  <script>
+    (function () {
+      var lang;
+      try { lang = localStorage.getItem('overglot-docs-lang'); } catch (error) {}
+      if (lang !== 'en' && lang !== 'ru') {
+        var browser = ((navigator.languages && navigator.languages[0]) || navigator.language || '').toLowerCase();
+        lang = browser.indexOf('ru') === 0 ? 'ru' : 'en';
+      }
+      location.replace(lang + '/' + location.hash);
+    })();
+  </script>
+</body>
+</html>

@@ -101,7 +101,7 @@ measurement with the same preset, no context, and `stream: true` produced:
 
 The first streamed text arrived roughly 0.2–0.3 s before the full translation,
 so streaming is used to reduce perceived latency while the final text remains
-authoritative. See `docs/performance.md` for the full table and the
+authoritative. See `docs/book/en/src/performance.md` for the full table and the
 `real_openai_stream` test.
 
 ## Reproduce

@@ -5,3 +5,8 @@
 .vscode/
 # Downloaded upstream dictionary archive; fetch with scripts/fetch-lexicon.sh.
 /crates/overglot-ocr/data/hunspell-en_US.zip
+
+# Generated documentation site (scripts/build-docs.sh)
+/docs/book/site/
+/docs/book/en/book/
+/docs/book/ru/book/

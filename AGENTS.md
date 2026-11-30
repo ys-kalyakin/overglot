@@ -25,6 +25,22 @@ Use `rg`/`grep` for plain text: docs, configs, string literals, and generated
 output. Use `cargo check` / `cargo test` for final verification, not as the
 first way to locate a symbol.
 
+## Documentation
+
+User-facing documentation is part of the behavior change, not follow-up work.
+Update both language editions in the same change whenever you touch CLI
+commands, UI labels, settings, config keys or defaults, capture/OCR/translation
+behavior, privacy, performance numbers, or limitations:
+
+- `README.md` and `README.ru.md` — landing pages.
+- `docs/book/en/src/` and `docs/book/ru/src/` — the bilingual guide (16 pages,
+  same order in both `SUMMARY.md` files).
+- Russian UI labels must match `crates/overglot-i18n/src/catalog.rs`.
+
+Before finishing, run `scripts/check-docs-parity.sh` and
+`scripts/build-docs.sh` (mdBook 0.5.4). Keep `docs/*.md` for internal notes
+only; user-facing docs live in the book.
+
 ## Verification
 
 Run `cargo check --workspace` and `cargo test --workspace` after Rust changes.

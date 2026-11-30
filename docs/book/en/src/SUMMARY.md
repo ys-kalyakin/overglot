@@ -1,0 +1,18 @@
+# Summary
+
+- [Overglot](index.md)
+- [Installation](installation.md)
+- [First run](first-run.md)
+- [Using Overglot](usage.md)
+- [Profiles](profiles.md)
+- [Overlay](overlay.md)
+- [Translation history](history.md)
+- [Region picker](region-picker.md)
+- [Settings](settings.md)
+- [Configuration](configuration.md)
+- [Translation](translation.md)
+- [OCR](ocr.md)
+- [Capture](capture.md)
+- [Privacy](privacy.md)
+- [Performance](performance.md)
+- [Troubleshooting](troubleshooting.md)

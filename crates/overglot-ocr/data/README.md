@@ -27,7 +27,8 @@ The runtime checker expands affix rules on demand, so the effective
 vocabulary is the full set of Hunspell wordforms rather than the raw entry
 count. Proper first names (`Toni`, `Salvatore`, …) are covered by the
 filter's title-case-name allowance. See `crates/overglot-ocr/src/lexicon.rs`
-for the verdict logic and `docs/ocr.md` for the documented filtering
+for the verdict logic and
+[the OCR guide](../../../docs/book/en/src/ocr.md) for the documented filtering
 behavior.
 
 ## Fetching for tests

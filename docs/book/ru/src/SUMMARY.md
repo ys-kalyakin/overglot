@@ -1,0 +1,18 @@
+# Содержание
+
+- [Overglot](index.md)
+- [Установка](installation.md)
+- [Первый запуск](first-run.md)
+- [Использование](usage.md)
+- [Профили](profiles.md)
+- [Оверлей](overlay.md)
+- [История перевода](history.md)
+- [Выбор области](region-picker.md)
+- [Настройки](settings.md)
+- [Конфигурация](configuration.md)
+- [Перевод](translation.md)
+- [OCR](ocr.md)
+- [Захват](capture.md)
+- [Конфиденциальность](privacy.md)
+- [Производительность](performance.md)
+- [Устранение неполадок](troubleshooting.md)

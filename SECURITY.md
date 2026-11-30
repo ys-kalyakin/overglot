@@ -9,4 +9,5 @@ Please report security issues privately through GitHub Security Advisories:
 Do not open a public issue for a vulnerability. Include the affected version,
 reproduction steps, and the impact. Only the latest release is supported.
 
-The data-flow and threat-model review is in [docs/security.md](docs/security.md).
+The data-flow and threat-model review is in
+[docs/book/en/src/privacy.md](docs/book/en/src/privacy.md).

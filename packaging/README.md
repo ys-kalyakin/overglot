@@ -48,8 +48,9 @@ magick -background none packaging/icons/hicolor/scalable/apps/overglot.svg \
     -resize 256x256 crates/overglot-app/assets/overglot.png
 ```
 
-Runtime dependencies are documented in [../docs/capture.md](../docs/capture.md)
-and summarized here:
+Runtime dependencies are documented in
+[../docs/book/en/src/capture.md](../docs/book/en/src/capture.md) and summarized
+here:
 
 - PipeWire and `xdg-desktop-portal` with the KDE ScreenCast backend.
 - GStreamer (`gst-launch-1.0`, `pipewiresrc`, `videorate`, `videoconvert`,
