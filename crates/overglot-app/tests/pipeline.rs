@@ -3376,6 +3376,265 @@ fn a_fallback_served_line_does_not_reorder_the_chain() {
 }
 
 #[test]
+fn in_place_skips_blocks_removed_by_custom_filters() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        filter_patterns: vec![r"\bLC\s?\d{4}\b".into()],
+        ..config()
+    });
+    h.frame(0);
+    let outcome = OcrOutcome::from_text("LC5241\nGET IN THE CAR", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("LC5241", 0.9, PixelRect::new(10, 10, 80, 30).unwrap()).unwrap(),
+            OcrBlock::new(
+                "GET IN THE CAR",
+                0.9,
+                PixelRect::new(10, 100, 180, 30).unwrap(),
+            )
+            .unwrap(),
+        ]);
+    let actions = h.ocr(Ok(outcome));
+    assert_eq!(h.tags.len(), 1, "the filtered plate must not be translated");
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::Translate { request, .. }
+                if request.source_text() == "GET IN THE CAR"
+        )),
+        "only the dialogue block is sent to the translator"
+    );
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.filter_fragments_removed, 1);
+    assert_eq!(diagnostics.filtered_text_ignored, 1);
+    assert_eq!(diagnostics.last_skip_reason, Some("filtered"));
+}
+
+#[test]
+fn in_place_skips_implausible_blocks() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame(0);
+    let outcome = OcrOutcome::from_text("LC5241\n01:03\nGET IN THE CAR", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("LC5241", 0.9, PixelRect::new(10, 10, 80, 30).unwrap()).unwrap(),
+            OcrBlock::new("01:03", 0.9, PixelRect::new(10, 300, 80, 30).unwrap()).unwrap(),
+            OcrBlock::new(
+                "GET IN THE CAR",
+                0.9,
+                PixelRect::new(10, 100, 180, 30).unwrap(),
+            )
+            .unwrap(),
+        ]);
+    let actions = h.ocr(Ok(outcome));
+    assert_eq!(
+        h.tags.len(),
+        1,
+        "plates and HUD counters must not be translated"
+    );
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::Translate { request, .. }
+                if request.source_text() == "GET IN THE CAR"
+        )),
+        "dialogue still reaches the translator"
+    );
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.non_dialogue_ignored, 2);
+    assert_eq!(diagnostics.last_skip_reason, Some("not-dialogue"));
+}
+
+#[test]
+fn in_place_filters_fragments_inside_a_dialogue_block() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        filter_patterns: vec![r"\bLC\s?\d{4}\b".into()],
+        ..config()
+    });
+    h.frame(0);
+    let outcome = OcrOutcome::from_text("GET IN THE CAR LC 5241", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new(
+                "GET IN THE CAR LC 5241",
+                0.9,
+                PixelRect::new(10, 100, 180, 30).unwrap(),
+            )
+            .unwrap(),
+        ]);
+    let actions = h.ocr(Ok(outcome));
+    assert_eq!(h.tags.len(), 1);
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::Translate { request, .. }
+                if request.source_text() == "GET IN THE CAR"
+        )),
+        "the configured fragment is removed before translation"
+    );
+    assert_eq!(h.pipeline.diagnostics().filter_fragments_removed, 1);
+    assert_eq!(h.pipeline.diagnostics().filtered_text_ignored, 0);
+}
+
+#[test]
+fn in_place_keeps_short_labels_below_the_panel_minimum() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        min_text_chars: 15,
+        ..config()
+    });
+    h.frame(0);
+    let outcome = OcrOutcome::from_text("MAP", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("MAP", 0.9, PixelRect::new(10, 10, 80, 30).unwrap()).unwrap(),
+        ]);
+    h.ocr(Ok(outcome));
+    assert_eq!(
+        h.tags.len(),
+        1,
+        "in-place mode translates labels shorter than the panel minimum"
+    );
+}
+
+#[test]
+fn in_place_repeated_rejected_frames_keep_the_first_hide_deadline() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        filter_patterns: vec![r"\bLC\s?\d{4}\b".into()],
+        ..config()
+    });
+    h.frame(0);
+    let rect = PixelRect::new(10, 100, 180, 30).unwrap();
+    let dialogue = OcrOutcome::from_text("GET IN THE CAR", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("GET IN THE CAR", 0.9, rect).unwrap()]);
+    h.ocr(Ok(dialogue));
+    let actions = h.translation_ok(h.tags[0], "Садись в машину");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, PipelineAction::ShowInPlace(_))),
+        "the dialogue card is shown first"
+    );
+
+    let garbage = || {
+        OcrOutcome::from_text("LC5241", 0.9, Language::En)
+            .unwrap()
+            .with_blocks(vec![OcrBlock::new("LC5241", 0.9, rect).unwrap()])
+    };
+    h.ocr(Ok(garbage()));
+    h.tick(400);
+    h.ocr(Ok(garbage()));
+    let actions = h.tick(100);
+    assert!(
+        has_hide(&actions),
+        "repeated rejected frames must not extend the no-text grace period"
+    );
+}
+
+#[test]
+fn in_place_removes_a_visible_block_that_becomes_rejected() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        filter_patterns: vec![r"\bLC\s?\d{4}\b".into()],
+        ..config()
+    });
+    h.frame(0);
+    let first_rect = PixelRect::new(10, 100, 180, 30).unwrap();
+    let first = OcrOutcome::from_text("GET IN THE CAR", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("GET IN THE CAR", 0.9, first_rect).unwrap(),
+        ]);
+    h.ocr(Ok(first));
+    h.translation_ok(h.tags[0], "Садись в машину");
+
+    let next = OcrOutcome::from_text("LC5241\nWHERE TO", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("LC5241", 0.9, first_rect).unwrap(),
+            OcrBlock::new("WHERE TO", 0.9, PixelRect::new(10, 300, 180, 30).unwrap()).unwrap(),
+        ]);
+    let actions = h.ocr(Ok(next));
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::Translate { request, .. }
+                if request.source_text() == "WHERE TO"
+        )),
+        "the accepted block is still translated"
+    );
+
+    let actions = h.translation_ok(h.last_tag(), "Куда");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("the accepted block is shown");
+    assert_eq!(content.len(), 1);
+    assert_eq!(content.blocks()[0].text(), "Куда");
+    assert!(
+        content
+            .blocks()
+            .iter()
+            .all(|block| block.text() != "Садись в машину"),
+        "the rejected block is gone from the visible content"
+    );
+}
+
+#[test]
+fn in_place_ignores_a_late_result_for_a_rejected_pending_block() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        filter_patterns: vec![r"\bLC\s?\d{4}\b".into()],
+        ..config()
+    });
+    h.frame(0);
+    let rect = PixelRect::new(10, 100, 180, 30).unwrap();
+    let dialogue = OcrOutcome::from_text("GET IN THE CAR", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("GET IN THE CAR", 0.9, rect).unwrap()]);
+    h.ocr(Ok(dialogue));
+    let tag = h.tags[0];
+
+    let garbage = OcrOutcome::from_text("LC5241", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("LC5241", 0.9, rect).unwrap()]);
+    let actions = h.ocr(Ok(garbage));
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::CancelTranslation { seq, .. } if *seq == tag.seq
+        )),
+        "the pending request of the rejected block is canceled"
+    );
+
+    let actions = h.translation_ok(tag, "Садись в машину");
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PipelineAction::ShowInPlace(_))),
+        "a late result for a rejected block is not rendered"
+    );
+    assert_eq!(h.pipeline.diagnostics().late_results, 1);
+}
+
+#[test]
 fn in_place_mode_shows_ready_blocks_without_history() {
     let mut h = Harness::with_config(PipelineConfig {
         overlay_mode: OverlayMode::InPlace,

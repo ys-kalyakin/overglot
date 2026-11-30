@@ -113,7 +113,8 @@ directory is not writable, fix the path in [Configuration](configuration.md).
 - Raise the region slightly if the text sits above it.
 - Lower **Confidence** only after checking the region.
 - **Minimum characters** may be too high for short lines; the default is 2, while
-  `pipeline.min_text_chars` default 15 also filters before translation.
+  `pipeline.min_text_chars` default 15 also filters panel lines before
+  translation. In-place mode ignores `min_text_chars`.
 - If the English dictionary is absent, the lexical filter fails open; this should
   not block valid text.
 
@@ -125,6 +126,9 @@ directory is not writable, fix the path in [Configuration](configuration.md).
 - Check the English dictionary: `$XDG_DATA_HOME/overglot/lexicon/`.
 - Add a custom OCR regex for a repeated game-specific label. Test it on real
   frames; an overly broad pattern can remove part of a line.
+- In-place mode drops plate-like and counter-like blocks and applies custom
+  filters per block. A valid short label still passes; `min_text_chars` does not
+  apply there.
 - Run with `RUST_LOG=debug` to see rejected blocks and their signals.
 
 ### Japanese text is not rendered

@@ -79,8 +79,9 @@ plausible subtitle content:
   are preserved. NFKC normalization applies, so `……` becomes `......`.
 
 The filter is tuned to keep short interjections, names, numbers, mixed-script
-names, and valid dialogue. It does not reject plausible-looking HUD or menu text;
-that needs a semantic or geometry filter and is not implemented.
+names, and valid dialogue. It does not reject plausible-looking HUD or menu text.
+Panel mode leaves those labels to custom filters. In-place mode adds a per-block
+dialogue-plausibility gate before translation, described below.
 
 ### English lexical check
 
@@ -107,12 +108,19 @@ when `RUST_LOG=debug` is set.
 
 Advanced → **OCR** accepts custom regular expressions, one per line:
 
-- they apply to the active profile;
+- they apply to the active profile in both panel and in-place modes;
 - up to 64 patterns of 512 characters each;
 - matching fragments are removed before the minimum-length check, the other
   heuristics, and translation;
 - matching is case-sensitive unless the pattern uses `(?i)`;
 - an invalid expression is reported and ignored.
+
+Both modes apply the filters to each recognized text block. In-place mode also
+rejects a block that looks like a HUD counter, minimap label, or license plate
+(`LC5241`, `01:03`) before queueing it for translation. A block emptied by a
+filter or rejected as non-dialogue produces no card, and a card already shown
+for it is removed. Short labels such as `MAP` still pass. The panel-only
+`pipeline.min_text_chars` limit is not applied in in-place mode.
 
 Use custom filters for a specific game's HUD, timer, or overlay text that
 survives the built-in rules. Test on real frames before relying on a pattern.
@@ -156,10 +164,11 @@ The Advanced page shows OCR counters:
 
 - `transient_lines_dropped` — lines that disappeared before settling;
 - `duplicate_lines_suppressed` — repeated detections collapsed in one pass;
-- `short_text_ignored` — lines below `min_chars` or `min_text_chars`;
+- `short_text_ignored` — panel-mode lines below `min_chars` or `min_text_chars`;
 - `truncated_variants_suppressed` — partial variants replaced by a fuller line;
 - `filter_fragments_removed` — fragments removed by custom regexes;
-- `filtered_text_ignored` — lines rejected by the built-in filters;
+- `filtered_text_ignored` — blocks emptied by custom regexes;
+- `non_dialogue_ignored` — in-place blocks rejected as HUD or plates;
 - `display_drops` — lines dropped by the bounded display queue.
 
 These counters are for tuning, not for normal play. A high

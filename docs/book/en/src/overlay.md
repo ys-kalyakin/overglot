@@ -103,6 +103,11 @@ outside a card.
   disappears without moving the current card.
 - Dense menu grids are ignored and hide the current card. Cards resume when
   dialogue returns.
+- Custom OCR filters and the dialogue-plausibility gate apply to each recognized
+  block. Filtered or implausible blocks such as plates and counters produce no
+  card, and a card already shown for them is removed.
+- `pipeline.min_text_chars` is not applied, so short labels such as `MAP` can
+  still be translated.
 - Closely stacked source lines are grouped into one translation and one card.
 
 In-place mode has no history, pending slots, placement, gap, or manual

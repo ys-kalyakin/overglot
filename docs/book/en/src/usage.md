@@ -22,7 +22,8 @@ input, so the game keeps focus.
 - Duplicate and near-duplicate OCR detections are collapsed. A late translation
   fills its reserved slot instead of being dropped.
 - Short or implausible text and HUD-like fragments are filtered before
-  translation.
+  translation. In-place mode applies custom filters and the dialogue-plausibility
+  gate to each recognized block and ignores the panel-only minimum length.
 
 The number of previous lines and the number of lines per entry are controlled
 by **History slots** and **Lines per entry** on the Overlay page. A value of

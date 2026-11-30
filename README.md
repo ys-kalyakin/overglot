@@ -21,11 +21,12 @@ Russian) · **Releases:** <https://github.com/ys-kalyakin/overglot/releases> ·
   still replying; the final translation replaces it.
 - **Panel and in-place modes.** Use a fixed-width dialogue panel below, above,
   over, or manually placed in the game, or cover the source subtitle cards in
-  place.
+  place while filtered HUD blocks are skipped.
 - **Per-game profiles.** Each profile has its own region, language pair, game
   notes, translation style, and overlay placement.
 - **Dialogue-aware filtering.** Duplicate OCR boxes, transient lines, HUD noise,
-  and implausible English strings are suppressed before translation.
+  and implausible English strings are suppressed before translation in both
+  overlay modes.
 - **History reader.** Review the last 200 translated lines without leaving the
   game.
 - **English and Russian interface.**

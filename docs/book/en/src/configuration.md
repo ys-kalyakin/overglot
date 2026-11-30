@@ -240,7 +240,7 @@ but Japanese wall time drops by roughly 20%. See [OCR](ocr.md).
 | `growth_settle_ms` | `1000` | `0..=10000` | Extra wait when a line grows |
 | `similarity` | `0.85` | `0..=1` | Frame-similarity threshold |
 | `linger_ms` | `2500` | `0..=60000` | How long a previous line stays |
-| `min_text_chars` | `15` | `0..=100` | Minimum source length; 0 disables |
+| `min_text_chars` | `15` | `0..=100` | Minimum panel source length; 0 disables; in-place mode ignores it |
 | `filter_patterns` | `[]` | up to 64 × 512 chars | Custom OCR regexes |
 
 Static-content idle ladder:
@@ -257,9 +257,10 @@ Static-content idle ladder:
 | `idle_burst_samples` | `8` | `1..=64` | Fast samples after idle ends |
 
 `filter_patterns` is profile-owned; the global list is the default for new
-profiles. Patterns are regular expressions applied to OCR lines before
-translation. Matching fragments are removed. Use `(?i)` for case-insensitive
-matching. Invalid regexes are reported and ignored.
+profiles. Patterns are regular expressions applied to OCR lines and in-place
+blocks before translation. Matching fragments are removed, and a block emptied
+by a filter is not translated. Use `(?i)` for case-insensitive matching. Invalid
+regexes are reported and ignored.
 
 ## `[dialogue]`
 

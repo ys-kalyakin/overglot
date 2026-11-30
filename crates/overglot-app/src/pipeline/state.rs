@@ -1219,12 +1219,29 @@ impl Pipeline {
             self.defer_in_place_hide(now_ms, actions);
             return;
         }
-        self.in_place_hide_deadline = None;
         let old = std::mem::take(&mut self.in_place);
         let mut next = Vec::with_capacity(blocks.len());
         for block in blocks {
             let source = block.text().trim().to_owned();
             if source.is_empty() {
+                continue;
+            }
+            let (source, removed) = remove_custom_filter_matches(&source, &self.filters);
+            if removed > 0 {
+                self.diagnostics.filter_fragments_removed = self
+                    .diagnostics
+                    .filter_fragments_removed
+                    .saturating_add(removed as u64);
+            }
+            let source = source.trim().to_owned();
+            if source.is_empty() {
+                self.diagnostics.filtered_text_ignored += 1;
+                self.diagnostics.last_skip_reason = Some("filtered");
+                continue;
+            }
+            if !looks_like_dialogue(&source) {
+                self.diagnostics.non_dialogue_ignored += 1;
+                self.diagnostics.last_skip_reason = Some("not-dialogue");
                 continue;
             }
             let rect = block.rect();
@@ -1262,6 +1279,9 @@ impl Pipeline {
                     revision: 0,
                 });
             }
+        }
+        if !next.is_empty() {
+            self.in_place_hide_deadline = None;
         }
         self.in_place = next;
         self.source_present = true;
