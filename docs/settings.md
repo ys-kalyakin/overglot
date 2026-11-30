@@ -34,43 +34,61 @@ complete.
 
 ## Window layout
 
-The settings window has a left navigation rail:
+The settings window is a sidebar shell. The full-height rail groups pages and
+draws an icon, label, and active marker for each one:
 
-- **Overview** — runtime status, active profile, setup progress, the global
-  interface-language selector, current monitor/region and languages, quick
-  actions, and configuration warnings.
-- **Profiles** — active profile, the full profile list, create, duplicate,
-  rename, delete, select, and the stable slug used by launch options.
-- **Overlay** — per-profile Panel / In place mode, live preview, presets,
+- **Workspace** — **Overview** and **Profiles**.
+- **Game settings** — **Translation**, **Capture**, and **Overlay**.
+- **System** — **Advanced**.
+- **Setup** — while the first-run checklist is incomplete, a progress callout
+  above the groups opens the checklist. It disappears once every step is done.
+
+The toolbar above the page shows the compact runtime state, the autosave
+indicator, a profile switcher menu (select a profile or open **Profiles**),
+pause/resume, and a **More** menu with the config folder and quit. The active
+profile and its ready/incomplete state are also shown on pages where they
+matter, so the same information is never presented twice in a row.
+
+- **Overview** — a status hero with quick actions and the setup strip, four
+  metric tiles (monitor, region, languages, OCR models) that link to the page
+  that edits them, a translation summary, the interface-language selector, and
+  configuration warnings.
+- **Profiles** — the active profile with inline rename and delete, the full
+  profile list with select/current markers, create and duplicate actions, and
+  the per-profile static-content idle toggle.
+- **Overlay** — per-profile Panel / In place mode, live preview, preset swatches,
   position, text, panel, history, pending placeholder, and dialogue behavior.
+  The inspector is grouped into Layout, Text and history, Behavior, and Reset.
   In place mode shows only the mode, text, minimum-display, and previous-phrase
   controls.
-- **Translation** — source and target languages, translation style, context,
-  game information, the engine chain (enable, order, primary), the selected
-  engine's own panel (OpenAI-compatible, Ollama, DeepL, Google, Bergamot
-  models), and credentials.
-- **Capture** — capture permission, game monitor, subtitle region, capture FPS,
-  and OCR model management.
-- **Advanced** — backends, pipeline timing, dialogue queue and concurrency,
-  OCR tuning, and diagnostics.
-- **Setup** — the first-run checklist. It is visible only while at least one
-  required item is incomplete.
+- **Translation** — source and target languages, style, context, and game
+  information in the left column; the engine chain and the selected engine's
+  panel (OpenAI-compatible, Ollama, DeepL, Google, Bergamot models) in the
+  right column. Selecting an engine row opens its panel.
+- **Capture** — capture permission and subtitle region (with a monitor
+  diagram) on the left; capture rate and OCR model management on the right.
+- **Advanced** — backends, pipeline timing, OCR filters, static-content idle,
+  OCR tuning, and diagnostics in separate cards.
+- **Setup** — a numbered checklist with one highlighted next step, progress,
+  and inline actions for each item.
 
-On wide windows the Overlay page uses two columns: a preview on the left and a
-scrollable inspector on the right. On narrow windows the inspector moves below
-the preview and the page scrolls as one column. The setup entry disappears once
-setup is complete; Overview then reports that setup is complete.
+On wide content the Translation and Capture pages use two columns, and the
+Overlay page puts the preview beside a scrollable inspector. On narrow content
+those pages fall back to a single scrolling column. The setup callout disappears
+once setup is complete; Overview then reports that setup is complete.
 
 The window opens at 1280×860 logical pixels and can be resized down to 860×620.
 Settings pages scroll without a visible scrollbar track: use the mouse wheel, a
-trackpad, or Page Up / Page Down. No column is reserved for a bar, so
-right-aligned numeric readouts stay fully visible. The pages keep the enlarged
-base type scale at every supported window size.
+trackpad, Page Up / Page Down, or **Ctrl+1…Ctrl+7** for Overview, Profiles,
+Translation, Capture, Overlay, Advanced, and Setup (Ctrl+7 while setup is
+incomplete). No column is reserved for a bar, so right-aligned numeric readouts
+stay fully visible. The pages keep the
+enlarged base type scale at every supported window size.
 
 ## Interface language
 
 The **Язык интерфейса / Interface language** selector is on the Overview page,
-below the setup card:
+in the Interface card:
 
 - **Системный / System** (default) follows `LC_ALL`, then `LC_MESSAGES`, then
   `LANG`. Russian and English locales are recognized; an unset, `C`/`POSIX`, or

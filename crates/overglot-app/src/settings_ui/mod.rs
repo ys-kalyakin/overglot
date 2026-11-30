@@ -10,8 +10,8 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense,
-    Stroke, Vec2,
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
+    Vec2,
 };
 use overglot_bergamot::{
     BergamotModelError, BergamotModels, EngineCatalog, HttpDownloader as BergamotDownloader,
@@ -27,7 +27,7 @@ use overglot_overlay::{
 };
 use overglot_settings::{
     CAPTURE_IO_TIMEOUT, CaptureReply, ControlClient, ControlCommand, ControlError, ControlReply,
-    SettingsController, SettingsDraft, SetupFacts,
+    SettingsController, SettingsDraft, SetupFacts, SetupItem,
 };
 
 use crate::{
@@ -161,6 +161,7 @@ fn capture_permission_state(
 /// The persistent UI badge. Active capture/translation phases are deliberately
 /// omitted: the pipeline cycles through them every few seconds, and showing
 /// every transient phase makes the toolbar and Overview flicker.
+#[allow(dead_code)]
 fn runtime_badge(
     language: Language,
     paused: bool,
@@ -188,6 +189,127 @@ fn runtime_badge(
         )),
         TrayStatus::Unknown(raw) if !raw.is_empty() => Some((raw, theme::MUTED)),
         _ => None,
+    }
+}
+
+/// Short runtime label for the toolbar, where the full hero headline would be
+/// repetitive.
+pub(crate) fn runtime_compact(
+    language: Language,
+    paused: bool,
+    runtime_status: &str,
+) -> (String, Color32) {
+    let status = TrayStatus::from_code(runtime_status.trim());
+    if paused || status.is_paused() {
+        return (Key::StatusPaused.text(language).to_owned(), theme::WARNING);
+    }
+    match status {
+        TrayStatus::Idle => (Key::StatusReady.text(language).to_owned(), theme::SUCCESS),
+        TrayStatus::StartingCapture => (
+            Key::StatusStarting.text(language).to_owned(),
+            theme::WARNING,
+        ),
+        TrayStatus::Capturing | TrayStatus::Translating | TrayStatus::Showing => {
+            (Key::StatusRunning.text(language).to_owned(), theme::SUCCESS)
+        }
+        TrayStatus::Error(_) => (Key::CommonError.text(language).to_owned(), theme::ERROR),
+        TrayStatus::RuntimeUnavailable => (
+            Key::RuntimeNotRunning.text(language).to_owned(),
+            theme::MUTED,
+        ),
+        TrayStatus::Unknown(raw) if !raw.trim().is_empty() => (raw, theme::MUTED),
+        TrayStatus::Unknown(_) | TrayStatus::Paused => {
+            (Key::CommonUnknown.text(language).to_owned(), theme::MUTED)
+        }
+    }
+}
+
+/// A stable, page-level view of the runtime state used by the toolbar and the
+/// Overview hero. Unlike [`runtime_badge`], active capture/translation phases
+/// share one "working" headline so the UI does not flicker between them.
+pub(crate) fn runtime_headline(
+    language: Language,
+    paused: bool,
+    runtime_status: &str,
+) -> (String, String, Color32) {
+    let status = TrayStatus::from_code(runtime_status.trim());
+    if paused || status.is_paused() {
+        return (
+            Key::OverviewStatusHeroPaused.text(language).to_owned(),
+            Key::StatusPausedDetail.text(language).to_owned(),
+            theme::WARNING,
+        );
+    }
+    match status {
+        TrayStatus::Idle => (
+            Key::OverviewStatusHeroReady.text(language).to_owned(),
+            Key::StatusReadyDetail.text(language).to_owned(),
+            theme::SUCCESS,
+        ),
+        TrayStatus::StartingCapture => (
+            Key::OverviewStatusHeroStarting.text(language).to_owned(),
+            Key::StatusStartingDetail.text(language).to_owned(),
+            theme::WARNING,
+        ),
+        TrayStatus::Capturing | TrayStatus::Translating | TrayStatus::Showing => (
+            Key::OverviewStatusHeroRunning.text(language).to_owned(),
+            Key::StatusRunningDetail.text(language).to_owned(),
+            theme::SUCCESS,
+        ),
+        TrayStatus::Error(detail) => (
+            Key::OverviewStatusHeroError.text(language).to_owned(),
+            detail,
+            theme::ERROR,
+        ),
+        TrayStatus::RuntimeUnavailable => (
+            Key::OverviewStatusHeroUnavailable.text(language).to_owned(),
+            Key::StatusUnavailableDetail.text(language).to_owned(),
+            theme::MUTED,
+        ),
+        TrayStatus::Paused => (
+            Key::OverviewStatusHeroPaused.text(language).to_owned(),
+            Key::StatusPausedDetail.text(language).to_owned(),
+            theme::WARNING,
+        ),
+        TrayStatus::Unknown(raw) if !raw.trim().is_empty() => (raw, String::new(), theme::MUTED),
+        TrayStatus::Unknown(_) => (
+            Key::CommonUnknown.text(language).to_owned(),
+            String::new(),
+            theme::MUTED,
+        ),
+    }
+}
+
+fn feedback_color(text: &str) -> Color32 {
+    let lower = text.to_lowercase();
+    let error = [
+        "не удалось",
+        "ошибка",
+        "failed",
+        "error",
+        "could not",
+        "unavailable",
+        "недоступ",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if error {
+        return theme::ERROR;
+    }
+    let success = [
+        "сохран",
+        "готов",
+        "saved",
+        "ready",
+        "установлен",
+        "confirmed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if success {
+        theme::SUCCESS
+    } else {
+        theme::ACCENT
     }
 }
 
@@ -276,8 +398,52 @@ impl SettingsPage {
             Self::Setup => Key::SubtitleSetup.text(language),
         }
     }
+
+    pub(crate) fn icon(self) -> theme::Icon {
+        match self {
+            Self::Overview => theme::Icon::Overview,
+            Self::Profiles => theme::Icon::Profiles,
+            Self::Overlay => theme::Icon::Overlay,
+            Self::Translation => theme::Icon::Translation,
+            Self::Capture => theme::Icon::Capture,
+            Self::Advanced => theme::Icon::Advanced,
+            Self::Setup => theme::Icon::Setup,
+        }
+    }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NavGroup {
+    Workspace,
+    Configuration,
+    System,
+}
+
+impl NavGroup {
+    pub(crate) const ALL: [Self; 3] = [Self::Workspace, Self::Configuration, Self::System];
+
+    pub(crate) fn label(self, language: Language) -> &'static str {
+        match self {
+            Self::Workspace => Key::NavGroupWorkspace.text(language),
+            Self::Configuration => Key::NavGroupConfiguration.text(language),
+            Self::System => Key::NavGroupSystem.text(language),
+        }
+    }
+
+    pub(crate) fn pages(self) -> &'static [SettingsPage] {
+        match self {
+            Self::Workspace => &[SettingsPage::Overview, SettingsPage::Profiles],
+            Self::Configuration => &[
+                SettingsPage::Translation,
+                SettingsPage::Capture,
+                SettingsPage::Overlay,
+            ],
+            Self::System => &[SettingsPage::Advanced],
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn available_pages(setup_incomplete: bool) -> Vec<SettingsPage> {
     let mut pages = Vec::with_capacity(7);
     if setup_incomplete {
@@ -486,6 +652,7 @@ struct SettingsApp {
     engine_events: Option<Receiver<EngineEvent>>,
     profile_name_input: String,
     profile_rename_input: String,
+    profile_rename_editing: bool,
     /// Multiline editor buffer for the active profile's OCR filters.
     filter_patterns_input: String,
     profile_delete: Option<String>,
@@ -566,6 +733,7 @@ impl SettingsApp {
             engine_events: None,
             profile_name_input: String::new(),
             profile_rename_input: active_profile_name,
+            profile_rename_editing: false,
             filter_patterns_input,
             profile_delete: None,
             profile_error: None,
@@ -586,6 +754,30 @@ impl SettingsApp {
         app.refresh_engine();
         app.page = initial_page(!app.setup_facts().is_complete());
         app
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let bindings = [
+            (egui::Key::Num1, SettingsPage::Overview),
+            (egui::Key::Num2, SettingsPage::Profiles),
+            (egui::Key::Num3, SettingsPage::Translation),
+            (egui::Key::Num4, SettingsPage::Capture),
+            (egui::Key::Num5, SettingsPage::Overlay),
+            (egui::Key::Num6, SettingsPage::Advanced),
+            (egui::Key::Num7, SettingsPage::Setup),
+        ];
+        for (key, page) in bindings {
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, key)) {
+                if page == SettingsPage::Setup && !self.setup_incomplete() {
+                    continue;
+                }
+                self.page = page;
+                self.status = None;
+            }
+        }
     }
 
     fn send(&self, command: UiCommand) -> Result<ControlReply, ControlError> {
@@ -1378,55 +1570,99 @@ impl SettingsApp {
                 self.filter_patterns_input =
                     filter_patterns_text(&self.draft.config().pipeline.filter_patterns);
                 self.target_language_custom = false;
+                self.profile_rename_editing = false;
                 self.profile_rename_input = self.controller.active_profile_name().to_owned();
                 self.status = Some(Key::ProfileChanged.text(self.language).to_owned());
             }
         }
     }
 
-    fn status_badge(&self) -> Option<(String, Color32)> {
-        runtime_badge(
-            self.language,
-            self.paused.load(Ordering::SeqCst),
-            &self.runtime_status_text(),
-        )
+    fn page_header(&mut self, ui: &mut egui::Ui) {
+        let page = self.page;
+        ui.horizontal_top(|ui| {
+            theme::page_icon(ui, page.icon());
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                theme::page_header(ui, page.label(self.language), page.subtitle(self.language));
+            });
+        });
+        ui.add_space(14.0);
     }
 
-    fn page_header(&mut self, ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    fn save_indicator(&self, ui: &mut egui::Ui) {
         let state = self.save_state();
-        let status = self.status.clone();
+        let (label, color, detail) = match &state {
+            SaveState::Saved => (Key::CommonSaved.text(self.language), theme::SUCCESS, None),
+            SaveState::Saving => (Key::CommonSaving.text(self.language), theme::WARNING, None),
+            SaveState::Error(error) => (
+                Key::CommonError.text(self.language),
+                theme::ERROR,
+                Some(error),
+            ),
+        };
+        let response = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                theme::status_dot(ui, color);
+                ui.label(RichText::new(label).small().color(theme::MUTED));
+            })
+            .response;
+        if let Some(detail) = detail {
+            let _ = response.on_hover_text(detail);
+        }
+    }
+
+    fn profile_menu(&mut self, ui: &mut egui::Ui) {
+        let profiles = self.controller.profile_summaries();
+        let active_name = self.controller.active_profile_name().to_owned();
+        let mut chosen: Option<String> = None;
+        let mut manage = false;
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                theme::page_header(ui, title, subtitle);
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let profile = self.controller.active_profile_name().to_owned();
-                if !profile.is_empty() {
-                    theme::status_chip(
-                        ui,
-                        &Key::CommonProfileChip.format(self.language, &[("profile", &profile)]),
-                        theme::ACCENT,
-                    );
-                }
-                match &state {
-                    SaveState::Saved => {
-                        theme::status_chip(ui, Key::CommonSaved.text(self.language), theme::SUCCESS)
+            ui.spacing_mut().item_spacing.x = 7.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+            ui.painter()
+                .circle_filled(rect.center(), 3.5, theme::ACCENT);
+            ui.menu_button(RichText::new(active_name).color(theme::TEXT), |ui| {
+                ui.set_min_width(240.0);
+                ui.label(
+                    RichText::new(Key::NavProfiles.text(self.language))
+                        .small()
+                        .color(theme::FAINT),
+                );
+                ui.add_space(2.0);
+                for summary in &profiles {
+                    if summary.valid {
+                        if ui.selectable_label(summary.active, &summary.name).clicked() {
+                            chosen = Some(summary.slug.clone());
+                            ui.close();
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(&summary.name)
+                                .color(theme::MUTED)
+                                .strikethrough(),
+                        );
+                        ui.label(
+                            RichText::new(Key::ProfilesFileError.text(self.language))
+                                .small()
+                                .color(theme::ERROR),
+                        );
                     }
-                    SaveState::Saving => theme::status_chip(
-                        ui,
-                        Key::CommonSaving.text(self.language),
-                        theme::WARNING,
-                    ),
-                    SaveState::Error(_) => {
-                        theme::status_chip(ui, Key::CommonError.text(self.language), theme::ERROR)
-                    }
                 }
-                if let Some(status) = status {
-                    ui.label(RichText::new(status).small().color(theme::MUTED));
+                ui.separator();
+                if ui.button(Key::CommonManage.text(self.language)).clicked() {
+                    manage = true;
+                    ui.close();
                 }
             });
         });
-        ui.add_space(12.0);
+        if let Some(slug) = chosen {
+            self.select_profile_from_ui(&slug);
+        }
+        if manage {
+            self.page = SettingsPage::Profiles;
+            self.status = None;
+        }
     }
 
     fn global_banner(&mut self, ui: &mut egui::Ui) -> bool {
@@ -1493,9 +1729,20 @@ impl SettingsApp {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let show_setup_chip = ui.available_width() >= 700.0;
         ui.horizontal(|ui| {
-            if let Some((label, color)) = self.status_badge() {
-                theme::status_chip(ui, &label, color);
+            let (label, color) = runtime_compact(
+                self.language,
+                self.paused.load(Ordering::SeqCst),
+                &self.runtime_status_text(),
+            );
+            theme::status_chip_dot(ui, &label, color);
+            if show_setup_chip && self.setup_incomplete() {
+                theme::status_chip(
+                    ui,
+                    Key::NavigationIncomplete.text(self.language),
+                    theme::WARNING,
+                );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button(
@@ -1519,16 +1766,12 @@ impl SettingsApp {
                 let paused = self.paused.load(Ordering::SeqCst);
                 let enabled = self.controls_enabled;
                 ui.add_enabled_ui(enabled, |ui| {
-                    if theme::secondary_button(
-                        ui,
-                        if paused {
-                            Key::CommonResume.text(self.language)
-                        } else {
-                            Key::CommonPause.text(self.language)
-                        },
-                    )
-                    .clicked()
-                    {
+                    let response = if paused {
+                        theme::primary_button(ui, Key::CommonResume.text(self.language))
+                    } else {
+                        theme::secondary_button(ui, Key::CommonPause.text(self.language))
+                    };
+                    if response.clicked() {
                         let _ = self.send(if paused {
                             UiCommand::Resume
                         } else {
@@ -1536,98 +1779,165 @@ impl SettingsApp {
                         });
                     }
                 });
+                self.profile_menu(ui);
+                self.save_indicator(ui);
             });
         });
         let rect = ui.max_rect();
         ui.painter().hline(
             rect.x_range(),
-            rect.bottom() + 8.0,
+            rect.bottom() + 11.0,
             Stroke::new(1.0, theme::BORDER),
         );
+    }
+
+    fn setup_callout(&mut self, ui: &mut egui::Ui) {
+        let facts = self.setup_facts();
+        let remaining = facts.remaining();
+        let total = SetupItem::ALL.len();
+        let done = total - remaining.len();
+        let selected = self.page == SettingsPage::Setup;
+        let mut open = false;
+        let width = ui.available_width();
+        Frame::new()
+            .fill(if selected {
+                theme::ACCENT_SOFT
+            } else {
+                theme::SURFACE_ALT
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if selected {
+                    theme::ACCENT.gamma_multiply(0.55)
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width((width - 24.0).max(0.0));
+                ui.horizontal(|ui| {
+                    theme::icon_widget(ui, theme::Icon::Setup, 15.0, theme::ACCENT);
+                    let values = [("done", done.to_string()), ("total", total.to_string())];
+                    ui.label(
+                        RichText::new(Key::NavSetupProgress.format(
+                            self.language,
+                            &[("done", &values[0].1), ("total", &values[1].1)],
+                        ))
+                        .small()
+                        .strong()
+                        .color(theme::TEXT),
+                    );
+                });
+                ui.add_space(3.0);
+                theme::progress_line(ui, done as f32 / total as f32, theme::ACCENT);
+                if !selected {
+                    ui.add_space(3.0);
+                    if theme::link_button(ui, Key::NavSetupOpen.text(self.language)).clicked() {
+                        open = true;
+                    }
+                }
+            });
+        if open {
+            self.page = SettingsPage::Setup;
+            self.status = None;
+        }
+        ui.add_space(10.0);
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 self.app_mark(ui);
-                ui.add_space(8.0);
-                ui.label(RichText::new("Overglot").strong().color(theme::TEXT));
-            });
-            ui.add_space(20.0);
-            for page in available_pages(self.setup_incomplete()) {
-                let selected = self.page == page;
-                let response = ui.add_sized(
-                    [ui.available_width(), 38.0],
-                    Button::new(RichText::new(page.label(self.language)).color(if selected {
-                        theme::TEXT
-                    } else {
-                        theme::MUTED
-                    }))
-                    .fill(if selected {
-                        Color32::from_rgb(0x22, 0x2B, 0x3A)
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(6)),
-                );
-                if selected {
-                    let rect = response.rect;
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(
-                            rect.left_top() + Vec2::new(0.0, 7.0),
-                            Vec2::new(3.0, rect.height() - 14.0),
-                        ),
-                        CornerRadius::same(2),
-                        theme::ACCENT,
+                ui.add_space(9.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new("Overglot")
+                            .size(17.0)
+                            .strong()
+                            .color(theme::TEXT),
                     );
-                }
-                if response.clicked() {
-                    self.page = page;
-                    self.status = None;
+                    ui.label(
+                        RichText::new(Key::NavSettingsCaption.text(self.language))
+                            .size(11.0)
+                            .color(theme::FAINT),
+                    );
+                });
+            });
+            ui.add_space(14.0);
+            if self.setup_incomplete() {
+                self.setup_callout(ui);
+            }
+            let mut go_to = None;
+            for group in NavGroup::ALL {
+                theme::nav_group_label(ui, group.label(self.language));
+                for page in group.pages() {
+                    let selected = self.page == *page;
+                    let response =
+                        theme::nav_item(ui, page.icon(), page.label(self.language), selected, None);
+                    if response.clicked() {
+                        go_to = Some(*page);
+                    }
                 }
             }
+            if let Some(page) = go_to {
+                self.page = page;
+                self.status = None;
+            }
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                if theme::icon_button(
+                    ui,
+                    theme::Icon::Folder,
+                    true,
+                    Key::CommonOpenConfigFolder.text(self.language),
+                )
+                .clicked()
+                    && let Some(dir) = self.controller.path().parent()
+                {
+                    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                }
                 ui.label(
                     RichText::new(format!("v{}", overglot_core::VERSION))
                         .small()
-                        .color(theme::MUTED),
+                        .color(theme::FAINT),
                 );
-                if self.setup_incomplete() {
-                    ui.label(
-                        RichText::new(Key::NavigationIncomplete.text(self.language))
-                            .small()
-                            .color(theme::WARNING),
-                    );
-                }
+                ui.add_space(2.0);
             });
         });
     }
 
     fn app_mark(&self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(8), theme::SURFACE);
-        let left = rect.left() + 7.0;
-        let right = rect.right() - 7.0;
+        painter.rect_filled(rect, CornerRadius::same(9), theme::ACCENT_SOFT);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(9),
+            Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.5)),
+            egui::StrokeKind::Inside,
+        );
+        let left = rect.left() + 8.0;
+        let right = rect.right() - 8.0;
         painter.line_segment(
             [
-                egui::pos2(left, rect.top() + 9.0),
-                egui::pos2(right, rect.top() + 9.0),
+                egui::pos2(left, rect.top() + 10.0),
+                egui::pos2(right, rect.top() + 10.0),
             ],
             Stroke::new(2.0, theme::TEXT),
         );
         painter.line_segment(
             [
-                egui::pos2(left, rect.top() + 15.0),
-                egui::pos2(left + 12.0, rect.top() + 15.0),
+                egui::pos2(left, rect.top() + 17.0),
+                egui::pos2(left + 13.0, rect.top() + 17.0),
             ],
             Stroke::new(2.0, theme::TEXT),
         );
         painter.line_segment(
             [
-                egui::pos2(left, rect.top() + 21.0),
-                egui::pos2(right - 2.0, rect.top() + 21.0),
+                egui::pos2(left, rect.top() + 24.0),
+                egui::pos2(right - 2.0, rect.top() + 24.0),
             ],
             Stroke::new(2.0, theme::ACCENT),
         );
@@ -1639,8 +1949,22 @@ impl SettingsApp {
         }
         let page = self.page;
         ui.add_space(16.0);
-        self.page_header(ui, page.label(self.language), page.subtitle(self.language));
+        self.page_header(ui);
         if self.global_banner(ui) {
+            ui.add_space(8.0);
+        }
+        if let Some(status) = self.status.clone() {
+            let color = feedback_color(&status);
+            if color == theme::ERROR {
+                theme::banner(ui, &status, color);
+            } else {
+                ui.horizontal(|ui| {
+                    theme::status_dot(ui, color);
+                    ui.add(
+                        egui::Label::new(RichText::new(status).small().color(theme::MUTED)).wrap(),
+                    );
+                });
+            }
             ui.add_space(8.0);
         }
         match page {
@@ -1670,6 +1994,7 @@ impl SettingsApp {
 impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_shortcuts(&ctx);
         self.poll_models();
         self.poll_bergamot();
         self.poll_engine();
@@ -1695,13 +2020,6 @@ impl eframe::App for SettingsApp {
             }
         }
 
-        egui::Panel::top("toolbar")
-            .frame(
-                Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(20, 10)),
-            )
-            .show(ui, |ui| self.toolbar(ui));
         egui::Panel::left("navigation")
             .exact_size(theme::SIDEBAR_WIDTH)
             .resizable(false)
@@ -1709,22 +2027,29 @@ impl eframe::App for SettingsApp {
             .frame(
                 Frame::new()
                     .fill(theme::SIDEBAR)
-                    .inner_margin(Margin::symmetric(12, 16)),
+                    .inner_margin(Margin::symmetric(14, 16)),
             )
             .show(ui, |ui| {
                 self.navigation(ui);
                 let rect = ui.max_rect();
                 ui.painter().vline(
-                    rect.right() + 12.0,
+                    rect.right() + 14.0,
                     rect.y_range(),
                     Stroke::new(1.0, theme::BORDER),
                 );
             });
-        egui::CentralPanel::default()
+        egui::Panel::top("toolbar")
             .frame(
                 Frame::new()
                     .fill(theme::BG)
                     .inner_margin(Margin::symmetric(theme::PAGE_PADDING as i8, 12)),
+            )
+            .show(ui, |ui| self.toolbar(ui));
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(theme::PAGE_PADDING as i8, 8)),
             )
             .show(ui, |ui| self.page_content(ui));
 
@@ -2025,6 +2350,59 @@ mod tests {
     fn default_page_is_setup_while_incomplete() {
         assert_eq!(initial_page(true), SettingsPage::Setup);
         assert_eq!(initial_page(false), SettingsPage::Overview);
+    }
+
+    #[test]
+    fn navigation_groups_cover_every_page_once() {
+        let mut pages = Vec::new();
+        for group in NavGroup::ALL {
+            pages.extend_from_slice(group.pages());
+        }
+        assert_eq!(pages.len(), 6);
+        assert!(!pages.contains(&SettingsPage::Setup));
+        for page in [
+            SettingsPage::Overview,
+            SettingsPage::Profiles,
+            SettingsPage::Overlay,
+            SettingsPage::Translation,
+            SettingsPage::Capture,
+            SettingsPage::Advanced,
+        ] {
+            assert_eq!(
+                pages.iter().filter(|candidate| **candidate == page).count(),
+                1,
+                "{page:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_labels_are_compact_and_localized() {
+        let (headline, detail, color) = runtime_headline(Language::English, false, "capturing");
+        assert_eq!(headline, "Translation is running");
+        assert_eq!(detail, "Capture and translation are active");
+        assert_eq!(color, theme::SUCCESS);
+        assert_eq!(
+            runtime_compact(Language::English, false, "capturing").0,
+            "Running"
+        );
+        assert_eq!(runtime_compact(Language::Russian, true, "idle").0, "Пауза");
+        assert_eq!(
+            runtime_compact(Language::English, false, "runtime-unavailable").0,
+            "overglot is not running"
+        );
+        assert_eq!(
+            runtime_headline(Language::English, false, "error:boom").2,
+            theme::ERROR
+        );
+    }
+
+    #[test]
+    fn units_are_localized_with_the_expected_spacing() {
+        assert_eq!(Key::UnitMs.text(Language::Russian), " мс");
+        assert_eq!(Key::UnitMs.text(Language::English), " ms");
+        assert_eq!(Key::UnitFps.text(Language::Russian), " к/с");
+        assert_eq!(Key::UnitFps.text(Language::English), " fps");
     }
 
     #[test]

@@ -45,7 +45,6 @@ catalog! {
     CommonOpenConfigFolder => "Открыть папку конфига", "Open config folder";
     CommonQuit => "Выход", "Quit";
     CommonOpenSection => "Открыть раздел", "Open section";
-    CommonProfileChip => "Профиль: {profile}", "Profile: {profile}";
     CommonRefresh => "Обновить", "Refresh";
     CommonDelete => "Удалить", "Delete";
     CommonCancel => "Отмена", "Cancel";
@@ -59,6 +58,16 @@ catalog! {
     CommonNext => "Далее", "Next";
     CommonApply => "Применить", "Apply";
     CommonClose => "Закрыть", "Close";
+    CommonNone => "Нет", "None";
+    CommonManage => "Управление", "Manage";
+    CommonActive => "Активный", "Active";
+    CommonUnknown => "Неизвестно", "Unknown";
+
+    // Units. Russian needs a space before the unit; English does not.
+    UnitMs => " мс", " ms";
+    UnitPx => " px", " px";
+    UnitPercent => " %", " %";
+    UnitFps => " к/с", " fps";
 
     // Navigation and page headers.
     NavOverview => "Обзор", "Overview";
@@ -68,6 +77,12 @@ catalog! {
     NavCapture => "Захват", "Capture";
     NavAdvanced => "Дополнительно", "Advanced";
     NavSetup => "Настройка", "Setup";
+    NavGroupWorkspace => "Рабочее пространство", "Workspace";
+    NavGroupConfiguration => "Настройки игры", "Game settings";
+    NavGroupSystem => "Система", "System";
+    NavSettingsCaption => "Настройки", "Settings";
+    NavSetupProgress => "Настройка: {done} из {total}", "Setup: {done} of {total}";
+    NavSetupOpen => "Открыть настройку", "Open setup";
     SubtitleOverview => "Состояние приложения и быстрые действия", "Application status and quick actions";
     SubtitleProfiles => "Игровые профили и переключение", "Game profiles and switching";
     SubtitleOverlay => "Внешний вид и поведение панели перевода", "Translation panel appearance and behavior";
@@ -117,6 +132,14 @@ catalog! {
     StatusPaused => "Пауза", "Paused";
     StatusError => "Ошибка: {detail}", "Error: {detail}";
     StatusUnknown => "{raw}", "{raw}";
+    StatusReady => "Готово", "Ready";
+    StatusRunning => "Работает", "Running";
+    StatusStarting => "Запуск", "Starting";
+    StatusPausedDetail => "Перевод приостановлен", "Translation is paused";
+    StatusReadyDetail => "Ожидание субтитров", "Waiting for subtitles";
+    StatusRunningDetail => "Захват и перевод активны", "Capture and translation are active";
+    StatusStartingDetail => "Подключаю захват экрана", "Connecting screen capture";
+    StatusUnavailableDetail => "Запустите Overglot, чтобы включить захват и перевод", "Start Overglot to enable capture and translation";
 
     // Interface language.
     InterfaceLanguage => "Язык интерфейса", "Interface language";
@@ -152,6 +175,9 @@ catalog! {
     SetupOpenTranslation => "Открыть перевод", "Open translation";
     SetupDownloadModels => "Скачать модели", "Download models";
     SetupProgressStep => "Шаг {done} из {total}", "Step {done} of {total}";
+    SetupIntro => "Пять шагов до первого перевода. Настройка сохраняется автоматически.", "Five steps to your first translation. Setup is saved automatically.";
+    SetupNext => "Следующий шаг", "Next step";
+    SetupCompleted => "Выполнено", "Complete";
 
     // Settings actions and feedback.
     CaptureRequesting => "Отправляю запрос захвата…", "Requesting capture…";
@@ -214,6 +240,23 @@ catalog! {
     OverviewAuto => "Авто", "Auto";
     OverviewLanguagePair => "{source} / {target}", "{source} / {target}";
     OverviewSetup => "Настройка", "Setup";
+    OverviewStatusHeroReady => "Готово к переводу", "Ready to translate";
+    OverviewStatusHeroRunning => "Перевод работает", "Translation is running";
+    OverviewStatusHeroPaused => "Перевод на паузе", "Translation is paused";
+    OverviewStatusHeroError => "Нужно внимание", "Needs attention";
+    OverviewStatusHeroUnavailable => "Overglot не запущен", "Overglot is not running";
+    OverviewStatusHeroStarting => "Подключение захвата", "Connecting capture";
+    OverviewRegionDetail => "Доли монитора", "Monitor fractions";
+    OverviewMonitorDetail => "Выбранный монитор", "Selected monitor";
+    OverviewLanguagesDetail => "Исходный / целевой", "Source / target";
+    OverviewModelsDetail => "Локальное распознавание", "Local recognition";
+    OverviewChange => "Изменить", "Change";
+    OverviewTranslationTitle => "Перевод", "Translation";
+    OverviewPrimaryEngine => "Основной движок", "Primary engine";
+    OverviewFallbackEngines => "Запасные движки", "Fallback engines";
+    OverviewStyle => "Стиль", "Style";
+    OverviewNoWarnings => "Предупреждений нет", "No configuration warnings";
+    OverviewManage => "Управление", "Manage";
 
     // Profiles.
     ProfilesActiveTitle => "Активный профиль", "Active profile";
@@ -255,6 +298,15 @@ catalog! {
     ProfileRenamed => "Профиль переименован: {name}", "Profile renamed: {name}";
     ProfileDeletedDefault => "Профиль удалён; активен default", "Profile deleted; default is active";
     ProfileDefaultCannotDelete => "Профиль default нельзя удалить", "The default profile cannot be deleted";
+    ProfilesSwitchHelp => "Выберите профиль, чтобы применить его регион, языки и оформление оверлея.", "Choose a profile to apply its region, languages, and overlay style.";
+    ProfilesCount => "Профилей: {count}", "Profiles: {count}";
+    ProfilesCreateHint => "Введите название и создайте пустой профиль или копию активного.", "Enter a name, then create an empty profile or a copy of the active one.";
+    ProfilesDuplicateHint => "Копия активного профиля получит введённое название.", "The copy of the active profile uses the entered name.";
+    ProfilesDeleteProfile => "Удалить профиль", "Delete profile";
+    ProfilesRenameHintInline => "Новое название профиля", "New profile name";
+    ProfilesSaveRename => "Сохранить", "Save";
+    ProfilesCancelRename => "Отмена", "Cancel";
+    ProfilesCurrentChip => "Текущий", "Current";
 
     // Overlay page and preview.
     OverlayModeTitle => "Режим оверлея", "Overlay mode";
@@ -346,6 +398,10 @@ catalog! {
     OverlayResetPending => "Ожидание", "Pending";
     OverlayResetBehavior => "Поведение", "Behavior";
     OverlayResetAll => "Сбросить весь оверлей", "Reset the whole overlay";
+    OverlayGroupLayout => "Раскладка", "Layout";
+    OverlayGroupText => "Текст и история", "Text and history";
+    OverlayGroupBehavior => "Поведение", "Behavior";
+    OverlayGroupReset => "Сброс", "Reset";
     PositionProfileSource => "Профиль «{profile}»: {position}", "Profile “{profile}”: {position}";
     PositionGlobalSource => "Глобальные настройки: {position}", "Global settings: {position}";
     PositionGapSuffix => ", отступ {gap} px", ", gap {gap} px";
@@ -395,6 +451,12 @@ catalog! {
     EngineAllEnabled => "Все движки уже включены.", "All engines are already enabled.";
     EngineChainHelp => "Все попытки для одной строки укладываются в общий таймаут перевода. Чем длиннее цепочка, тем больший таймаут ей нужен (см. «Дополнительно»).", "All attempts for one line share the overall translation timeout. A longer chain needs a larger timeout (see Advanced).";
     EngineSettings => "Настройки:", "Settings:";
+    TranslationSourceLabel => "Исходный язык", "Source language";
+    TranslationAddEngine => "Добавить движок", "Add engine";
+    TranslationNoEngines => "Нет включённых движков", "No engines enabled";
+    TranslationEngineRowHelp => "Выберите движок, чтобы открыть его настройки.", "Select an engine to edit its settings.";
+    TranslationContextTitle => "Контекст перевода", "Translation context";
+    TranslationAdvancedNote => "Таймаут и число одновременных запросов — в разделе «Дополнительно».", "Timeout and concurrency live in Advanced.";
     OpenAIEngineTitle => "OpenAI-совместимый движок", "OpenAI-compatible engine";
     OpenAIEngineHelp => "Любой сервер с OpenAI-совместимым /chat/completions.", "Any server with an OpenAI-compatible /chat/completions.";
     OpenAiPresetDeepSeek => "DeepSeek preset", "DeepSeek preset";
@@ -522,6 +584,10 @@ catalog! {
     OcrModelsTitle => "OCR-модели", "OCR models";
     OcrModelsHelp => "PP-OCRv6 распознаёт японский и английский текст локально.", "PP-OCRv6 recognizes Japanese and English text locally.";
     RemoveModels => "Удалить модели", "Remove models";
+    CaptureRegionFractions => "Доли монитора", "Monitor fractions";
+    CaptureRegionPixels => "Пиксели", "Pixels";
+    CaptureRegionPreviewHelp => "Схема показывает положение области на мониторе.", "The diagram shows the region position on the monitor.";
+    CaptureNoOutputs => "Мониторы не найдены; будет использован монитор по умолчанию.", "No monitors were detected; the default monitor will be used.";
 
     // OCR model UI.
     ModelUnknown => "Проверка моделей…", "Checking models…";
@@ -540,17 +606,17 @@ catalog! {
     CaptureBackend => "Захват", "Capture";
     OverlayBackend => "Оверлей", "Overlay";
     PipelineTitle => "Пайплайн", "Pipeline";
-    PipelineSettle => "Задержка стабилизации для печатающегося текста, мс", "Settle delay for typewriter text, ms";
-    PipelineGrowth => "Задержка при дописывании, мс", "Growth settle delay, ms";
+    PipelineSettle => "Задержка стабилизации для печатающегося текста", "Settle delay for typewriter text";
+    PipelineGrowth => "Задержка при дописывании", "Growth settle delay";
     PipelineSettleHelp => "Действуют для профилей с режимом «Печатается». 0 — подтверждать на ближайшем тике.", "Apply to profiles using Typewriter. 0 confirms on the next tick.";
     PipelineInstantHelp => "В активном профиле выбран режим «Сразу» — эти задержки к нему не применяются.", "The active profile uses Instant, so these delays do not apply.";
     PipelineSimilarity => "Схожесть строк", "Line similarity";
-    PipelineLinger => "Linger, мс", "Linger, ms";
+    PipelineLinger => "Linger", "Linger";
     PipelineMinText => "Минимум символов распознанного текста", "Minimum recognized text characters";
     PipelineMinTextHelp => "Большие значения фильтруют шум OCR, но могут скрыть короткие реплики.", "Larger values filter OCR noise but can hide short lines.";
     PipelineMaxPending => "Максимум ожидающих строк", "Maximum pending lines";
     PipelineMaxInFlight => "Одновременных запросов", "Concurrent requests";
-    PipelineTimeout => "Таймаут перевода, мс", "Translation timeout, ms";
+    PipelineTimeout => "Таймаут перевода", "Translation timeout";
     OcrFiltersTitle => "Фильтры OCR", "OCR filters";
     OcrFiltersHelp => "Регулярные выражения удаляют мусор из распознанного текста до перевода. Настройка сохраняется в активном профиле.", "Regular expressions remove noise from recognized text before translation. The setting belongs to the active profile.";
     OcrFiltersFieldHelp => "По одному выражению на строку. Синтаксис Rust regex; регистр учитывается, если не указать (?i). Совпавшие фрагменты вырезаются, остальной текст переводится. Пустые строки игнорируются; до 64 выражений по 512 символов.", "One expression per line. Rust regex syntax; matching is case-sensitive unless (?i) is set. Matched fragments are removed and the remaining text is translated. Blank lines are ignored; up to 64 expressions of 512 characters each.";
@@ -575,6 +641,10 @@ catalog! {
     DiagnosticsTitle => "Диагностика", "Diagnostics";
     ConfigFile => "Файл конфигурации", "Configuration file";
     OpenConfigFolder => "Открыть папку конфигурации", "Open configuration folder";
+    AdvancedPipelineHelp => "Задержки и пороги, общие для всех профилей.", "Delays and thresholds shared by every profile.";
+    AdvancedCaptureHelp => "Источники видео и способ вывода оверлея.", "Video sources and how the overlay is drawn.";
+    AdvancedOcrHelp => "Распознавание текста: пороги, потоки и фильтры.", "Text recognition: thresholds, threads, and filters.";
+    AdvancedDiagnosticsHelp => "Путь к конфигурации, предупреждения и состояние движка.", "Configuration path, warnings, and runtime state.";
 
     // On-screen picker and positioner.
     PickerInstructionBanner => "Выделите область субтитров · Shift+протяжка: исключить край · Enter или двойной клик: подтвердить · Esc или правый клик: отменить", "Drag over the subtitle area · Shift+drag: exclude an edge · Enter or double-click: confirm · Esc or right-click: cancel";

@@ -2,7 +2,10 @@
 
 use std::sync::atomic::Ordering;
 
-use eframe::egui::{self, Align, Button, Layout, RichText, Sense, TextEdit, Vec2};
+use eframe::egui::{
+    self, Align, Align2, Button, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense,
+    Stroke, TextEdit, Vec2,
+};
 use overglot_core::{
     EngineKind, SourceLanguage, TextRevealMode, TranslationStyle, environment_key,
 };
@@ -18,6 +21,7 @@ use super::{
 };
 use crate::{
     bergamot_ui::{EngineUiState, plan_rows},
+    models::ModelUiState,
     tray::TrayStatus,
 };
 
@@ -48,22 +52,83 @@ fn target_language_selected_text(code: &str, custom: bool, language: Language) -
 
 impl SettingsApp {
     pub(super) fn overview_page(&mut self, ui: &mut egui::Ui) {
-        let status = self.status_badge();
         let facts = self.setup_facts();
         let remaining = facts.remaining();
         let total = SetupItem::ALL.len();
         let done = total - remaining.len();
+        let paused = self.paused.load(Ordering::SeqCst);
+        let (headline, detail, color) =
+            super::runtime_headline(self.language, paused, &self.runtime_status_text());
+        let config = self.draft.config().clone();
+        let source = config.general.source_language.as_str().to_uppercase();
+        let target = config.general.target_language.to_uppercase();
+        let pair = format!("{source} / {target}");
+        let models = if matches!(self.model.state(), ModelUiState::Ready) {
+            Key::SetupReady.text(self.language).to_owned()
+        } else {
+            self.model.state().label(self.language)
+        };
+
+        let mut pause_clicked = false;
+        let mut resume_clicked = false;
+        let mut reconnect = false;
+        let mut select_region = false;
+        let mut open_setup = false;
 
         theme::card(ui, |ui| {
-            if let Some((status, color)) = &status {
-                ui.horizontal(|ui| {
-                    theme::status_chip(ui, status, *color);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        theme::status_dot(ui, color);
+                        ui.label(
+                            RichText::new(&headline)
+                                .size(23.0)
+                                .strong()
+                                .color(theme::TEXT),
+                        );
+                    });
+                    ui.add_space(3.0);
+                    ui.add(egui::Label::new(RichText::new(&detail).color(theme::MUTED)).wrap());
                 });
-            }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                theme::status_chip(ui, &pair, theme::MUTED);
+            });
             ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if paused {
+                    if theme::primary_button(ui, Key::CommonResume.text(self.language)).clicked() {
+                        resume_clicked = true;
+                    }
+                } else if theme::secondary_button(ui, Key::CommonPause.text(self.language))
+                    .clicked()
+                {
+                    pause_clicked = true;
+                }
+                if theme::secondary_button(ui, Key::OverviewReconnectCapture.text(self.language))
+                    .clicked()
+                {
+                    reconnect = true;
+                }
+                if theme::secondary_button(ui, Key::CommonSelectRegion.text(self.language))
+                    .clicked()
+                {
+                    select_region = true;
+                }
+            });
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
             if remaining.is_empty() {
-                ui.horizontal(|ui| {
-                    theme::status_chip(ui, Key::SetupComplete.text(self.language), theme::SUCCESS);
+                ui.horizontal_wrapped(|ui| {
+                    theme::icon_widget(ui, theme::Icon::Check, 16.0, theme::SUCCESS);
+                    ui.label(
+                        RichText::new(Key::SetupComplete.text(self.language))
+                            .strong()
+                            .color(theme::SUCCESS),
+                    );
                     ui.label(
                         RichText::new(Key::SetupStartsAutomatically.text(self.language))
                             .small()
@@ -71,14 +136,14 @@ impl SettingsApp {
                     );
                 });
             } else {
+                let done_text = done.to_string();
+                let total_text = total.to_string();
                 ui.horizontal(|ui| {
-                    let done = done.to_string();
-                    let total = total.to_string();
                     ui.label(
-                        RichText::new(
-                            Key::SetupProgress
-                                .format(self.language, &[("done", &done), ("total", &total)]),
-                        )
+                        RichText::new(Key::SetupProgress.format(
+                            self.language,
+                            &[("done", &done_text), ("total", &total_text)],
+                        ))
                         .strong()
                         .color(theme::TEXT),
                     );
@@ -86,12 +151,12 @@ impl SettingsApp {
                         if theme::primary_button(ui, Key::SetupContinue.text(self.language))
                             .clicked()
                         {
-                            self.page = SettingsPage::Setup;
+                            open_setup = true;
                         }
                     });
                 });
-                theme::progress_bar(ui, done as f32 / total as f32);
-                ui.add_space(4.0);
+                theme::progress_line(ui, done as f32 / total as f32, theme::WARNING);
+                ui.add_space(2.0);
                 let next: Vec<&str> = remaining
                     .iter()
                     .map(|item| setup_label(*item, self.language))
@@ -103,133 +168,266 @@ impl SettingsApp {
             }
         });
 
-        ui.add_space(12.0);
-        theme::card(ui, |ui| {
-            theme::section_title(ui, Key::InterfaceLanguage.text(self.language), None);
-            let mut selected = self.draft.config().ui.language;
-            let mut changed = false;
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(Key::InterfaceLanguage.text(self.language)).color(theme::MUTED),
-                );
-                egui::ComboBox::from_id_salt("interface_language")
-                    .selected_text(interface_language_label(self.language, selected))
-                    .width(200.0)
-                    .show_ui(ui, |ui| {
-                        for option in UiLanguage::ALL {
-                            if ui
-                                .selectable_value(
-                                    &mut selected,
-                                    option,
-                                    interface_language_label(self.language, option),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        }
-                    });
-            });
-            theme::help_text(ui, Key::InterfaceLanguageHelp.text(self.language));
-            theme::help_text(ui, Key::InterfaceLanguageGlobal.text(self.language));
-            if changed {
-                select_interface_language(&mut self.draft, &mut self.language, selected);
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
-                    Key::AppTitle.text(self.language).to_owned(),
-                ));
-            }
-        });
+        if pause_clicked {
+            let _ = self.send(UiCommand::Pause);
+        }
+        if resume_clicked {
+            let _ = self.send(UiCommand::Resume);
+        }
+        if reconnect {
+            self.request_capture_with_feedback();
+        }
+        if select_region {
+            self.begin_region_selection();
+        }
+        if open_setup {
+            self.page = SettingsPage::Setup;
+            self.status = None;
+        }
 
-        ui.add_space(12.0);
-        theme::card(ui, |ui| {
-            theme::section_title(ui, Key::OverviewQuickActions.text(self.language), None);
-            ui.horizontal_wrapped(|ui| {
-                let paused = self.paused.load(Ordering::SeqCst);
-                let controls = self.controls_enabled;
-                ui.add_enabled_ui(controls, |ui| {
-                    if theme::secondary_button(
-                        ui,
-                        if paused {
-                            Key::CommonResume.text(self.language)
-                        } else {
-                            Key::CommonPause.text(self.language)
-                        },
-                    )
-                    .clicked()
-                    {
-                        let _ = self.send(if paused {
-                            super::UiCommand::Resume
-                        } else {
-                            super::UiCommand::Pause
-                        });
-                    }
-                    if theme::secondary_button(
-                        ui,
-                        Key::OverviewReconnectCapture.text(self.language),
-                    )
-                    .clicked()
-                    {
-                        self.request_capture_with_feedback();
-                    }
-                });
-                if theme::secondary_button(ui, Key::CommonSelectRegion.text(self.language))
-                    .clicked()
-                {
-                    self.begin_region_selection();
-                }
-            });
-        });
-
-        ui.add_space(12.0);
-        let config = self.draft.config();
+        ui.add_space(16.0);
         let monitor = config
             .capture
             .output
-            .as_deref()
-            .unwrap_or(Key::OverviewAuto.text(self.language))
-            .to_owned();
+            .clone()
+            .unwrap_or_else(|| Key::OverviewAuto.text(self.language).to_owned());
         let region = format!(
-            "x {:.2}, y {:.2}, {:.2}x{:.2}",
-            config.region.x(),
-            config.region.y(),
-            config.region.width(),
-            config.region.height()
+            "{:.0}% × {:.0}% · {:.0}%, {:.0}%",
+            config.region.width() * 100.0,
+            config.region.height() * 100.0,
+            config.region.x() * 100.0,
+            config.region.y() * 100.0
         );
-        let languages = Key::OverviewLanguagePair.format(
-            self.language,
-            &[
-                ("source", config.general.source_language.as_str()),
-                ("target", &config.general.target_language),
-            ],
-        );
-        let models = self.model.state().label(self.language).to_owned();
-        let credential = credential_summary(config, self.language);
-        theme::card(ui, |ui| {
-            theme::section_title(ui, Key::OverviewCurrentConfig.text(self.language), None);
-            theme::value_row(
-                ui,
-                Key::OverviewProfile.text(self.language),
-                self.controller.active_profile_name(),
-            );
-            theme::value_row(ui, Key::OverviewMonitor.text(self.language), monitor);
-            theme::value_row(ui, Key::OverviewRegion.text(self.language), region);
-            theme::value_row(ui, Key::OverviewLanguages.text(self.language), languages);
-            theme::value_row(ui, Key::OverviewModels.text(self.language), models);
-            theme::value_row(ui, "DeepSeek", credential);
-        });
-
-        if !self.controller.warnings().is_empty() {
-            ui.add_space(12.0);
-            theme::card(ui, |ui| {
-                theme::section_title(ui, Key::ConfigWarningsTitle.text(self.language), None);
-                for warning in self.controller.warnings() {
-                    ui.label(RichText::new(warning).small().color(theme::WARNING));
+        let languages = format!("{source} / {target}");
+        let tiles = [
+            (
+                theme::Icon::Monitor,
+                Key::OverviewMonitor.text(self.language),
+                monitor.as_str(),
+                Key::OverviewMonitorDetail.text(self.language),
+                SettingsPage::Capture,
+            ),
+            (
+                theme::Icon::Region,
+                Key::OverviewRegion.text(self.language),
+                region.as_str(),
+                Key::OverviewRegionDetail.text(self.language),
+                SettingsPage::Capture,
+            ),
+            (
+                theme::Icon::Translation,
+                Key::OverviewLanguages.text(self.language),
+                languages.as_str(),
+                Key::OverviewLanguagesDetail.text(self.language),
+                SettingsPage::Translation,
+            ),
+            (
+                theme::Icon::Cpu,
+                Key::OverviewModels.text(self.language),
+                models.as_str(),
+                Key::OverviewModelsDetail.text(self.language),
+                SettingsPage::Capture,
+            ),
+        ];
+        let width = ui.available_width();
+        let columns = if width >= 760.0 { 4 } else { 2 };
+        let gap = 12.0;
+        let tile_width = (width - gap * (columns - 1) as f32) / columns as f32;
+        let mut go_to = None;
+        for row in tiles.chunks(columns) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (icon, label, value, detail, target_page) in row {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(tile_width, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(tile_width);
+                            if theme::stat_tile(
+                                ui,
+                                *icon,
+                                label,
+                                value,
+                                detail,
+                                Key::OverviewChange.text(self.language),
+                            ) {
+                                go_to = Some(*target_page);
+                            }
+                        },
+                    );
                 }
             });
+            ui.add_space(gap);
+        }
+        if let Some(page) = go_to {
+            self.page = page;
+            self.status = None;
+        }
+
+        ui.add_space(4.0);
+        if theme::wide_enough_for_columns(ui.available_width()) {
+            ui.columns(2, |columns| {
+                self.overview_translation_card(&mut columns[0]);
+                self.overview_interface_cards(&mut columns[1]);
+            });
+        } else {
+            self.overview_translation_card(ui);
+            ui.add_space(12.0);
+            self.overview_interface_cards(ui);
         }
     }
 
+    fn overview_translation_card(&mut self, ui: &mut egui::Ui) {
+        let config = self.draft.config().clone();
+        let chain = config.translation.engines.clone();
+        let primary = chain
+            .first()
+            .map(|kind| kind.display_name().to_owned())
+            .unwrap_or_else(|| Key::CommonNone.text(self.language).to_owned());
+        let fallbacks = if chain.len() > 1 {
+            chain[1..]
+                .iter()
+                .map(|kind| kind.display_name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            Key::CommonNone.text(self.language).to_owned()
+        };
+        let style = style_label(config.general.translation_style, self.language);
+        let credential = credential_summary(&config, self.language);
+        let mut open = false;
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(Key::OverviewTranslationTitle.text(self.language))
+                        .size(16.0)
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::link_button(ui, Key::OverviewManage.text(self.language)).clicked() {
+                        open = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            theme::value_row(ui, Key::OverviewPrimaryEngine.text(self.language), primary);
+            theme::value_row(
+                ui,
+                Key::OverviewFallbackEngines.text(self.language),
+                fallbacks,
+            );
+            theme::value_row(ui, Key::OverviewStyle.text(self.language), style);
+            if chain.contains(&EngineKind::OpenAi) {
+                theme::value_row(ui, Key::ApiKeyTitle.text(self.language), credential);
+            }
+        });
+        if open {
+            self.page = SettingsPage::Translation;
+            self.status = None;
+        }
+    }
+
+    fn overview_interface_cards(&mut self, ui: &mut egui::Ui) {
+        let mut selected = self.draft.config().ui.language;
+        let mut changed = false;
+        theme::card(ui, |ui| {
+            theme::section_title(ui, Key::InterfaceLanguage.text(self.language), None);
+            egui::ComboBox::from_id_salt("interface_language")
+                .selected_text(interface_language_label(self.language, selected))
+                .width(200.0)
+                .show_ui(ui, |ui| {
+                    for option in UiLanguage::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut selected,
+                                option,
+                                interface_language_label(self.language, option),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+            theme::help_text(ui, Key::InterfaceLanguageHelp.text(self.language));
+            theme::help_text(ui, Key::InterfaceLanguageGlobal.text(self.language));
+        });
+        if changed {
+            select_interface_language(&mut self.draft, &mut self.language, selected);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
+                Key::AppTitle.text(self.language).to_owned(),
+            ));
+        }
+
+        ui.add_space(12.0);
+        let warnings = self.controller.warnings().to_vec();
+        theme::card(ui, |ui| {
+            theme::section_title(ui, Key::CommonWarnings.text(self.language), None);
+            if warnings.is_empty() {
+                ui.horizontal(|ui| {
+                    theme::icon_widget(ui, theme::Icon::Check, 15.0, theme::SUCCESS);
+                    ui.label(
+                        RichText::new(Key::OverviewNoWarnings.text(self.language))
+                            .small()
+                            .color(theme::SUCCESS),
+                    );
+                });
+            } else {
+                for warning in &warnings {
+                    ui.horizontal_top(|ui| {
+                        theme::icon_widget(ui, theme::Icon::Info, 14.0, theme::WARNING);
+                        ui.add(
+                            egui::Label::new(RichText::new(warning).small().color(theme::WARNING))
+                                .wrap(),
+                        );
+                    });
+                }
+            }
+        });
+    }
+
     pub(super) fn translation_page(&mut self, ui: &mut egui::Ui) {
+        if theme::wide_enough_for_columns(ui.available_width()) {
+            ui.columns(2, |columns| {
+                self.translation_language_column(&mut columns[0]);
+                self.translation_engine_column(&mut columns[1]);
+            });
+        } else {
+            self.translation_language_column(ui);
+            ui.add_space(12.0);
+            self.translation_engine_column(ui);
+        }
+    }
+
+    fn translation_language_column(&mut self, ui: &mut egui::Ui) {
+        self.translation_languages_card(ui);
+        ui.add_space(12.0);
+        self.translation_style_card(ui);
+        ui.add_space(12.0);
+        self.translation_context_card(ui);
+    }
+
+    fn translation_engine_column(&mut self, ui: &mut egui::Ui) {
+        let chain = self.draft.config().translation.engines.clone();
+        if let Some(first) = chain.first()
+            && !chain.contains(&self.translation_panel)
+        {
+            self.translation_panel = *first;
+        }
+        self.engine_chain_card(ui);
+        ui.add_space(12.0);
+        match self.translation_panel {
+            EngineKind::OpenAi => self.openai_engine_panel(ui),
+            EngineKind::Ollama => self.ollama_engine_panel(ui),
+            EngineKind::Deepl => self.deepl_engine_panel(ui),
+            EngineKind::Google => self.google_engine_panel(ui),
+            EngineKind::Bergamot => self.bergamot_engine_panel(ui),
+        }
+    }
+
+    fn translation_languages_card(&mut self, ui: &mut egui::Ui) {
         let mut source = self.draft.config().general.source_language;
         let mut target = self.draft.config().general.target_language.clone();
         let target_error = if self.draft.last_error_field() == Some("target_language") {
@@ -237,11 +435,17 @@ impl SettingsApp {
         } else {
             None
         };
+        let mut confirm = false;
         theme::card(ui, |ui| {
             theme::section_title(
                 ui,
                 Key::TranslationLanguagesTitle.text(self.language),
                 Some(Key::TranslationLanguagesHelp.text(self.language)),
+            );
+            ui.label(
+                RichText::new(Key::TranslationSourceLabel.text(self.language))
+                    .small()
+                    .color(theme::MUTED),
             );
             if theme::segmented(
                 ui,
@@ -262,44 +466,46 @@ impl SettingsApp {
                     .edit(|config| config.general.source_language = source);
             }
             ui.add_space(10.0);
+            ui.label(
+                RichText::new(Key::TargetLanguageLabel.text(self.language))
+                    .small()
+                    .color(theme::MUTED),
+            );
             let current_target = target.clone();
             let known_label = target_language_label(&target, self.language);
             let mut target_custom = self.target_language_custom;
             let custom_mode = target_custom || known_label.is_none();
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(Key::TargetLanguageLabel.text(self.language)).color(theme::MUTED),
-                );
-                let selected_text =
-                    target_language_selected_text(&target, custom_mode, self.language);
-                egui::ComboBox::from_id_salt("target_language")
-                    .selected_text(selected_text)
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for code in TARGET_LANGUAGES {
-                            let selected = !custom_mode && target == *code;
-                            let label = target_language_label(code, self.language)
-                                .expect("common target language");
-                            if ui
-                                .selectable_label(selected, format!("{label} ({code})"))
-                                .clicked()
-                            {
-                                target = (*code).to_owned();
-                                target_custom = false;
-                            }
-                        }
-                        ui.separator();
+            egui::ComboBox::from_id_salt("target_language")
+                .selected_text(target_language_selected_text(
+                    &target,
+                    custom_mode,
+                    self.language,
+                ))
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for code in TARGET_LANGUAGES {
+                        let selected = !custom_mode && target == *code;
+                        let label = target_language_label(code, self.language)
+                            .expect("common target language");
                         if ui
-                            .selectable_label(
-                                custom_mode,
-                                Key::TargetLanguageCustom.text(self.language),
-                            )
+                            .selectable_label(selected, format!("{label} ({code})"))
                             .clicked()
                         {
-                            target_custom = true;
+                            target = (*code).to_owned();
+                            target_custom = false;
                         }
-                    });
-            });
+                    }
+                    ui.separator();
+                    if ui
+                        .selectable_label(
+                            custom_mode,
+                            Key::TargetLanguageCustom.text(self.language),
+                        )
+                        .clicked()
+                    {
+                        target_custom = true;
+                    }
+                });
             if custom_mode {
                 ui.add(
                     TextEdit::singleline(&mut target)
@@ -316,30 +522,70 @@ impl SettingsApp {
             if let Some(error) = &target_error {
                 ui.label(RichText::new(error).small().color(theme::ERROR));
             }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
                 if theme::secondary_button(ui, Key::TranslationConfirmPair.text(self.language))
                     .clicked()
                 {
-                    self.confirm_languages();
+                    confirm = true;
                 }
-                if !self.draft.config().setup.languages_confirmed {
-                    theme::status_chip(
-                        ui,
-                        Key::TranslationUnconfirmed.text(self.language),
-                        theme::WARNING,
-                    );
-                } else {
+                if self.draft.config().setup.languages_confirmed {
                     theme::status_chip(
                         ui,
                         Key::TranslationConfirmed.text(self.language),
                         theme::SUCCESS,
                     );
+                } else {
+                    theme::status_chip(
+                        ui,
+                        Key::TranslationUnconfirmed.text(self.language),
+                        theme::WARNING,
+                    );
                 }
             });
-            ui.add_space(10.0);
-            self.draft.edit_if_changed(|config| {
+        });
+        if confirm {
+            self.confirm_languages();
+        }
+    }
+
+    fn translation_style_card(&mut self, ui: &mut egui::Ui) {
+        let current_style = self.draft.config().general.translation_style;
+        let mut style = current_style;
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                Key::TranslationStyleTitle.text(self.language),
+                Some(Key::TranslationStyleHelp.text(self.language)),
+            );
+            ui.label(
+                RichText::new(Key::TranslationStyleLabel.text(self.language))
+                    .small()
+                    .color(theme::MUTED),
+            );
+            egui::ComboBox::from_id_salt("translation_style")
+                .selected_text(style_label(style, self.language))
+                .width(280.0)
+                .show_ui(ui, |ui| {
+                    for option in TranslationStyle::ALL {
+                        ui.selectable_value(&mut style, option, style_label(option, self.language));
+                    }
+                });
+            ui.add_space(4.0);
+            theme::help_text(ui, style_description(style, self.language));
+            theme::help_text(ui, Key::TranslationStyleFooter.text(self.language));
+        });
+        if style != current_style {
+            self.draft
+                .edit(|config| config.general.translation_style = style);
+        }
+    }
+
+    fn translation_context_card(&mut self, ui: &mut egui::Ui) {
+        self.draft.edit_if_changed(|config| {
+            theme::card(ui, |ui| {
                 let mut changed = false;
+                theme::section_title(ui, Key::TranslationContextTitle.text(self.language), None);
                 changed |= theme::slider_row(
                     ui,
                     Key::TranslationContextLines.text(self.language),
@@ -354,81 +600,30 @@ impl SettingsApp {
                     0..=1000,
                     "",
                 );
-                changed
-            });
-        });
-
-        ui.add_space(12.0);
-        let current_style = self.draft.config().general.translation_style;
-        let mut style = current_style;
-        theme::card(ui, |ui| {
-            theme::section_title(
-                ui,
-                Key::TranslationStyleTitle.text(self.language),
-                Some(Key::TranslationStyleHelp.text(self.language)),
-            );
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(Key::TranslationStyleLabel.text(self.language))
-                        .color(theme::MUTED),
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+                theme::section_title(
+                    ui,
+                    Key::GameInfoTitle.text(self.language),
+                    Some(Key::GameInfoHelp.text(self.language)),
                 );
-                egui::ComboBox::from_id_salt("translation_style")
-                    .selected_text(style_label(style, self.language))
-                    .width(280.0)
-                    .show_ui(ui, |ui| {
-                        for option in TranslationStyle::ALL {
-                            ui.selectable_value(
-                                &mut style,
-                                option,
-                                style_label(option, self.language),
-                            );
-                        }
-                    });
-            });
-            theme::help_text(ui, style_description(style, self.language));
-            theme::help_text(ui, Key::TranslationStyleFooter.text(self.language));
+                changed |= ui
+                    .add(
+                        TextEdit::multiline(&mut config.general.game_notes)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(Key::GameInfoHint.text(self.language)),
+                    )
+                    .changed();
+                theme::help_text(ui, Key::TranslationAdvancedNote.text(self.language));
+                changed
+            })
         });
-        if style != current_style {
-            self.draft
-                .edit(|config| config.general.translation_style = style);
-        }
-
-        ui.add_space(12.0);
-        self.draft.edit_if_changed(|config| {
-            let mut changed = false;
-            theme::section_title(
-                ui,
-                Key::GameInfoTitle.text(self.language),
-                Some(Key::GameInfoHelp.text(self.language)),
-            );
-            changed |= ui
-                .add(
-                    TextEdit::multiline(&mut config.general.game_notes)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(Key::GameInfoHint.text(self.language)),
-                )
-                .changed();
-            changed
-        });
-
-        ui.add_space(12.0);
-        self.engine_chain_card(ui);
-        self.inline_error(ui, "translation.engines");
-
-        ui.add_space(12.0);
-        self.engine_panel_selector(ui);
-        match self.translation_panel {
-            EngineKind::OpenAi => self.openai_engine_panel(ui),
-            EngineKind::Ollama => self.ollama_engine_panel(ui),
-            EngineKind::Deepl => self.deepl_engine_panel(ui),
-            EngineKind::Google => self.google_engine_panel(ui),
-            EngineKind::Bergamot => self.bergamot_engine_panel(ui),
-        }
     }
 
     /// The fallback-chain editor: which engines are enabled, their order, and
-    /// which is primary. The default configuration holds one engine.
+    /// which is primary. Selecting a row opens that engine's settings below.
     fn engine_chain_card(&mut self, ui: &mut egui::Ui) {
         let chain = self.draft.config().translation.engines.clone();
         let mut enable: Option<EngineKind> = None;
@@ -443,78 +638,127 @@ impl SettingsApp {
                 Key::EnginesTitle.text(self.language),
                 Some(Key::EnginesHelp.text(self.language)),
             );
-            for (index, kind) in chain.iter().enumerate() {
-                ui.horizontal_wrapped(|ui| {
-                    if index == 0 {
-                        theme::status_chip(
-                            ui,
-                            Key::EnginePrimary.text(self.language),
-                            theme::ACCENT,
-                        );
-                    } else {
-                        theme::status_chip(
-                            ui,
-                            &Key::EngineFallback
-                                .format(self.language, &[("index", &index.to_string())]),
-                            theme::MUTED,
-                        );
-                    }
-                    ui.label(
-                        RichText::new(kind.display_name())
-                            .strong()
-                            .color(theme::TEXT),
-                    );
-                    ui.add_enabled_ui(index > 0, |ui| {
-                        if theme::ghost_button(ui, Key::EngineMoveUp.text(self.language))
-                            .on_hover_text(Key::EngineMoveUpHelp.text(self.language))
-                            .clicked()
-                        {
-                            moves.push((*kind, true));
-                        }
-                    });
-                    ui.add_enabled_ui(index + 1 < chain.len(), |ui| {
-                        if theme::ghost_button(ui, Key::EngineMoveDown.text(self.language))
-                            .on_hover_text(Key::EngineMoveDownHelp.text(self.language))
-                            .clicked()
-                        {
-                            moves.push((*kind, false));
-                        }
-                    });
-                    if index > 0
-                        && theme::secondary_button(ui, Key::EngineMakePrimary.text(self.language))
-                            .clicked()
-                    {
-                        make_primary = Some(*kind);
-                    }
-                    if theme::secondary_button(ui, Key::EngineConfigure.text(self.language))
-                        .clicked()
-                    {
-                        configure = Some(*kind);
-                    }
-                    let can_disable = chain.len() > 1;
-                    if ui
-                        .add_enabled(
-                            can_disable,
-                            Button::new(Key::EngineDisable.text(self.language)),
-                        )
-                        .clicked()
-                    {
-                        disable = Some(*kind);
-                    }
-                });
+            if chain.is_empty() {
+                theme::help_text(ui, Key::TranslationNoEngines.text(self.language));
             }
-            ui.add_space(8.0);
+            for (index, kind) in chain.iter().enumerate() {
+                let selected = self.translation_panel == *kind;
+                let row_width = ui.available_width();
+                let row = Frame::new()
+                    .fill(if selected {
+                        theme::ACCENT_SOFT
+                    } else {
+                        theme::SURFACE_ALT
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            theme::ACCENT.gamma_multiply(0.55)
+                        } else {
+                            theme::BORDER
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_min_width((row_width - 24.0).max(0.0));
+                        ui.horizontal(|ui| {
+                            engine_index_badge(ui, index, selected);
+                            ui.add_space(2.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new(kind.display_name())
+                                        .strong()
+                                        .color(theme::TEXT),
+                                );
+                                let role = if index == 0 {
+                                    Key::EnginePrimary.text(self.language).to_owned()
+                                } else {
+                                    Key::EngineFallback
+                                        .format(self.language, &[("index", &index.to_string())])
+                                };
+                                ui.label(RichText::new(role).small().color(if index == 0 {
+                                    theme::ACCENT
+                                } else {
+                                    theme::MUTED
+                                }));
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.menu_button(RichText::new("…").color(theme::MUTED), |ui| {
+                                    if ui
+                                        .button(Key::EngineConfigure.text(self.language))
+                                        .clicked()
+                                    {
+                                        configure = Some(*kind);
+                                        ui.close();
+                                    }
+                                    if index > 0
+                                        && ui
+                                            .button(Key::EngineMakePrimary.text(self.language))
+                                            .clicked()
+                                    {
+                                        make_primary = Some(*kind);
+                                        ui.close();
+                                    }
+                                    if chain.len() > 1
+                                        && ui
+                                            .button(Key::EngineDisable.text(self.language))
+                                            .clicked()
+                                    {
+                                        disable = Some(*kind);
+                                        ui.close();
+                                    }
+                                });
+                                if theme::icon_button(
+                                    ui,
+                                    theme::Icon::Down,
+                                    index + 1 < chain.len(),
+                                    Key::EngineMoveDownHelp.text(self.language),
+                                )
+                                .clicked()
+                                {
+                                    moves.push((*kind, false));
+                                }
+                                if theme::icon_button(
+                                    ui,
+                                    theme::Icon::Up,
+                                    index > 0,
+                                    Key::EngineMoveUpHelp.text(self.language),
+                                )
+                                .clicked()
+                                {
+                                    moves.push((*kind, true));
+                                }
+                            });
+                        });
+                    });
+                let response = ui.interact(
+                    row.response.rect,
+                    ui.scope_id().with(("engine_row", kind.as_str())),
+                    Sense::click(),
+                );
+                if response.clicked() {
+                    configure = Some(*kind);
+                }
+                ui.add_space(8.0);
+            }
             let available: Vec<EngineKind> = EngineKind::ALL
                 .into_iter()
                 .filter(|kind| !chain.contains(kind))
                 .collect();
             if !available.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(Key::TranslationAddEngine.text(self.language))
+                        .small()
+                        .color(theme::FAINT),
+                );
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(Key::EngineEnable.text(self.language)).color(theme::MUTED),
-                    );
                     for kind in available {
-                        if theme::secondary_button(ui, kind.display_name()).clicked() {
+                        if theme::secondary_button(ui, format!("+ {}", kind.display_name()))
+                            .clicked()
+                        {
                             enable = Some(kind);
                         }
                     }
@@ -522,6 +766,7 @@ impl SettingsApp {
             } else {
                 theme::help_text(ui, Key::EngineAllEnabled.text(self.language));
             }
+            theme::help_text(ui, Key::TranslationEngineRowHelp.text(self.language));
             theme::help_text(ui, Key::EngineChainHelp.text(self.language));
         });
 
@@ -553,46 +798,6 @@ impl SettingsApp {
         if let Some(kind) = configure {
             self.translation_panel = kind;
         }
-    }
-
-    /// Switches which engine's settings panel is shown.
-    fn engine_panel_selector(&mut self, ui: &mut egui::Ui) {
-        let chain = self.draft.config().translation.engines.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(Key::EngineSettings.text(self.language)).color(theme::MUTED));
-            for kind in chain {
-                let selected = self.translation_panel == kind;
-                let label = if selected {
-                    RichText::new(kind.display_name())
-                        .strong()
-                        .color(theme::TEXT)
-                } else {
-                    RichText::new(kind.display_name()).color(theme::MUTED)
-                };
-                if ui
-                    .add(
-                        Button::new(label)
-                            .fill(if selected {
-                                theme::SURFACE
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(egui::Stroke::new(
-                                1.0,
-                                if selected {
-                                    theme::ACCENT
-                                } else {
-                                    theme::BORDER
-                                },
-                            ))
-                            .corner_radius(egui::CornerRadius::same(6)),
-                    )
-                    .clicked()
-                {
-                    self.translation_panel = kind;
-                }
-            }
-        });
     }
 
     fn openai_engine_panel(&mut self, ui: &mut egui::Ui) {
@@ -1142,7 +1347,7 @@ impl SettingsApp {
                         .color(theme::WARNING),
                 );
             }
-            theme::value_row(ui, Key::Location.text(self.language), &location);
+            theme::value_block(ui, Key::Location.text(self.language), &location);
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
@@ -1187,7 +1392,7 @@ impl SettingsApp {
                     engine_download = true;
                 }
             });
-            theme::value_row(ui, Key::Binary.text(self.language), &bin_path);
+            theme::value_block(ui, Key::Binary.text(self.language), &bin_path);
             if !engine_installed {
                 theme::help_text(ui, Key::BergamotEngineHelp.text(self.language));
             }
@@ -1208,82 +1413,147 @@ impl SettingsApp {
     }
 
     pub(super) fn capture_page(&mut self, ui: &mut egui::Ui) {
+        if theme::wide_enough_for_columns(ui.available_width()) {
+            ui.columns(2, |columns| {
+                self.capture_permission_card(&mut columns[0]);
+                columns[0].add_space(12.0);
+                self.capture_region_card(&mut columns[0]);
+                self.capture_rate_card(&mut columns[1]);
+                columns[1].add_space(12.0);
+                self.capture_models_card(&mut columns[1]);
+            });
+        } else {
+            self.capture_permission_card(ui);
+            ui.add_space(12.0);
+            self.capture_region_card(ui);
+            ui.add_space(12.0);
+            self.capture_rate_card(ui);
+            ui.add_space(12.0);
+            self.capture_models_card(ui);
+        }
+    }
+
+    fn capture_permission_card(&mut self, ui: &mut egui::Ui) {
         let granted = self.capture_granted.load(Ordering::SeqCst);
         let renewal = self.grant_renewal_pending;
         let (permission_label, permission_help) =
             super::capture_permission_state(self.language, granted, renewal);
         let runtime = self.runtime_status_text();
+        let runtime_error = matches!(TrayStatus::from_code(runtime.trim()), TrayStatus::Error(_));
+        let mut request = false;
         theme::card(ui, |ui| {
             theme::section_title(
                 ui,
                 Key::CapturePermissionTitle.text(self.language),
                 Some(Key::CapturePermissionHelp.text(self.language)),
             );
-            if granted {
-                theme::status_chip(ui, permission_label, theme::SUCCESS);
-            } else {
-                theme::status_chip(ui, permission_label, theme::WARNING);
-            }
+            theme::status_chip_dot(
+                ui,
+                permission_label,
+                if granted {
+                    theme::SUCCESS
+                } else {
+                    theme::WARNING
+                },
+            );
+            ui.add_space(5.0);
             theme::help_text(ui, permission_help);
-            ui.add_space(8.0);
+            ui.add_space(7.0);
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(self.controls_enabled, |ui| {
-                    if theme::secondary_button(
-                        ui,
-                        if matches!(TrayStatus::from_code(runtime.trim()), TrayStatus::Error(_)) {
-                            Key::SetupReconnect.text(self.language)
-                        } else {
-                            Key::SetupRequestCapture.text(self.language)
-                        },
-                    )
-                    .clicked()
-                    {
-                        self.request_capture_with_feedback();
+                    let button = if runtime_error {
+                        theme::secondary_button(ui, Key::SetupReconnect.text(self.language))
+                    } else if granted {
+                        theme::secondary_button(ui, Key::SetupRequestAgain.text(self.language))
+                    } else {
+                        theme::primary_button(ui, Key::SetupRequestCapture.text(self.language))
+                    };
+                    if button.clicked() {
+                        request = true;
                     }
                 });
-                if matches!(TrayStatus::from_code(runtime.trim()), TrayStatus::Error(_)) {
-                    ui.label(RichText::new(runtime).small().color(theme::ERROR));
+                if runtime_error {
+                    ui.label(RichText::new(&runtime).small().color(theme::ERROR));
                 }
             });
         });
+        if request {
+            self.request_capture_with_feedback();
+        }
+    }
 
-        ui.add_space(12.0);
+    fn capture_region_card(&mut self, ui: &mut egui::Ui) {
         let saved = self.draft.config().region.clone();
         let confirmed = self.draft.config().setup.region_confirmed;
         let previous_output = self.draft.config().capture.output.clone();
-        let mut selected_output = self.draft.config().capture.output.clone();
+        let mut selected_output = previous_output.clone();
         let output_names: Vec<String> = self
             .outputs
             .iter()
             .map(|output| output.name().to_owned())
             .collect();
+        let preview_output = self
+            .outputs
+            .iter()
+            .find(|output| Some(output.name()) == selected_output.as_deref())
+            .or_else(|| self.outputs.first())
+            .cloned();
+        let aspect = preview_output
+            .as_ref()
+            .map(|output| output.logical_width() as f32 / output.logical_height().max(1) as f32)
+            .unwrap_or(16.0 / 9.0);
+        let pixel_rect = preview_output.as_ref().and_then(|output| {
+            saved
+                .to_pixel_rect(output.logical_width(), output.logical_height())
+                .ok()
+        });
         let picker_active = self.picker_active();
         let picker_status = self.picker_status();
         let picker_error = self.picker_message_is_error();
+        let mut select = false;
         theme::card(ui, |ui| {
             theme::section_title(
                 ui,
                 Key::CaptureRegionTitle.text(self.language),
                 Some(Key::CaptureRegionHelp.text(self.language)),
             );
-            theme::value_row(
-                ui,
-                Key::CaptureSavedRegion.text(self.language),
-                format!(
-                    "x {:.3}, y {:.3}, {:.3}x{:.3}",
-                    saved.x(),
-                    saved.y(),
-                    saved.width(),
-                    saved.height()
-                ),
-            );
-            if !saved.cutouts().is_empty() {
-                theme::value_row(
-                    ui,
-                    Key::CaptureExcludedPieces.text(self.language),
-                    saved.cutouts().len().to_string(),
-                );
+            if output_names.is_empty() {
+                theme::help_text(ui, Key::CaptureNoOutputs.text(self.language));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(Key::CaptureMonitor.text(self.language)).color(theme::MUTED),
+                    );
+                    egui::ComboBox::from_id_salt("capture_output")
+                        .selected_text(
+                            selected_output
+                                .as_deref()
+                                .unwrap_or(Key::OverviewAuto.text(self.language)),
+                        )
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut selected_output,
+                                None,
+                                Key::OverviewAuto.text(self.language),
+                            );
+                            for name in &output_names {
+                                ui.selectable_value(&mut selected_output, Some(name.clone()), name);
+                            }
+                        });
+                });
             }
+            ui.add_space(8.0);
+            theme::monitor_region_preview(
+                ui,
+                aspect,
+                saved.x() as f32,
+                saved.y() as f32,
+                saved.width() as f32,
+                saved.height() as f32,
+            );
+            theme::help_text(ui, Key::CaptureRegionPreviewHelp.text(self.language));
+            ui.add_space(6.0);
             if confirmed {
                 theme::status_chip(
                     ui,
@@ -1297,52 +1567,37 @@ impl SettingsApp {
                     theme::WARNING,
                 );
             }
-            ui.add_space(8.0);
-            if !output_names.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(Key::CaptureMonitor.text(self.language)).color(theme::MUTED),
-                    );
-                    egui::ComboBox::from_id_salt("capture_output")
-                        .selected_text(
-                            selected_output
-                                .as_deref()
-                                .unwrap_or(Key::OverviewAuto.text(self.language)),
-                        )
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut selected_output,
-                                None,
-                                Key::OverviewAuto.text(self.language),
-                            );
-                            for name in &output_names {
-                                ui.selectable_value(&mut selected_output, Some(name.clone()), name);
-                            }
-                        });
-                });
-                if selected_output != self.draft.config().capture.output {
-                    let needs_renewal = super::monitor_change_needs_renewal(
-                        previous_output.as_deref(),
-                        selected_output.as_deref(),
-                    );
-                    self.draft
-                        .edit(|config| config.capture.output = selected_output.clone());
-                    if self.draft.save(&mut self.controller) {
-                        if needs_renewal {
-                            self.capture_granted.store(false, Ordering::SeqCst);
-                            self.grant_renewal_pending = true;
-                            self.status = Some(
-                                Key::CaptureMonitorSavedRenewal
-                                    .text(self.language)
-                                    .to_owned(),
-                            );
-                        } else {
-                            self.status =
-                                Some(Key::CaptureMonitorSaved.text(self.language).to_owned());
-                        }
-                        let _ = self.send(super::UiCommand::SettingsChanged);
-                    }
-                }
+            ui.add_space(4.0);
+            theme::value_row(
+                ui,
+                Key::CaptureRegionFractions.text(self.language),
+                format!(
+                    "x {:.3}, y {:.3}, {:.3} × {:.3}",
+                    saved.x(),
+                    saved.y(),
+                    saved.width(),
+                    saved.height()
+                ),
+            );
+            if let Some(rect) = pixel_rect {
+                theme::value_row(
+                    ui,
+                    Key::CaptureRegionPixels.text(self.language),
+                    format!(
+                        "x {}, y {}, {} × {}",
+                        rect.x(),
+                        rect.y(),
+                        rect.width(),
+                        rect.height()
+                    ),
+                );
+            }
+            if !saved.cutouts().is_empty() {
+                theme::value_row(
+                    ui,
+                    Key::CaptureExcludedPieces.text(self.language),
+                    saved.cutouts().len().to_string(),
+                );
             }
             ui.add_space(6.0);
             let label = if picker_active {
@@ -1350,9 +1605,16 @@ impl SettingsApp {
             } else {
                 Key::SetupSelectOnScreen.text(self.language)
             };
-            if ui.add_enabled(!picker_active, Button::new(label)).clicked() {
-                self.begin_region_selection();
-            }
+            ui.add_enabled_ui(!picker_active, |ui| {
+                let button = if confirmed {
+                    theme::secondary_button(ui, label)
+                } else {
+                    theme::primary_button(ui, label)
+                };
+                if button.clicked() {
+                    select = true;
+                }
+            });
             if let Some(message) = picker_status {
                 let color = if picker_error {
                     theme::ERROR
@@ -1366,23 +1628,53 @@ impl SettingsApp {
             theme::help_text(ui, Key::CapturePickerHelp.text(self.language));
         });
 
-        ui.add_space(12.0);
-        self.draft.edit_if_changed(|config| {
-            let mut changed = false;
-            theme::section_title(ui, Key::CaptureRateTitle.text(self.language), None);
-            changed |= theme::slider_row(
-                ui,
-                Key::CaptureFps.text(self.language),
-                &mut config.capture.fps,
-                1..=10,
-                "",
+        if selected_output != previous_output {
+            let needs_renewal = super::monitor_change_needs_renewal(
+                previous_output.as_deref(),
+                selected_output.as_deref(),
             );
-            changed
-        });
+            self.draft
+                .edit(|config| config.capture.output = selected_output.clone());
+            if self.draft.save(&mut self.controller) {
+                if needs_renewal {
+                    self.capture_granted.store(false, Ordering::SeqCst);
+                    self.grant_renewal_pending = true;
+                    self.status = Some(
+                        Key::CaptureMonitorSavedRenewal
+                            .text(self.language)
+                            .to_owned(),
+                    );
+                } else {
+                    self.status = Some(Key::CaptureMonitorSaved.text(self.language).to_owned());
+                }
+                let _ = self.send(UiCommand::SettingsChanged);
+            }
+        }
+        if select {
+            self.begin_region_selection();
+        }
+    }
 
+    fn capture_rate_card(&mut self, ui: &mut egui::Ui) {
+        self.draft.edit_if_changed(|config| {
+            theme::card(ui, |ui| {
+                let mut changed = false;
+                theme::section_title(ui, Key::CaptureRateTitle.text(self.language), None);
+                changed |= theme::slider_row(
+                    ui,
+                    Key::CaptureFps.text(self.language),
+                    &mut config.capture.fps,
+                    1..=10,
+                    Key::UnitFps.text(self.language),
+                );
+                changed
+            })
+        });
         self.inline_error(ui, "capture.");
-        ui.add_space(12.0);
-        let model_label = self.model.state().label(self.language).to_owned();
+    }
+
+    fn capture_models_card(&mut self, ui: &mut egui::Ui) {
+        let model_label = self.model.state().label(self.language);
         let model_progress = self.model.state().progress();
         let location = self
             .manager
@@ -1400,14 +1692,16 @@ impl SettingsApp {
             );
             ui.label(RichText::new(model_label).color(theme::TEXT));
             if let Some(progress) = model_progress {
+                ui.add_space(4.0);
                 theme::progress_bar(ui, progress);
             }
             if let Some(error) = &model_error {
                 ui.label(RichText::new(error).small().color(theme::ERROR));
             }
             if let Some(location) = &location {
-                theme::value_row(ui, Key::Location.text(self.language), location);
+                theme::value_block(ui, Key::Location.text(self.language), location);
             }
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
@@ -1495,222 +1789,242 @@ impl SettingsApp {
                 self.draft
                     .edit(|config| config.overlay.backend = overlay_backend);
             }
+            theme::help_text(ui, Key::AdvancedCaptureHelp.text(self.language));
         });
 
         self.inline_error(ui, "capture.backend");
         self.inline_error(ui, "overlay.backend");
+
         ui.add_space(12.0);
         self.draft.edit_if_changed(|config| {
-            let mut changed = false;
-            theme::section_title(ui, Key::PipelineTitle.text(self.language), None);
-            changed |= theme::slider_row(
-                ui,
-                Key::PipelineSettle.text(self.language),
-                &mut config.pipeline.settle_ms,
-                0..=10_000,
-                "",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::PipelineGrowth.text(self.language),
-                &mut config.pipeline.growth_settle_ms,
-                0..=10_000,
-                "",
-            );
-            theme::help_text(ui, Key::PipelineSettleHelp.text(self.language));
-            if config.dialogue.text_reveal == TextRevealMode::Instant {
-                theme::help_text(ui, Key::PipelineInstantHelp.text(self.language));
-            }
-            changed |= theme::slider_row(
-                ui,
-                Key::PipelineSimilarity.text(self.language),
-                &mut config.pipeline.similarity,
-                0.0..=1.0,
-                "",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::PipelineLinger.text(self.language),
-                &mut config.pipeline.linger_ms,
-                0..=60_000,
-                "",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::PipelineMinText.text(self.language),
-                &mut config.pipeline.min_text_chars,
-                0..=100,
-                "",
-            );
-            theme::help_text(ui, Key::PipelineMinTextHelp.text(self.language));
-            changed |= theme::slider_row(
-                ui,
-                Key::PipelineMaxPending.text(self.language),
-                &mut config.dialogue.max_pending_lines,
-                1..=64,
-                "",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::PipelineMaxInFlight.text(self.language),
-                &mut config.translation.max_in_flight,
-                1..=5,
-                "",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::PipelineTimeout.text(self.language),
-                &mut config.translation.openai.timeout_ms,
-                500..=60_000,
-                "",
-            );
-            changed
+            theme::card(ui, |ui| {
+                let mut changed = false;
+                theme::section_title(ui, Key::PipelineTitle.text(self.language), None);
+                theme::help_text(ui, Key::AdvancedPipelineHelp.text(self.language));
+                changed |= theme::slider_row(
+                    ui,
+                    Key::PipelineSettle.text(self.language),
+                    &mut config.pipeline.settle_ms,
+                    0..=10_000,
+                    Key::UnitMs.text(self.language),
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::PipelineGrowth.text(self.language),
+                    &mut config.pipeline.growth_settle_ms,
+                    0..=10_000,
+                    Key::UnitMs.text(self.language),
+                );
+                theme::help_text(ui, Key::PipelineSettleHelp.text(self.language));
+                if config.dialogue.text_reveal == TextRevealMode::Instant {
+                    theme::help_text(ui, Key::PipelineInstantHelp.text(self.language));
+                }
+                changed |= theme::slider_row(
+                    ui,
+                    Key::PipelineSimilarity.text(self.language),
+                    &mut config.pipeline.similarity,
+                    0.0..=1.0,
+                    "",
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::PipelineLinger.text(self.language),
+                    &mut config.pipeline.linger_ms,
+                    0..=60_000,
+                    Key::UnitMs.text(self.language),
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::PipelineMinText.text(self.language),
+                    &mut config.pipeline.min_text_chars,
+                    0..=100,
+                    "",
+                );
+                theme::help_text(ui, Key::PipelineMinTextHelp.text(self.language));
+                changed |= theme::slider_row(
+                    ui,
+                    Key::PipelineMaxPending.text(self.language),
+                    &mut config.dialogue.max_pending_lines,
+                    1..=64,
+                    "",
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::PipelineMaxInFlight.text(self.language),
+                    &mut config.translation.max_in_flight,
+                    1..=5,
+                    "",
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::PipelineTimeout.text(self.language),
+                    &mut config.translation.openai.timeout_ms,
+                    500..=60_000,
+                    Key::UnitMs.text(self.language),
+                );
+                changed
+            })
         });
 
         ui.add_space(12.0);
-        theme::card(ui, |ui| {
-            theme::section_title(
-                ui,
-                Key::OcrFiltersTitle.text(self.language),
-                Some(Key::OcrFiltersHelp.text(self.language)),
-            );
-            let mut input = std::mem::take(&mut self.filter_patterns_input);
-            let changed = ui
-                .add(
-                    TextEdit::multiline(&mut input)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(r"(?i)\b[A-Z]{2}\s?\d{4}\b"),
-                )
-                .changed();
-            self.filter_patterns_input = input;
-            if changed {
-                let patterns = parse_filter_patterns(&self.filter_patterns_input);
-                if patterns != self.draft.config().pipeline.filter_patterns {
-                    self.draft
-                        .edit(|config| config.pipeline.filter_patterns = patterns);
+        self.draft.edit_if_changed(|config| {
+            theme::card(ui, |ui| {
+                theme::section_title(
+                    ui,
+                    Key::OcrFiltersTitle.text(self.language),
+                    Some(Key::OcrFiltersHelp.text(self.language)),
+                );
+                let mut input = std::mem::take(&mut self.filter_patterns_input);
+                let changed = ui
+                    .add(
+                        TextEdit::multiline(&mut input)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(r"(?i)\b[A-Z]{2}\s?\d{4}\b"),
+                    )
+                    .changed();
+                self.filter_patterns_input = input;
+                if changed {
+                    let patterns = parse_filter_patterns(&self.filter_patterns_input);
+                    if patterns != config.pipeline.filter_patterns {
+                        config.pipeline.filter_patterns = patterns;
+                    }
                 }
-            }
-            theme::help_text(ui, Key::OcrFiltersFieldHelp.text(self.language));
-            theme::help_text(ui, Key::OcrFiltersExample.text(self.language));
+                theme::help_text(ui, Key::OcrFiltersFieldHelp.text(self.language));
+                theme::help_text(ui, Key::OcrFiltersExample.text(self.language));
+                changed
+            })
         });
         self.inline_error(ui, "pipeline.filter_patterns");
 
         ui.add_space(12.0);
         self.draft.edit_if_changed(|config| {
-            let mut changed = false;
-            theme::section_title(
-                ui,
-                Key::IdleTitle.text(self.language),
-                Some(Key::IdleGlobalHelp.text(self.language)),
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::IdleEnter.text(self.language),
-                &mut config.pipeline.idle_enter_threshold,
-                0.0..=1.0,
-                "",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::IdleUnlock.text(self.language),
-                &mut config.pipeline.idle_unlock_threshold,
-                0.0..=1.0,
-                "",
-            );
-            theme::help_text(ui, Key::IdleUnlockHelp.text(self.language));
-            changed |= theme::slider_row(
-                ui,
-                Key::IdleTextSimilarity.text(self.language),
-                &mut config.pipeline.idle_text_similarity,
-                0.0..=1.0,
-                "",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::IdlePasses.text(self.language),
-                &mut config.pipeline.idle_passes,
-                1..=10,
-                "",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::IdleMinTime.text(self.language),
-                &mut config.pipeline.idle_min_ms,
-                0..=60_000,
-                " мс",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::IdleSample.text(self.language),
-                &mut config.pipeline.idle_sample_ms,
-                200..=10_000,
-                " мс",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::IdleDeepSample.text(self.language),
-                &mut config.pipeline.idle_deep_sample_ms,
-                500..=30_000,
-                " мс",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::IdleBurst.text(self.language),
-                &mut config.pipeline.idle_burst_samples,
-                1..=64,
-                "",
-            );
-            theme::help_text(ui, Key::IdleHelp.text(self.language));
-            changed
+            theme::card(ui, |ui| {
+                let mut changed = false;
+                theme::section_title(
+                    ui,
+                    Key::IdleTitle.text(self.language),
+                    Some(Key::IdleGlobalHelp.text(self.language)),
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::IdleEnter.text(self.language),
+                    &mut config.pipeline.idle_enter_threshold,
+                    0.0..=1.0,
+                    "",
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::IdleUnlock.text(self.language),
+                    &mut config.pipeline.idle_unlock_threshold,
+                    0.0..=1.0,
+                    "",
+                );
+                theme::help_text(ui, Key::IdleUnlockHelp.text(self.language));
+                changed |= theme::slider_row(
+                    ui,
+                    Key::IdleTextSimilarity.text(self.language),
+                    &mut config.pipeline.idle_text_similarity,
+                    0.0..=1.0,
+                    "",
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::IdlePasses.text(self.language),
+                    &mut config.pipeline.idle_passes,
+                    1..=10,
+                    "",
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::IdleMinTime.text(self.language),
+                    &mut config.pipeline.idle_min_ms,
+                    0..=60_000,
+                    Key::UnitMs.text(self.language),
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::IdleSample.text(self.language),
+                    &mut config.pipeline.idle_sample_ms,
+                    200..=10_000,
+                    Key::UnitMs.text(self.language),
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::IdleDeepSample.text(self.language),
+                    &mut config.pipeline.idle_deep_sample_ms,
+                    500..=30_000,
+                    Key::UnitMs.text(self.language),
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::IdleBurst.text(self.language),
+                    &mut config.pipeline.idle_burst_samples,
+                    1..=64,
+                    "",
+                );
+                theme::help_text(ui, Key::IdleHelp.text(self.language));
+                changed
+            })
         });
 
         self.inline_error(ui, "pipeline.");
         self.inline_error(ui, "dialogue.");
         self.inline_error(ui, "translation.");
+
         ui.add_space(12.0);
         self.draft.edit_if_changed(|config| {
-            let mut changed = false;
-            theme::section_title(ui, Key::AdvancedOcrTitle.text(self.language), None);
-            theme::value_row(
-                ui,
-                Key::OcrEngine.text(self.language),
-                match config.ocr.engine {
-                    OcrEngineKind::PpocrV6 => "PP-OCRv6",
-                },
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::OcrConfidence.text(self.language),
-                &mut config.ocr.confidence,
-                0.0..=1.0,
-                "",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::OcrMinChars.text(self.language),
-                &mut config.ocr.min_chars,
-                1..=100,
-                "",
-            );
-            changed |= theme::slider_row(
-                ui,
-                Key::OcrThreads.text(self.language),
-                &mut config.ocr.threads,
-                1..=16,
-                "",
-            );
-            changed
+            theme::card(ui, |ui| {
+                let mut changed = false;
+                theme::section_title(
+                    ui,
+                    Key::AdvancedOcrTitle.text(self.language),
+                    Some(Key::AdvancedOcrHelp.text(self.language)),
+                );
+                theme::value_row(
+                    ui,
+                    Key::OcrEngine.text(self.language),
+                    match config.ocr.engine {
+                        OcrEngineKind::PpocrV6 => "PP-OCRv6",
+                    },
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::OcrConfidence.text(self.language),
+                    &mut config.ocr.confidence,
+                    0.0..=1.0,
+                    "",
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::OcrMinChars.text(self.language),
+                    &mut config.ocr.min_chars,
+                    1..=100,
+                    "",
+                );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::OcrThreads.text(self.language),
+                    &mut config.ocr.threads,
+                    1..=16,
+                    "",
+                );
+                changed
+            })
         });
-
         self.inline_error(ui, "ocr.");
+
         ui.add_space(12.0);
         let path = self.controller.path().display().to_string();
         let warnings = self.controller.warnings().to_vec();
         let runtime = self.runtime_status_text();
         theme::card(ui, |ui| {
-            theme::section_title(ui, Key::DiagnosticsTitle.text(self.language), None);
-            theme::value_row(ui, Key::ConfigFile.text(self.language), path);
+            theme::section_title(
+                ui,
+                Key::DiagnosticsTitle.text(self.language),
+                Some(Key::AdvancedDiagnosticsHelp.text(self.language)),
+            );
+            theme::value_block(ui, Key::ConfigFile.text(self.language), path);
             if theme::ghost_button(ui, Key::OpenConfigFolder.text(self.language)).clicked()
                 && let Some(dir) = self.controller.path().parent()
             {
@@ -1739,101 +2053,205 @@ impl SettingsApp {
         let active_name = self.controller.active_profile_name().to_owned();
         let setup = self.controller.config().setup.clone();
         let summaries = self.controller.profile_summaries();
+        let ready = setup.region_confirmed && setup.languages_confirmed;
+
+        let mut start_rename = false;
+        let mut save_rename = false;
+        let mut cancel_rename = false;
+        let mut delete = false;
+        let mut select: Option<String> = None;
+        let mut create = false;
+        let mut duplicate = false;
 
         theme::card(ui, |ui| {
-            theme::section_title(
-                ui,
-                Key::ProfilesActiveTitle.text(self.language),
-                Some(Key::ProfilesActiveHelp.text(self.language)),
-            );
-            theme::value_row(ui, Key::ProfilesName.text(self.language), &active_name);
-            theme::value_row(ui, Key::ProfilesSlug.text(self.language), &active_slug);
-            let setup_label = if setup.region_confirmed && setup.languages_confirmed {
-                Key::ProfilesReady.text(self.language)
-            } else {
-                Key::ProfilesNotConfirmed.text(self.language)
-            };
-            theme::value_row(ui, Key::ProfilesSetupState.text(self.language), setup_label);
-        });
-
-        ui.add_space(12.0);
-        theme::card(ui, |ui| {
-            theme::section_title(
-                ui,
-                Key::ProfilesIdleTitle.text(self.language),
-                Some(Key::ProfilesGlobalHelp.text(self.language)),
-            );
-            self.draft.edit_if_changed(|config| {
-                let mut idle = config.dialogue.static_content_idle;
-                if ui
-                    .checkbox(&mut idle, Key::ProfilesIdleToggle.text(self.language))
-                    .changed()
-                {
-                    config.dialogue.static_content_idle = idle;
-                    true
-                } else {
-                    false
-                }
-            });
-            theme::help_text(ui, Key::ProfilesIdleHelp.text(self.language));
-        });
-        self.inline_error(ui, "dialogue.static_content_idle");
-
-        ui.add_space(12.0);
-        theme::card(ui, |ui| {
-            theme::section_title(
-                ui,
-                Key::ProfilesAllTitle.text(self.language),
-                Some(Key::ProfilesAllHelp.text(self.language)),
-            );
-            for summary in &summaries {
-                ui.horizontal(|ui| {
-                    theme::profile_marker(ui, summary.active, self.language);
-                    ui.label(RichText::new(&summary.name).strong().color(theme::TEXT));
-                    ui.label(
-                        RichText::new(format!("({})", summary.slug))
-                            .small()
-                            .color(theme::MUTED),
-                    );
-                    if !summary.valid {
+            ui.horizontal_top(|ui| {
+                theme::profile_marker(ui, true, self.language);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(Key::ProfilesFileError.text(self.language))
-                                .small()
-                                .color(theme::ERROR),
+                            RichText::new(&active_name)
+                                .size(22.0)
+                                .strong()
+                                .color(theme::TEXT),
                         );
-                    } else if !summary.setup_complete {
+                        theme::status_chip(
+                            ui,
+                            Key::CommonActive.text(self.language),
+                            theme::ACCENT,
+                        );
+                    });
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(Key::ProfilesSetupIncompleteChip.text(self.language))
+                            RichText::new(&active_slug)
                                 .small()
-                                .color(theme::WARNING),
+                                .monospace()
+                                .color(theme::FAINT),
                         );
-                    }
-                    if !summary.active
-                        && summary.valid
-                        && theme::secondary_button(ui, Key::ProfilesSelect.text(self.language))
+                        theme::status_chip(
+                            ui,
+                            if ready {
+                                Key::ProfilesReady.text(self.language)
+                            } else {
+                                Key::ProfilesNotConfirmed.text(self.language)
+                            },
+                            if ready {
+                                theme::SUCCESS
+                            } else {
+                                theme::WARNING
+                            },
+                        );
+                    });
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    if active_slug != DEFAULT_PROFILE_SLUG
+                        && theme::danger_button(ui, Key::ProfilesDeleteProfile.text(self.language))
                             .clicked()
                     {
-                        self.select_profile_from_ui(&summary.slug);
+                        delete = true;
+                    }
+                    if theme::secondary_button(ui, Key::ProfilesRenameAction.text(self.language))
+                        .clicked()
+                    {
+                        start_rename = true;
+                    }
+                });
+            });
+            if self.profile_rename_editing {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.profile_rename_input)
+                            .desired_width(280.0)
+                            .hint_text(Key::ProfilesRenameHintInline.text(self.language)),
+                    );
+                    if theme::primary_button(ui, Key::ProfilesSaveRename.text(self.language))
+                        .clicked()
+                    {
+                        save_rename = true;
+                    }
+                    if theme::secondary_button(ui, Key::ProfilesCancelRename.text(self.language))
+                        .clicked()
+                    {
+                        cancel_rename = true;
                     }
                 });
             }
+            ui.add_space(5.0);
+            theme::help_text(ui, Key::ProfilesActiveHelp.text(self.language));
         });
+
+        if start_rename {
+            self.profile_rename_editing = true;
+            self.profile_rename_input = active_name.clone();
+        }
+        if cancel_rename {
+            self.profile_rename_editing = false;
+        }
+        if save_rename && self.rename_active_profile_from_ui() {
+            self.profile_rename_editing = false;
+        }
+        if delete {
+            self.profile_delete = Some(active_slug.clone());
+        }
 
         ui.add_space(12.0);
         theme::card(ui, |ui| {
-            theme::section_title(
-                ui,
-                Key::ProfilesRenameTitle.text(self.language),
-                Some(Key::ProfilesRenameHelp.text(self.language)),
-            );
-            ui.add(
-                TextEdit::singleline(&mut self.profile_rename_input)
-                    .desired_width(320.0)
-                    .hint_text(Key::ProfilesRenameHint.text(self.language)),
-            );
-            if theme::secondary_button(ui, Key::ProfilesRenameAction.text(self.language)).clicked()
-            {
-                self.rename_active_profile_from_ui();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(Key::ProfilesAllTitle.text(self.language))
+                        .size(16.0)
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let count = summaries.len().to_string();
+                    ui.label(
+                        RichText::new(
+                            Key::ProfilesCount.format(self.language, &[("count", &count)]),
+                        )
+                        .small()
+                        .color(theme::FAINT),
+                    );
+                });
+            });
+            theme::help_text(ui, Key::ProfilesSwitchHelp.text(self.language));
+            ui.add_space(4.0);
+            for summary in &summaries {
+                let selected = summary.active;
+                let row_width = ui.available_width();
+                let row = Frame::new()
+                    .fill(if selected {
+                        theme::ACCENT_SOFT
+                    } else {
+                        theme::SURFACE_ALT
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            theme::ACCENT.gamma_multiply(0.4)
+                        } else {
+                            theme::BORDER
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width((row_width - 20.0).max(0.0));
+                        ui.horizontal(|ui| {
+                            theme::profile_marker(ui, summary.active, self.language);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(RichText::new(&summary.name).strong().color(theme::TEXT));
+                                ui.label(
+                                    RichText::new(&summary.slug)
+                                        .small()
+                                        .monospace()
+                                        .color(theme::FAINT),
+                                );
+                            });
+                            if !summary.valid {
+                                theme::status_chip(
+                                    ui,
+                                    Key::ProfilesFileError.text(self.language),
+                                    theme::ERROR,
+                                );
+                            } else if !summary.setup_complete {
+                                theme::status_chip(
+                                    ui,
+                                    Key::ProfilesSetupIncompleteChip.text(self.language),
+                                    theme::WARNING,
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if summary.active {
+                                    theme::status_chip(
+                                        ui,
+                                        Key::ProfilesCurrentChip.text(self.language),
+                                        theme::ACCENT,
+                                    );
+                                } else if summary.valid
+                                    && theme::secondary_button(
+                                        ui,
+                                        Key::ProfilesSelect.text(self.language),
+                                    )
+                                    .clicked()
+                                {
+                                    select = Some(summary.slug.clone());
+                                }
+                            });
+                        });
+                    });
+                let response = ui.interact(
+                    row.response.rect,
+                    ui.scope_id().with(("profile_row", &summary.slug)),
+                    Sense::click(),
+                );
+                if response.clicked() && !summary.active && summary.valid {
+                    select = Some(summary.slug.clone());
+                }
+                ui.add_space(6.0);
             }
         });
 
@@ -1844,55 +2262,92 @@ impl SettingsApp {
                 Key::ProfilesNewTitle.text(self.language),
                 Some(Key::ProfilesNewHelp.text(self.language)),
             );
+            theme::help_text(ui, Key::ProfilesCreateHint.text(self.language));
             ui.add(
                 TextEdit::singleline(&mut self.profile_name_input)
                     .desired_width(320.0)
                     .hint_text(Key::ProfilesNewHint.text(self.language)),
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if theme::primary_button(ui, Key::ProfilesCreate.text(self.language)).clicked() {
-                    self.create_profile_from_ui();
+                    create = true;
                 }
                 if theme::secondary_button(ui, Key::ProfilesDuplicate.text(self.language)).clicked()
                 {
-                    self.duplicate_active_profile_from_ui();
+                    duplicate = true;
                 }
             });
+            theme::help_text(ui, Key::ProfilesDuplicateHint.text(self.language));
         });
 
-        if active_slug != DEFAULT_PROFILE_SLUG {
-            ui.add_space(12.0);
-            if theme::secondary_button(ui, Key::ProfilesDeleteAction.text(self.language)).clicked()
-            {
-                self.profile_delete = Some(active_slug.clone());
-            }
+        ui.add_space(12.0);
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                Key::ProfilesIdleTitle.text(self.language),
+                Some(Key::ProfilesGlobalHelp.text(self.language)),
+            );
+            self.draft.edit_if_changed(|config| {
+                theme::toggle_row(
+                    ui,
+                    Key::ProfilesIdleToggle.text(self.language),
+                    Some(Key::ProfilesIdleHelp.text(self.language)),
+                    &mut config.dialogue.static_content_idle,
+                )
+            });
+        });
+        self.inline_error(ui, "dialogue.static_content_idle");
+
+        if let Some(slug) = select {
+            self.select_profile_from_ui(&slug);
         }
+        if create {
+            self.create_profile_from_ui();
+        }
+        if duplicate {
+            self.duplicate_active_profile_from_ui();
+        }
+
         if let Some(slug) = self.profile_delete.clone() {
             let name = summaries
                 .iter()
                 .find(|summary| summary.slug == slug)
                 .map(|summary| summary.name.clone())
                 .unwrap_or_else(|| slug.clone());
-            theme::card(ui, |ui| {
-                theme::section_title(
-                    ui,
-                    Key::ProfilesDeleteTitle.text(self.language),
-                    Some(Key::ProfilesDeleteHelp.text(self.language)),
-                );
-                ui.horizontal(|ui| {
-                    if theme::primary_button(ui, Key::CommonDelete.text(self.language)).clicked() {
-                        self.delete_profile_from_ui(&slug);
-                    }
-                    if theme::secondary_button(ui, Key::CommonCancel.text(self.language)).clicked()
-                    {
-                        self.profile_delete = None;
-                    }
+            let language = self.language;
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Modal::new(egui::Id::unique("delete_profile"))
+                .frame(theme::card_frame())
+                .show(ui.ctx(), |ui| {
+                    ui.set_min_width(380.0);
+                    theme::section_title(
+                        ui,
+                        Key::ProfilesDeleteTitle.text(language),
+                        Some(Key::ProfilesDeleteHelp.text(language)),
+                    );
+                    ui.label(
+                        RichText::new(
+                            Key::ProfilesDeleteConfirm.format(language, &[("name", &name)]),
+                        )
+                        .color(theme::TEXT),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if theme::danger_button(ui, Key::CommonDelete.text(language)).clicked() {
+                            confirm = true;
+                        }
+                        if theme::secondary_button(ui, Key::CommonCancel.text(language)).clicked() {
+                            cancel = true;
+                        }
+                    });
                 });
-                theme::help_text(
-                    ui,
-                    &Key::ProfilesDeleteConfirm.format(self.language, &[("name", &name)]),
-                );
-            });
+            if confirm {
+                self.profile_delete = None;
+                self.delete_profile_from_ui(&slug);
+            } else if cancel {
+                self.profile_delete = None;
+            }
         }
 
         if let Some(error) = &self.profile_error {
@@ -1930,6 +2385,7 @@ impl SettingsApp {
         self.filter_patterns_input =
             filter_patterns_text(&self.draft.config().pipeline.filter_patterns);
         self.target_language_custom = false;
+        self.profile_rename_editing = false;
         self.profile_rename_input = self.controller.active_profile_name().to_owned();
         self.profile_name_input.clear();
         self.profile_delete = None;
@@ -1939,7 +2395,7 @@ impl SettingsApp {
         let _ = self.send(UiCommand::SettingsChanged);
     }
 
-    fn select_profile_from_ui(&mut self, slug: &str) {
+    pub(super) fn select_profile_from_ui(&mut self, slug: &str) {
         if !self.save_draft_before_profile_action() {
             return;
         }
@@ -1989,21 +2445,27 @@ impl SettingsApp {
         }
     }
 
-    fn rename_active_profile_from_ui(&mut self) {
+    fn rename_active_profile_from_ui(&mut self) -> bool {
         let slug = self.controller.active_profile_slug().to_owned();
         let name = self.profile_rename_input.trim().to_owned();
         if name.is_empty() {
             self.profile_error = Some(Key::ProfileNameRequired.text(self.language).to_owned());
-            return;
+            return false;
         }
         if !self.save_draft_before_profile_action() {
-            return;
+            return false;
         }
         match self.controller.rename_profile(&slug, &name) {
-            Ok(()) => self.after_profile_change(
-                &Key::ProfileRenamed.format(self.language, &[("name", &name)]),
-            ),
-            Err(error) => self.profile_error = Some(error.to_string()),
+            Ok(()) => {
+                self.after_profile_change(
+                    &Key::ProfileRenamed.format(self.language, &[("name", &name)]),
+                );
+                true
+            }
+            Err(error) => {
+                self.profile_error = Some(error.to_string());
+                false
+            }
         }
     }
 
@@ -2032,6 +2494,7 @@ impl SettingsApp {
         self.filter_patterns_input =
             filter_patterns_text(&self.draft.config().pipeline.filter_patterns);
         self.target_language_custom = false;
+        self.profile_rename_editing = false;
         self.profile_rename_input = self.controller.active_profile_name().to_owned();
         self.profile_delete = None;
         self.profile_error = None;
@@ -2045,13 +2508,14 @@ impl SettingsApp {
         let total = SetupItem::ALL.len();
         let done = total - remaining.len();
         theme::card(ui, |ui| {
+            let values = [("done", done.to_string()), ("total", total.to_string())];
             ui.horizontal(|ui| {
-                let counts = [("done", done.to_string()), ("total", total.to_string())];
                 ui.label(
                     RichText::new(Key::SetupDoneCount.format(
                         self.language,
-                        &[("done", &counts[0].1), ("total", &counts[1].1)],
+                        &[("done", &values[0].1), ("total", &values[1].1)],
                     ))
+                    .size(18.0)
                     .strong()
                     .color(theme::TEXT),
                 );
@@ -2059,47 +2523,84 @@ impl SettingsApp {
                     theme::status_chip(ui, Key::SetupReady.text(self.language), theme::SUCCESS);
                 }
             });
+            ui.add_space(4.0);
             theme::progress_bar(ui, done as f32 / total as f32);
             theme::help_text(ui, Key::SetupRunsAutomatically.text(self.language));
+            theme::help_text(ui, Key::SetupIntro.text(self.language));
         });
-
         theme::help_text(ui, Key::SetupScope.text(self.language));
 
         ui.add_space(12.0);
-        for item in SetupItem::ALL {
+        for (index, item) in SetupItem::ALL.into_iter().enumerate() {
             let complete = !remaining.contains(&item);
-            theme::card(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    setup_status_mark(ui, complete);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(setup_label(item, self.language))
-                                .strong()
-                                .color(theme::TEXT),
-                        );
-                        theme::help_text(ui, setup_help(item, self.language));
-                        ui.add_space(6.0);
-                        self.setup_action(ui, item, complete);
+            let next = remaining.first() == Some(&item);
+            let width = ui.available_width();
+            Frame::new()
+                .fill(if next {
+                    theme::ACCENT_SOFT
+                } else {
+                    theme::SURFACE
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if next {
+                        theme::ACCENT.gamma_multiply(0.45)
+                    } else {
+                        theme::BORDER
+                    },
+                ))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_min_width((width - 32.0).max(0.0));
+                    ui.horizontal_top(|ui| {
+                        setup_step_mark(ui, index + 1, complete, next);
+                        ui.add_space(2.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(setup_label(item, self.language))
+                                        .strong()
+                                        .color(theme::TEXT),
+                                );
+                                if complete {
+                                    theme::status_chip(
+                                        ui,
+                                        Key::SetupCompleted.text(self.language),
+                                        theme::SUCCESS,
+                                    );
+                                } else if next {
+                                    theme::status_chip(
+                                        ui,
+                                        Key::SetupNext.text(self.language),
+                                        theme::ACCENT,
+                                    );
+                                }
+                            });
+                            theme::help_text(ui, setup_help(item, self.language));
+                            ui.add_space(6.0);
+                            self.setup_action(ui, item, complete);
+                            if item == SetupItem::Region
+                                && let Some(message) = self.picker_status()
+                            {
+                                let color = if self.picker_message_is_error() {
+                                    theme::ERROR
+                                } else if self.picker_active() {
+                                    theme::WARNING
+                                } else {
+                                    theme::MUTED
+                                };
+                                ui.label(RichText::new(message).small().color(color));
+                            }
+                            if item == SetupItem::Models
+                                && let Some(progress) = self.model.state().progress()
+                            {
+                                ui.add_space(4.0);
+                                theme::progress_bar(ui, progress);
+                            }
+                        });
                     });
                 });
-                if item == SetupItem::Region
-                    && let Some(message) = self.picker_status()
-                {
-                    let color = if self.picker_message_is_error() {
-                        theme::ERROR
-                    } else if self.picker_active() {
-                        theme::WARNING
-                    } else {
-                        theme::MUTED
-                    };
-                    ui.label(RichText::new(message).small().color(color));
-                }
-                if item == SetupItem::Models
-                    && let Some(progress) = self.model.state().progress()
-                {
-                    theme::progress_bar(ui, progress);
-                }
-            });
             ui.add_space(8.0);
         }
     }
@@ -2108,8 +2609,8 @@ impl SettingsApp {
         match item {
             SetupItem::CapturePermission => {
                 let runtime = self.runtime_status_text();
-                let label = if matches!(TrayStatus::from_code(runtime.trim()), TrayStatus::Error(_))
-                {
+                let error = matches!(TrayStatus::from_code(runtime.trim()), TrayStatus::Error(_));
+                let label = if error {
                     Key::SetupReconnect.text(self.language)
                 } else if complete {
                     Key::SetupRequestAgain.text(self.language)
@@ -2118,10 +2619,16 @@ impl SettingsApp {
                 } else {
                     Key::SetupRequestCapture.text(self.language)
                 };
-                if ui
-                    .add_enabled(self.controls_enabled, Button::new(label))
-                    .clicked()
-                {
+                let mut clicked = false;
+                ui.add_enabled_ui(self.controls_enabled, |ui| {
+                    let button = if complete {
+                        theme::secondary_button(ui, label)
+                    } else {
+                        theme::primary_button(ui, label)
+                    };
+                    clicked = button.clicked();
+                });
+                if clicked {
                     self.request_capture_with_feedback();
                 }
             }
@@ -2132,69 +2639,122 @@ impl SettingsApp {
                 } else {
                     Key::SetupSelectOnScreen.text(self.language)
                 };
-                if ui.add_enabled(!active, Button::new(label)).clicked() {
+                let mut clicked = false;
+                ui.add_enabled_ui(!active, |ui| {
+                    let button = if complete {
+                        theme::secondary_button(ui, label)
+                    } else {
+                        theme::primary_button(ui, label)
+                    };
+                    clicked = button.clicked();
+                });
+                if clicked {
                     self.begin_region_selection();
                 }
             }
             SetupItem::Languages => {
-                if ui
-                    .button(Key::SetupConfirmLanguages.text(self.language))
-                    .clicked()
-                {
-                    self.confirm_languages();
-                }
-                if ui
-                    .button(Key::SetupOpenTranslation.text(self.language))
-                    .clicked()
-                {
-                    self.page = SettingsPage::Translation;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if theme::primary_button(ui, Key::SetupConfirmLanguages.text(self.language))
+                        .clicked()
+                    {
+                        self.confirm_languages();
+                    }
+                    if theme::secondary_button(ui, Key::SetupOpenTranslation.text(self.language))
+                        .clicked()
+                    {
+                        self.page = SettingsPage::Translation;
+                        self.status = None;
+                    }
+                });
             }
             SetupItem::Credential => {
-                if ui
-                    .button(Key::SetupOpenTranslation.text(self.language))
+                if theme::primary_button(ui, Key::SetupOpenTranslation.text(self.language))
                     .clicked()
                 {
                     self.page = SettingsPage::Translation;
+                    self.status = None;
                 }
             }
             SetupItem::Models => {
                 let busy = self.model.is_busy();
                 let can_download = self.manager.is_some() && self.model.can_download() && !busy;
-                if ui
-                    .add_enabled(
-                        can_download,
-                        Button::new(Key::SetupDownloadModels.text(self.language)),
-                    )
-                    .clicked()
-                {
-                    self.start_download();
-                }
-                if complete {
-                    theme::status_chip(ui, Key::SetupReady.text(self.language), theme::SUCCESS);
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            can_download,
+                            Button::new(Key::SetupDownloadModels.text(self.language)),
+                        )
+                        .clicked()
+                    {
+                        self.start_download();
+                    }
+                    if complete {
+                        theme::status_chip(ui, Key::SetupReady.text(self.language), theme::SUCCESS);
+                    }
+                });
             }
         }
     }
 }
 
-fn setup_status_mark(ui: &mut egui::Ui, complete: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+fn setup_step_mark(ui: &mut egui::Ui, index: usize, complete: bool, next: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
     let painter = ui.painter();
     let center = rect.center();
+    let color = if complete {
+        theme::SUCCESS
+    } else if next {
+        theme::ACCENT
+    } else {
+        theme::BORDER_STRONG
+    };
+    painter.circle_filled(
+        center,
+        11.0,
+        color.gamma_multiply(if complete { 0.25 } else { 0.16 }),
+    );
+    painter.circle_stroke(center, 11.0, Stroke::new(1.2, color));
     if complete {
-        painter.circle_filled(center, 10.0, theme::SUCCESS);
-        painter.line_segment(
-            [center + Vec2::new(-4.0, 0.0), center + Vec2::new(-1.0, 3.0)],
-            egui::Stroke::new(2.0, theme::ACCENT_INK),
-        );
-        painter.line_segment(
-            [center + Vec2::new(-1.0, 3.0), center + Vec2::new(5.0, -4.0)],
-            egui::Stroke::new(2.0, theme::ACCENT_INK),
+        theme::paint_icon(
+            painter,
+            egui::Rect::from_center_size(center, Vec2::splat(14.0)),
+            theme::Icon::Check,
+            theme::SUCCESS,
         );
     } else {
-        painter.circle_stroke(center, 9.0, egui::Stroke::new(1.5, theme::BORDER));
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            index.to_string(),
+            FontId::proportional(12.0),
+            if next { theme::ACCENT } else { theme::MUTED },
+        );
     }
+}
+
+fn engine_index_badge(ui: &mut egui::Ui, index: usize, selected: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+    let painter = ui.painter();
+    painter.circle_filled(
+        rect.center(),
+        11.0,
+        if selected {
+            theme::ACCENT
+        } else {
+            theme::SURFACE
+        },
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        (index + 1).to_string(),
+        FontId::proportional(11.5),
+        if selected {
+            theme::ACCENT_INK
+        } else {
+            theme::MUTED
+        },
+    );
 }
 
 pub(super) fn setup_label(item: SetupItem, language: overglot_i18n::Language) -> &'static str {

@@ -260,7 +260,7 @@ impl OverlayPreview {
                 screen.min + vec2(5.0 * scale, 4.0 * scale),
                 Align2::LEFT_TOP,
                 text,
-                FontId::proportional((style.font_size * scale).clamp(6.0, 30.0)),
+                FontId::proportional((style.font_size * scale).clamp(9.0, 30.0)),
                 Color32::from_rgb(
                     style.text_color.0[0],
                     style.text_color.0[1],

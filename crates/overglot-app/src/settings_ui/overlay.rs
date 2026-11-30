@@ -1,8 +1,6 @@
 //! Overlay page composition.
 
-use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Layout, RichText, ScrollArea, Stroke, Vec2,
-};
+use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea, Vec2};
 use overglot_core::{
     AdvanceMode, OutputInfo, OverlayMode, OverlayPlacement, OverlayPosition, PlaceholderMode, Rgba,
     TextRevealMode,
@@ -62,9 +60,6 @@ impl SettingsApp {
     fn preview_card(&mut self, ui: &mut egui::Ui) {
         let mut show_history = self.preview.state().show_history;
         let mut show_pending = self.preview.state().show_pending;
-        let current = self.draft.config().overlay.position;
-        let has_manual = current.manual.is_some();
-        let mut placement = current.placement;
         let in_place = self.draft.config().overlay.mode == OverlayMode::InPlace;
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -96,38 +91,6 @@ impl SettingsApp {
                     });
                 }
             });
-            if !in_place
-                && theme::segmented(
-                    ui,
-                    &mut placement,
-                    &[
-                        (
-                            OverlayPlacement::Below,
-                            Key::PlacementBelow.text(self.language),
-                        ),
-                        (
-                            OverlayPlacement::Above,
-                            Key::PlacementAbove.text(self.language),
-                        ),
-                        (
-                            OverlayPlacement::Overlay,
-                            Key::PlacementOverlay.text(self.language),
-                        ),
-                        (
-                            OverlayPlacement::Manual,
-                            Key::PlacementManual.text(self.language),
-                        ),
-                    ],
-                )
-            {
-                if placement == OverlayPlacement::Manual && !has_manual {
-                    self.positioner_message =
-                        Some(Key::OverlayPreviewPlaceFirst.text(self.language).to_owned());
-                } else {
-                    self.draft
-                        .edit(|config| config.overlay.position.placement = placement);
-                }
-            }
             ui.add_space(8.0);
             let style = self.draft.config().overlay.style.clone();
             let position = self.draft.config().overlay.position;
@@ -150,11 +113,14 @@ impl SettingsApp {
     }
 
     fn overlay_inspector(&mut self, ui: &mut egui::Ui) {
+        theme::section_label(ui, Key::OverlayGroupLayout.text(self.language));
         self.overlay_mode_card(ui);
         if !panel_controls_visible(self.draft.config().overlay.mode) {
             ui.add_space(12.0);
+            theme::section_label(ui, Key::OverlayGroupText.text(self.language));
             self.overlay_text_card(ui);
             ui.add_space(12.0);
+            theme::section_label(ui, Key::OverlayGroupBehavior.text(self.language));
             self.in_place_min_visible_card(ui);
             ui.add_space(12.0);
             self.in_place_previous_card(ui);
@@ -169,38 +135,40 @@ impl SettingsApp {
                 Key::OverlayPresetsTitle.text(self.language),
                 Some(Key::OverlayPresetsHelp.text(self.language)),
             );
+            let width = ui.available_width();
+            let gap = 8.0;
+            let tile_width = ((width - gap * 3.0) / 4.0).max(86.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
                 for preset in OverlayPreset::ALL {
                     let selected = current == Some(preset);
-                    let response = ui.add(
-                        Button::new(RichText::new(preset.label(self.language)).color(
-                            if selected {
-                                theme::ACCENT_INK
-                            } else {
-                                theme::MUTED
-                            },
-                        ))
-                        .fill(if selected {
-                            theme::ACCENT
-                        } else {
-                            theme::SURFACE_ALT
-                        })
-                        .stroke(if selected {
-                            Stroke::NONE
-                        } else {
-                            Stroke::new(1.0, theme::BORDER)
-                        })
-                        .corner_radius(CornerRadius::same(theme::CONTROL_RADIUS)),
+                    let preview = preset.style();
+                    let [r, g, b, _] = preview.background.0;
+                    let background = Color32::from_rgb(r, g, b);
+                    let foreground = Color32::from_rgb(
+                        preview.text_color.0[0],
+                        preview.text_color.0[1],
+                        preview.text_color.0[2],
                     );
-                    if response.clicked() {
+                    if theme::preset_tile(
+                        ui,
+                        tile_width,
+                        preset.label(self.language),
+                        selected,
+                        background,
+                        foreground,
+                    )
+                    .clicked()
+                    {
                         self.draft
                             .edit(|config| preset.apply(&mut config.overlay.style));
                     }
                 }
-                if current.is_none() {
-                    theme::status_chip(ui, Key::OverlayCustom.text(self.language), theme::WARNING);
-                }
             });
+            if current.is_none() {
+                ui.add_space(4.0);
+                theme::status_chip(ui, Key::OverlayCustom.text(self.language), theme::WARNING);
+            }
         });
 
         self.inline_error(ui, "overlay.style");
@@ -266,7 +234,7 @@ impl SettingsApp {
                         Key::OverlayGap.text(self.language),
                         &mut config.overlay.position.gap_px,
                         0..=200,
-                        " px",
+                        Key::UnitPx.text(self.language),
                     );
                 });
                 changed
@@ -322,9 +290,6 @@ impl SettingsApp {
         });
 
         ui.add_space(12.0);
-        self.overlay_text_card(ui);
-
-        ui.add_space(12.0);
         theme::card(ui, |ui| {
             theme::section_title(ui, Key::OverlayPanelTitle.text(self.language), None);
             self.draft.edit_if_changed(|config| {
@@ -334,25 +299,29 @@ impl SettingsApp {
                     Key::OverlayPanelWidth.text(self.language),
                     &mut config.overlay.style.max_width_px,
                     100..=2000,
-                    " px",
+                    Key::UnitPx.text(self.language),
                 );
                 changed |= theme::slider_row(
                     ui,
                     Key::OverlayPanelPadding.text(self.language),
                     &mut config.overlay.style.padding,
                     0.0..=64.0,
-                    " px",
+                    Key::UnitPx.text(self.language),
                 );
                 changed |= theme::slider_row(
                     ui,
                     Key::OverlayPanelCorners.text(self.language),
                     &mut config.overlay.style.corner_radius,
                     0.0..=64.0,
-                    " px",
+                    Key::UnitPx.text(self.language),
                 );
                 changed
             });
         });
+
+        ui.add_space(12.0);
+        theme::section_label(ui, Key::OverlayGroupText.text(self.language));
+        self.overlay_text_card(ui);
 
         ui.add_space(12.0);
         theme::card(ui, |ui| {
@@ -384,13 +353,13 @@ impl SettingsApp {
                     config.overlay.style.slot_lines = lines;
                     changed = true;
                 }
-                let mut percent = config.overlay.style.previous_alpha * 100.0;
+                let mut percent = (config.overlay.style.previous_alpha * 100.0).round();
                 if theme::slider_row(
                     ui,
                     Key::OverlayHistoryOpacity.text(self.language),
                     &mut percent,
                     0.0..=100.0,
-                    " %",
+                    Key::UnitPercent.text(self.language),
                 ) {
                     config.overlay.style.previous_alpha = (percent / 100.0).clamp(0.0, 1.0);
                     changed = true;
@@ -430,6 +399,7 @@ impl SettingsApp {
         });
 
         ui.add_space(12.0);
+        theme::section_label(ui, Key::OverlayGroupBehavior.text(self.language));
         theme::card(ui, |ui| {
             theme::section_title(
                 ui,
@@ -481,7 +451,7 @@ impl SettingsApp {
                         Key::OverlayMinVisible.text(self.language),
                         &mut config.dialogue.min_visible_ms,
                         0..=10_000,
-                        " мс",
+                        Key::UnitMs.text(self.language),
                     );
                 });
                 theme::help_text(ui, Key::OverlayMinVisibleHelp.text(self.language));
@@ -490,6 +460,7 @@ impl SettingsApp {
         });
 
         ui.add_space(12.0);
+        theme::section_label(ui, Key::OverlayGroupReset.text(self.language));
         theme::card(ui, |ui| {
             theme::section_title(ui, Key::OverlayResetTitle.text(self.language), None);
             ui.horizontal_wrapped(|ui| {
@@ -550,7 +521,7 @@ impl SettingsApp {
                     Key::OverlayMinVisible.text(self.language),
                     &mut config.dialogue.min_visible_ms,
                     0..=10_000,
-                    " мс",
+                    Key::UnitMs.text(self.language),
                 )
             });
         });
@@ -565,13 +536,13 @@ impl SettingsApp {
             );
             self.draft.edit_if_changed(|config| {
                 let mut changed = false;
-                let mut percent = config.overlay.style.previous_alpha * 100.0;
+                let mut percent = (config.overlay.style.previous_alpha * 100.0).round();
                 changed |= theme::slider_row(
                     ui,
                     Key::OverlayInPlacePreviousOpacity.text(self.language),
                     &mut percent,
                     0.0..=100.0,
-                    " %",
+                    Key::UnitPercent.text(self.language),
                 );
                 if changed {
                     config.overlay.style.previous_alpha = (percent / 100.0).clamp(0.0, 1.0);
@@ -581,7 +552,7 @@ impl SettingsApp {
                     Key::OverlayInPlacePreviousDuration.text(self.language),
                     &mut config.pipeline.linger_ms,
                     0..=60_000,
-                    " мс",
+                    Key::UnitMs.text(self.language),
                 );
                 changed
             });
@@ -649,7 +620,7 @@ impl SettingsApp {
                     Key::OverlayTextSize.text(self.language),
                     &mut config.overlay.style.font_size,
                     6.0..=72.0,
-                    " px",
+                    Key::UnitPx.text(self.language),
                 );
                 changed |= color_edit(
                     ui,
@@ -773,13 +744,13 @@ fn background_edit(ui: &mut egui::Ui, background: &mut Rgba, language: Language)
             changed = true;
         }
     });
-    let mut opacity = alpha_to_percent(background.0[3]);
+    let mut opacity = alpha_to_percent(background.0[3]).round();
     if theme::slider_row(
         ui,
         Key::OverlayBackgroundOpacity.text(language),
         &mut opacity,
         0.0..=100.0,
-        " %",
+        Key::UnitPercent.text(language),
     ) {
         background.0[3] = percent_to_alpha(opacity);
         changed = true;
