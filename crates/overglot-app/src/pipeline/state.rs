@@ -944,8 +944,7 @@ impl Pipeline {
         };
         let animation = self.in_place_previous.as_ref().and_then(|previous| {
             let end = previous.start_ms.saturating_add(IN_PLACE_TRANSITION_MS);
-            (self.now_ms < end)
-                .then(|| self.now_ms.saturating_add(IN_PLACE_ANIMATION_MS).min(end))
+            (self.now_ms < end).then(|| self.now_ms.saturating_add(IN_PLACE_ANIMATION_MS).min(end))
         });
         let transition = self.in_place_next.as_ref().and_then(|_| {
             self.in_place_previous
