@@ -53,9 +53,24 @@ GNOME, композиторы wlroots, X11, HDR, Gamescope/Steam Deck и нес�
 
 ## Установка релиза
 
-Скачайте `overglot-<version>-x86_64-unknown-linux-gnu.tar.gz` и `SHA256SUMS` со
-страницы [Releases](https://github.com/ys-kalyakin/overglot/releases), проверьте
-архив и распакуйте его в `~/.local`:
+Установщик скачивает последний релиз, проверяет контрольную сумму SHA-256 и
+распаковывает архив в `~/.local`:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | sh
+```
+
+Задайте `PREFIX`, чтобы установить в другой каталог, или `VERSION`, чтобы
+закрепить релиз:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | VERSION=0.1.0 sh
+```
+
+Или установите вручную: скачайте
+`overglot-<version>-x86_64-unknown-linux-gnu.tar.gz` и `SHA256SUMS` со страницы
+[Releases](https://github.com/ys-kalyakin/overglot/releases), проверьте архив и
+распакуйте его в `~/.local`:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS

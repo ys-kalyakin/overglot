@@ -51,9 +51,22 @@ translation regions are **not** supported.
 
 ## Install from a release
 
-Download `overglot-<version>-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS`
-from [Releases](https://github.com/ys-kalyakin/overglot/releases), verify the
-archive, and extract it into `~/.local`:
+The installer downloads the latest release, verifies its SHA-256 checksum, and
+unpacks it into `~/.local`:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | sh
+```
+
+Set `PREFIX` to install elsewhere or `VERSION` to pin a release:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | VERSION=0.1.0 sh
+```
+
+Or install manually: download `overglot-<version>-x86_64-unknown-linux-gnu.tar.gz`
+and `SHA256SUMS` from [Releases](https://github.com/ys-kalyakin/overglot/releases),
+verify the archive, and extract it into `~/.local`:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS

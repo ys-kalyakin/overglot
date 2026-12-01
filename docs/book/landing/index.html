@@ -1,67 +1,626 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Overglot — documentation</title>
+  <title>Overglot — real-time subtitle translation for KDE Plasma</title>
+  <meta name="description" content="A local-first subtitle overlay for games on KDE Plasma Wayland. OCR, translation, and a click-through overlay in one app.">
+  <meta name="theme-color" content="#070b12">
   <style>
     :root {
       color-scheme: dark;
-      --bg: #0b1220;
-      --card: #131e31;
-      --border: #263754;
-      --fg: #e6edf7;
-      --muted: #9fb0c8;
-      --accent: #5aa9e6;
+      --bg: #070b12;
+      --panel: #0e1522;
+      --panel-2: #111b2b;
+      --border: #223049;
+      --fg: #eaf1fb;
+      --muted: #9db0c9;
+      --accent: #6ec7ff;
+      --accent-soft: rgba(110, 199, 255, .12);
+      --ok: #7ef0c0;
+      --radius: 18px;
+      --shadow: 0 24px 80px rgba(0, 0, 0, .45);
+      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+      --jp: "Noto Sans CJK JP", "Noto Sans JP", "Hiragino Sans", "Yu Gothic", var(--sans);
     }
     * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
     body {
       margin: 0;
       min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 2rem;
-      background: radial-gradient(circle at 50% 0%, #16294a 0%, var(--bg) 60%);
+      background:
+        radial-gradient(900px 500px at 78% -8%, rgba(110, 199, 255, .16), transparent 62%),
+        radial-gradient(760px 480px at 8% 22%, rgba(126, 240, 192, .07), transparent 60%),
+        linear-gradient(180deg, #08101c 0%, var(--bg) 34%, #060a10 100%);
       color: var(--fg);
-      font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+      font: 16px/1.6 var(--sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
     }
-    main { width: min(40rem, 100%); text-align: center; }
-    h1 { margin: 0 0 .5rem; font-size: clamp(2rem, 6vw, 3rem); letter-spacing: -.02em; }
-    p { margin: 0 0 2rem; color: var(--muted); }
-    .languages { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); }
-    a.language {
-      display: block;
-      padding: 1.5rem;
-      border: 1px solid var(--border);
-      border-radius: .75rem;
-      background: var(--card);
-      color: var(--fg);
-      text-decoration: none;
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    img, svg { display: block; max-width: 100%; }
+    button { font: inherit; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+    html[data-lang="en"] .ru, html[data-lang="ru"] .en { display: none !important; }
+    .skip {
+      position: absolute; left: 1rem; top: -4rem; z-index: 100;
+      padding: .6rem 1rem; border-radius: 8px; background: var(--accent); color: #041018;
+      font-weight: 700;
+    }
+    .skip:focus { top: 1rem; }
+
+    .site-header {
+      position: sticky; top: 0; z-index: 20;
+      border-bottom: 1px solid rgba(34, 48, 73, .7);
+      background: rgba(7, 11, 18, .78);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+    }
+    .header-inner {
+      width: min(1180px, calc(100% - 2.5rem));
+      margin: 0 auto;
+      min-height: 4.25rem;
+      display: flex; align-items: center; justify-content: space-between; gap: 1.5rem;
+    }
+    .brand { display: inline-flex; align-items: center; gap: .7rem; color: var(--fg); font-weight: 700; letter-spacing: -.01em; }
+    .brand:hover { text-decoration: none; }
+    .brand svg { width: 34px; height: 34px; }
+    .brand span { font-size: 1.1rem; }
+    .nav { display: flex; align-items: center; gap: 1.35rem; }
+    .nav a { color: var(--muted); font-size: .9rem; font-weight: 500; }
+    .nav a:hover { color: var(--fg); text-decoration: none; }
+    .lang-toggle {
+      display: inline-flex; gap: 2px; margin-left: .4rem; padding: 2px;
+      border: 1px solid var(--border); border-radius: 999px; background: #0a111c;
+    }
+    .lang-toggle button {
+      min-width: 2.4rem; padding: .3rem .55rem; border: 0; border-radius: 999px;
+      background: transparent; color: var(--muted); cursor: pointer; font-size: .78rem; font-weight: 700;
+    }
+    .lang-toggle button:hover { color: var(--fg); }
+    html[data-lang="en"] .lang-toggle [data-set-lang="en"],
+    html[data-lang="ru"] .lang-toggle [data-set-lang="ru"] { background: var(--accent); color: #041018; }
+
+    main { width: min(1180px, calc(100% - 2.5rem)); margin: 0 auto; }
+    section { padding: 4.5rem 0; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: .55rem;
+      margin: 0 0 1.2rem; color: var(--accent); font: 600 .78rem/1 var(--sans);
+      letter-spacing: .12em; text-transform: uppercase;
+    }
+    .eyebrow::before { content: ""; width: 1.7rem; height: 1px; background: currentColor; }
+    h1, h2, h3 { letter-spacing: -.025em; line-height: 1.08; }
+    h2 { margin: 0 0 .8rem; font-size: clamp(1.9rem, 4vw, 2.8rem); }
+    .section-lede { max-width: 46rem; margin: 0 0 2.5rem; color: var(--muted); font-size: 1.05rem; }
+
+    .hero {
+      display: grid; grid-template-columns: 1.04fr .96fr; gap: clamp(2.5rem, 5vw, 4.5rem);
+      align-items: center; padding: 5.2rem 0 4.2rem;
+    }
+    .hero h1 { margin: 0 0 1.2rem; font-size: clamp(2.7rem, 5.5vw, 4rem); font-weight: 800; }
+    .hero-copy, .hero-visual { min-width: 0; }
+    .gradient {
+      background: linear-gradient(105deg, #ffffff 12%, #c9ebff 48%, var(--accent) 92%);
+      -webkit-background-clip: text; background-clip: text; color: transparent;
+    }
+    .lede { max-width: 36rem; margin: 0 0 2rem; color: #b8c7db; font-size: clamp(1.02rem, 1.6vw, 1.18rem); }
+
+    .command {
+      display: flex; align-items: center; gap: .8rem;
+      min-width: 0;
+      margin: 0 0 1.6rem; padding: .55rem .55rem .55rem 1rem;
+      border: 1px solid var(--border); border-radius: 12px;
+      background: rgba(8, 14, 24, .9); box-shadow: inset 0 1px rgba(255, 255, 255, .03);
+      font-family: var(--mono); font-size: .8rem;
+    }
+    .command code { flex: 1; min-width: 0; color: #cfe4f8; white-space: normal; overflow-wrap: normal; line-height: 1.55; }
+    .command .copy {
+      flex: none; padding: .45rem .8rem; border: 1px solid #2d3f5c; border-radius: 8px;
+      background: #142135; color: var(--fg); cursor: pointer; font: 600 .76rem/1 var(--sans);
+    }
+    .command .copy:hover { border-color: var(--accent); }
+    .command .copy.copied { border-color: var(--ok); color: var(--ok); }
+
+    .cta { display: flex; flex-wrap: wrap; gap: .8rem; align-items: center; }
+    .button {
+      display: inline-flex; align-items: center; justify-content: center; gap: .5rem;
+      padding: .8rem 1.25rem; border: 1px solid var(--border); border-radius: 10px;
+      background: #101a29; color: var(--fg); font-weight: 600; font-size: .92rem;
+    }
+    .button:hover { text-decoration: none; border-color: #35506f; }
+    .button.primary { border-color: transparent; background: var(--accent); color: #041018; }
+    .button.primary:hover { filter: brightness(1.08); }
+    .fine { margin: 1.2rem 0 0; color: #7f91a9; font-size: .8rem; }
+
+    .hero-visual { position: relative; }
+    .hero-visual .glow {
+      position: absolute; inset: 8% -6% -10% 6%; z-index: -1;
+      background: radial-gradient(closest-side, rgba(110, 199, 255, .22), transparent 72%);
+      filter: blur(18px);
+    }
+    .screen {
+      position: relative; overflow: hidden; isolation: isolate;
+      aspect-ratio: 16 / 10;
+      border: 1px solid #2a3b56; border-radius: 16px;
+      background:
+        radial-gradient(circle at 72% 22%, rgba(110, 199, 255, .20), transparent 30%),
+        radial-gradient(circle at 22% 76%, rgba(126, 240, 192, .09), transparent 34%),
+        linear-gradient(180deg, #1a2738 0%, #101926 46%, #080d15 100%);
+      box-shadow: var(--shadow), inset 0 0 90px rgba(0, 0, 0, .45);
+    }
+    .screen::after {
+      content: ""; position: absolute; inset: 0; pointer-events: none;
+      background: linear-gradient(180deg, transparent 55%, rgba(0, 0, 0, .35) 100%);
+    }
+    .screen .moon {
+      position: absolute; right: 14%; top: 14%; width: 18%; aspect-ratio: 1;
+      border-radius: 50%;
+      background: radial-gradient(circle at 38% 36%, #e9f7ff 0%, #9fdcff 38%, rgba(110, 199, 255, .08) 70%);
+      box-shadow: 0 0 60px rgba(110, 199, 255, .35);
+      opacity: .9;
+    }
+    .hill {
+      position: absolute; bottom: -24%; width: 74%; height: 62%;
+      border-radius: 50% 50% 0 0; background: #0c1521;
+    }
+    .hill-a { left: -24%; transform: rotate(-7deg); }
+    .hill-b { right: -28%; bottom: -32%; background: #09111b; transform: rotate(6deg); }
+    .hud {
+      position: absolute; height: 6px; border-radius: 999px;
+      background: rgba(207, 228, 248, .18);
+    }
+    .hud-a { left: 7%; top: 9%; width: 22%; }
+    .hud-b { left: 7%; top: 13%; width: 12%; background: rgba(110, 199, 255, .3); }
+    .pill {
+      position: absolute; z-index: 3; top: 7%; right: 7%;
+      padding: .3rem .55rem; border: 1px solid rgba(110, 199, 255, .35); border-radius: 999px;
+      background: rgba(5, 11, 19, .55); color: #bfe8ff;
+      font: 700 .65rem/1 var(--mono); letter-spacing: .08em;
+    }
+    .source-line {
+      position: absolute; z-index: 2; left: 50%; top: 57%; transform: translateX(-50%);
+      max-width: 86%; padding: .28rem .7rem; border-radius: 6px;
+      background: rgba(0, 0, 0, .42); color: rgba(255, 255, 255, .8);
+      font: 500 clamp(.68rem, 1.35vw, .95rem)/1.45 var(--jp);
+      text-shadow: 0 1px 2px rgba(0, 0, 0, .9);
+      white-space: nowrap;
+    }
+    .overlay-panel {
+      position: absolute; z-index: 3; left: 50%; bottom: 6.5%; transform: translateX(-50%);
+      width: min(84%, 500px); padding: 10px 14px;
+      border: 1px solid rgba(255, 255, 255, .06); border-radius: 8px;
+      background: rgba(0, 0, 0, .69);
+      box-shadow: 0 12px 34px rgba(0, 0, 0, .35);
+      font-size: clamp(.64rem, 1.25vw, .92rem); line-height: 1.35;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, .85);
+    }
+    .overlay-panel p { margin: 0; }
+    .overlay-panel p + p { margin-top: .3rem; }
+    .overlay-panel .past { color: rgba(255, 255, 255, .54); }
+    .overlay-panel .current { color: #fff; }
+    .overlay-panel .pending { color: rgba(255, 255, 255, .45); font-style: italic; }
+
+    .examples { border-top: 1px solid rgba(34, 48, 73, .6); }
+    .example-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1.4rem; }
+    .example-card {
+      padding: .8rem; border: 1px solid var(--border); border-radius: var(--radius);
+      background: linear-gradient(180deg, rgba(17, 27, 43, .9), rgba(11, 18, 29, .9));
+      box-shadow: 0 12px 34px rgba(0, 0, 0, .18);
+    }
+    .example-card.wide { grid-column: 1 / -1; display: grid; grid-template-columns: 1.15fr .85fr; gap: .8rem; align-items: stretch; }
+    .example-card .screen { border-radius: 12px; box-shadow: inset 0 0 60px rgba(0, 0, 0, .4); }
+    .example-caption { display: flex; flex-wrap: wrap; gap: .45rem .8rem; align-items: baseline; padding: .85rem .35rem .2rem; }
+    .example-caption strong { font-size: .92rem; }
+    .example-caption span { color: var(--muted); font-size: .78rem; }
+    .example-card.wide .example-caption { justify-content: center; padding: 1.4rem 2rem; flex-direction: column; gap: .5rem; }
+    .example-card.wide .example-caption strong { font-size: 1.12rem; }
+    .example-card.wide .example-caption span { font-size: .9rem; line-height: 1.5; }
+    .example-points { display: grid; gap: .45rem; margin: .35rem 0 0; padding: 0; list-style: none; }
+    .example-points li { position: relative; padding-left: 1.2rem; color: var(--muted); font-size: .84rem; line-height: 1.45; }
+    .example-points li::before {
+      content: ""; position: absolute; left: 0; top: .42rem;
+      width: .48rem; height: .26rem;
+      border-left: 2px solid var(--ok); border-bottom: 2px solid var(--ok);
+      transform: rotate(-45deg);
+    }
+    .tag { display: inline-block; padding: .18rem .45rem; border: 1px solid #2b405e; border-radius: 999px; color: #8fd4ff; font: 600 .64rem/1 var(--mono); letter-spacing: .04em; }
+
+    .inplace-board {
+      position: absolute; z-index: 2; left: 50%; top: 52%; transform: translate(-50%, -50%);
+      width: 82%; display: grid; grid-template-columns: 1fr 1fr; gap: .45rem;
+    }
+    .inplace-card {
+      padding: .42rem .6rem; border-radius: 4px;
+      background: rgba(0, 0, 0, .78); color: #fff;
+      font-size: clamp(.62rem, 1.2vw, .88rem); line-height: 1.3;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, .8);
+    }
+    .inplace-card.name { justify-self: start; min-width: 42%; }
+    .inplace-card.dialogue { grid-column: 1 / -1; }
+
+    .features { border-top: 1px solid rgba(34, 48, 73, .6); }
+    .feature-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; }
+    .feature {
+      padding: 1.4rem; border: 1px solid var(--border); border-radius: 14px;
+      background: linear-gradient(180deg, rgba(17, 27, 43, .72), rgba(11, 18, 29, .72));
       transition: border-color .15s, transform .15s;
     }
-    a.language:hover, a.language:focus-visible { border-color: var(--accent); transform: translateY(-2px); }
-    a.language strong { display: block; font-size: 1.25rem; margin-bottom: .25rem; }
-    a.language span { color: var(--muted); font-size: .9rem; }
+    .feature:hover { border-color: #34516f; transform: translateY(-2px); }
+    .feature-icon {
+      display: grid; place-items: center; width: 2.3rem; height: 2.3rem; margin-bottom: .9rem;
+      border: 1px solid rgba(110, 199, 255, .25); border-radius: 9px;
+      background: var(--accent-soft); color: var(--accent);
+    }
+    .feature-icon svg { width: 1.15rem; height: 1.15rem; }
+    .feature h3 { margin: 0 0 .4rem; font-size: 1.02rem; }
+    .feature p { margin: 0; color: var(--muted); font-size: .88rem; }
+
+    .stats {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem;
+      margin-top: 2.2rem; padding: 1.2rem; border: 1px solid var(--border); border-radius: 14px;
+      background: rgba(12, 20, 32, .7);
+    }
+    .stat { text-align: center; padding: .4rem; }
+    .stat strong { display: block; color: #fff; font-size: 1.25rem; letter-spacing: -.02em; }
+    .stat span { color: var(--muted); font-size: .76rem; }
+
+    .install {
+      border-top: 1px solid rgba(34, 48, 73, .6);
+    }
+    .install-box {
+      position: relative; overflow: hidden;
+      padding: clamp(1.6rem, 4vw, 3rem); border: 1px solid #2b405e; border-radius: 20px;
+      background:
+        radial-gradient(700px 260px at 85% 0%, rgba(110, 199, 255, .16), transparent 60%),
+        linear-gradient(180deg, #101a2a, #0a111c);
+      box-shadow: var(--shadow);
+    }
+    .install-box .command { max-width: 46rem; background: #070d16; }
+    .install-box .note { max-width: 44rem; margin: 0 0 1.2rem; color: var(--muted); font-size: .9rem; }
+    .install-box .fine { margin-top: 1.4rem; }
+    .install-links { display: flex; flex-wrap: wrap; gap: 1rem; margin-top: 1.5rem; font-size: .9rem; }
+
+    footer {
+      border-top: 1px solid rgba(34, 48, 73, .6);
+      padding: 2.2rem 0 3rem; color: #7f91a9; font-size: .82rem;
+    }
+    .footer-inner {
+      width: min(1180px, calc(100% - 2.5rem)); margin: 0 auto;
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem;
+    }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 1.1rem; }
+    .footer-links a { color: var(--muted); }
+
+    @media (max-width: 900px) {
+      .hero { grid-template-columns: 1fr; padding-top: 3.5rem; }
+      .hero-visual { max-width: 640px; }
+      .feature-grid { grid-template-columns: 1fr 1fr; }
+      .example-card.wide { grid-template-columns: 1fr; }
+      .example-card.wide .example-caption { padding: .9rem .35rem .2rem; }
+    }
+    @media (max-width: 640px) {
+      .header-inner, main, .footer-inner { width: min(100% - 1.5rem, 1180px); }
+      .nav .nav-link { display: none; }
+      .nav { gap: .6rem; }
+      .hero { padding: 2.6rem 0 3rem; }
+      .command { align-items: stretch; flex-direction: column; }
+      .command code { white-space: normal; }
+      .command .copy { align-self: flex-start; }
+      .example-grid, .feature-grid, .stats { grid-template-columns: 1fr; }
+      .stats { gap: .2rem; }
+      .stat { display: flex; justify-content: space-between; align-items: baseline; text-align: left; padding: .45rem .6rem; border-bottom: 1px solid rgba(34, 48, 73, .5); }
+      .stat:last-child { border-bottom: 0; }
+      .stat strong { font-size: 1rem; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      * { transition: none !important; animation: none !important; }
+    }
   </style>
 </head>
 <body>
-  <main>
-    <h1>Overglot</h1>
-    <p>Documentation · Документация</p>
-    <div class="languages">
-      <a class="language" href="en/"><strong>English</strong><span>Read the guide</span></a>
-      <a class="language" href="ru/"><strong>Русский</strong><span>Открыть руководство</span></a>
+  <a class="skip" href="#main"><span class="en" lang="en">Skip to content</span><span class="ru" lang="ru">К содержанию</span></a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="./" aria-label="Overglot">
+        <svg viewBox="0 0 128 128" aria-hidden="true">
+          <rect x="8" y="8" width="112" height="112" rx="24" fill="#1b1f2a"/>
+          <rect x="24" y="38" width="80" height="10" rx="5" fill="#f4f6fb"/>
+          <rect x="24" y="58" width="56" height="10" rx="5" fill="#f4f6fb" opacity=".85"/>
+          <rect x="24" y="78" width="68" height="10" rx="5" fill="#6ec7ff"/>
+          <path d="M96 58l12 8-12 8" fill="none" stroke="#6ec7ff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Overglot</span>
+      </a>
+      <nav class="nav" aria-label="Main">
+        <a class="nav-link" href="#examples"><span class="en" lang="en">Examples</span><span class="ru" lang="ru">Примеры</span></a>
+        <a class="nav-link" href="#features"><span class="en" lang="en">Features</span><span class="ru" lang="ru">Возможности</span></a>
+        <a class="nav-link" href="#install"><span class="en" lang="en">Install</span><span class="ru" lang="ru">Установка</span></a>
+        <a class="docs-link" href="en/"><span class="en" lang="en">Docs</span><span class="ru" lang="ru">Документация</span></a>
+        <span class="lang-toggle" role="group" aria-label="Language / Язык">
+          <button type="button" data-set-lang="en" aria-pressed="true">EN</button>
+          <button type="button" data-set-lang="ru" aria-pressed="false">RU</button>
+        </span>
+      </nav>
     </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="en" lang="en">KDE Plasma · Wayland · Local OCR</span><span class="ru" lang="ru">KDE Plasma · Wayland · Локальный OCR</span></p>
+        <h1>
+          <span class="en gradient" lang="en">Read the game,<br>not the dictionary.</span>
+          <span class="ru gradient" lang="ru">Читайте игру,<br>а не словарь.</span>
+        </h1>
+        <p class="lede en" lang="en">Overglot recognizes Japanese and English subtitles on your own machine, translates them in real time, and draws a click-through panel over the game.</p>
+        <p class="lede ru" lang="ru">Overglot распознаёт японские и английские субтитры прямо на вашем компьютере, переводит их в реальном времени и рисует панель поверх игры, не перехватывая ввод.</p>
+
+        <div class="command">
+          <code>wget -qO-<wbr> https://raw.githubusercontent.com/<wbr>ys-kalyakin/overglot/<wbr>main/install.sh<wbr> | sh</code>
+          <button class="copy" type="button" data-copy="wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | sh" data-copy-en="Copy" data-copy-ru="Копировать" data-copied-en="Copied" data-copied-ru="Скопировано"><span class="en" lang="en">Copy</span><span class="ru" lang="ru">Копировать</span></button>
+        </div>
+
+        <div class="cta">
+          <a class="button primary docs-link" href="en/" data-docs-path=""><span class="en" lang="en">Read the guide</span><span class="ru" lang="ru">Открыть руководство</span></a>
+          <a class="button" href="https://github.com/ys-kalyakin/overglot/releases/latest"><span class="en" lang="en">Download release</span><span class="ru" lang="ru">Скачать релиз</span></a>
+        </div>
+        <p class="fine"><span class="en" lang="en">Linux x86_64 · KDE Plasma 6.7+ · MIT OR Apache-2.0</span><span class="ru" lang="ru">Linux x86_64 · KDE Plasma 6.7+ · MIT OR Apache-2.0</span></p>
+      </div>
+
+      <div class="hero-visual">
+        <div class="glow" aria-hidden="true"></div>
+        <div class="screen">
+          <span class="moon" aria-hidden="true"></span>
+          <span class="hill hill-a" aria-hidden="true"></span>
+          <span class="hill hill-b" aria-hidden="true"></span>
+          <span class="hud hud-a" aria-hidden="true"></span>
+          <span class="hud hud-b" aria-hidden="true"></span>
+          <span class="pill">JA → EN</span>
+          <div class="source-line" lang="ja">この村には誰もいない。</div>
+          <div class="overlay-panel">
+            <p class="past">We should leave before the storm.</p>
+            <p class="current">There is no one left in this village.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="examples" id="examples">
+      <p class="eyebrow"><span class="en" lang="en">See it in action</span><span class="ru" lang="ru">Как это выглядит</span></p>
+      <h2><span class="en" lang="en">Subtitles that stay out of the way.</span><span class="ru" lang="ru">Субтитры, которые не мешают играть.</span></h2>
+      <p class="section-lede en" lang="en">Pick a fixed panel or cover the source cards in place. The overlay is click-through, and long lines grow inside the captured region.</p>
+      <p class="section-lede ru" lang="ru">Выберите фиксированную панель или закрывайте исходные карточки на месте. Оверлей не принимает ввод, а длинные строки растягиваются в пределах захваченной области.</p>
+
+      <div class="example-grid">
+        <article class="example-card">
+          <div class="screen">
+            <span class="moon" aria-hidden="true"></span>
+            <span class="hill hill-a" aria-hidden="true"></span>
+            <span class="hill hill-b" aria-hidden="true"></span>
+            <span class="hud hud-a" aria-hidden="true"></span>
+            <span class="hud hud-b" aria-hidden="true"></span>
+            <span class="pill">JA → EN</span>
+            <div class="source-line" lang="ja">この村には誰もいない。</div>
+            <div class="overlay-panel">
+              <p class="past">We should leave before the storm.</p>
+              <p class="current">There is no one left in this village.</p>
+            </div>
+          </div>
+          <div class="example-caption">
+            <strong><span class="en" lang="en">Panel mode</span><span class="ru" lang="ru">Режим панели</span></strong>
+            <span><span class="en" lang="en">Japanese → English</span><span class="ru" lang="ru">японский → английский</span></span>
+          </div>
+        </article>
+
+        <article class="example-card">
+          <div class="screen">
+            <span class="moon" aria-hidden="true"></span>
+            <span class="hill hill-a" aria-hidden="true"></span>
+            <span class="hill hill-b" aria-hidden="true"></span>
+            <span class="hud hud-a" aria-hidden="true"></span>
+            <span class="hud hud-b" aria-hidden="true"></span>
+            <span class="pill">JA → RU</span>
+            <div class="source-line" lang="ja">北の洞窟で待っている。</div>
+            <div class="overlay-panel">
+              <p class="past">Нам нужно уходить, пока не началась буря.</p>
+              <p class="current">Я буду ждать у пещеры на севере.</p>
+            </div>
+          </div>
+          <div class="example-caption">
+            <strong><span class="en" lang="en">Panel mode</span><span class="ru" lang="ru">Режим панели</span></strong>
+            <span><span class="en" lang="en">Japanese → Russian</span><span class="ru" lang="ru">японский → русский</span></span>
+          </div>
+        </article>
+
+        <article class="example-card wide">
+          <div class="screen">
+            <span class="moon" aria-hidden="true"></span>
+            <span class="hill hill-a" aria-hidden="true"></span>
+            <span class="hill hill-b" aria-hidden="true"></span>
+            <span class="hud hud-a" aria-hidden="true"></span>
+            <span class="hud hud-b" aria-hidden="true"></span>
+            <span class="pill">IN PLACE</span>
+            <div class="inplace-board">
+              <span class="inplace-card name">Ария</span>
+              <span class="inplace-card name">Путник</span>
+              <span class="inplace-card dialogue">Будь осторожен. Дальше опасно.</span>
+              <span class="inplace-card">Понял.</span>
+              <span class="inplace-card">Кто ты?</span>
+            </div>
+          </div>
+          <div class="example-caption">
+            <strong><span class="en" lang="en">In-place mode</span><span class="ru" lang="ru">Режим «Поверх текста»</span></strong>
+            <ul class="example-points">
+              <li><span class="en" lang="en">Names and answer choices stay separate cards.</span><span class="ru" lang="ru">Имена и варианты ответа остаются отдельными карточками.</span></li>
+              <li><span class="en" lang="en">Long lines grow inside the captured region.</span><span class="ru" lang="ru">Длинные строки растягиваются в пределах захваченной области.</span></li>
+              <li><span class="en" lang="en">HUD blocks and duplicate OCR lines are skipped.</span><span class="ru" lang="ru">Элементы HUD и дубликаты OCR пропускаются.</span></li>
+            </ul>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="features" id="features">
+      <p class="eyebrow"><span class="en" lang="en">Why Overglot</span><span class="ru" lang="ru">Почему Overglot</span></p>
+      <h2><span class="en" lang="en">Built for playing, not configuring.</span><span class="ru" lang="ru">Создан для игры, а не для настройки.</span></h2>
+      <p class="section-lede en" lang="en">A small native app with one job: turn the dialogue on screen into text you can read without leaving the game.</p>
+      <p class="section-lede ru" lang="ru">Небольшое нативное приложение с одной задачей: превратить диалог на экране в текст, который можно читать, не выходя из игры.</p>
+
+      <div class="feature-grid">
+        <article class="feature">
+          <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 2.9 8.2 7 9.5 4.1-1.3 7-5.1 7-9.5V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg></div>
+          <h3><span class="en" lang="en">Local by design</span><span class="ru" lang="ru">Локально по умолчанию</span></h3>
+          <p class="en" lang="en">PP-OCRv6 runs on your CPU. Captured frames never leave the machine — only the text you translate does.</p>
+          <p class="ru" lang="ru">PP-OCRv6 работает на вашем процессоре. Захваченные кадры не покидают компьютер — наружу уходит только текст перевода.</p>
+        </article>
+
+        <article class="feature">
+          <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13H11l-1 9 8.5-11H12l1-9Z"/></svg></div>
+          <h3><span class="en" lang="en">Streaming replies</span><span class="ru" lang="ru">Потоковый перевод</span></h3>
+          <p class="en" lang="en">Provisional lines appear while the provider is still responding, then resolve into the final translation.</p>
+          <p class="ru" lang="ru">Предварительный текст появляется, пока провайдер ещё отвечает, а затем заменяется финальным переводом.</p>
+        </article>
+
+        <article class="feature">
+          <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 14h8M8 17h5"/></svg></div>
+          <h3><span class="en" lang="en">Two overlay modes</span><span class="ru" lang="ru">Два режима оверлея</span></h3>
+          <p class="en" lang="en">Use a fixed dialogue panel or cover the original subtitle cards in place. Cards grow with long lines.</p>
+          <p class="ru" lang="ru">Используйте фиксированную панель или закрывайте исходные карточки на месте. Карточки растягиваются под длинный текст.</p>
+        </article>
+
+        <article class="feature">
+          <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 8h10a5 5 0 0 1 5 5v2a5 5 0 0 1-5 5H7a5 5 0 0 1-5-5v-2a5 5 0 0 1 5-5Z"/><path d="M8 13h4M10 11v4M16 12h.01M18 14h.01"/></svg></div>
+          <h3><span class="en" lang="en">Per-game profiles</span><span class="ru" lang="ru">Профили игр</span></h3>
+          <p class="en" lang="en">Every game keeps its own region, language pair, notes, translation style, and placement.</p>
+          <p class="ru" lang="ru">У каждой игры свои область, языковая пара, заметки, стиль перевода и расположение.</p>
+        </article>
+
+        <article class="feature">
+          <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7V4m6 3V4M7 7h10a3 3 0 0 1 3 3v3a7 7 0 0 1-7 7h-2a7 7 0 0 1-7-7v-3a3 3 0 0 1 3-3Z"/><path d="M8 12h3M9.5 10.5v3M15.5 11h.01M17.5 13h.01"/></svg></div>
+          <h3><span class="en" lang="en">Bring your provider</span><span class="ru" lang="ru">Свой провайдер</span></h3>
+          <p class="en" lang="en">OpenAI-compatible APIs, local Ollama, DeepL, Google, or fully offline Bergamot.</p>
+          <p class="ru" lang="ru">OpenAI-совместимые API, локальный Ollama, DeepL, Google или полностью офлайн Bergamot.</p>
+        </article>
+
+        <article class="feature">
+          <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V9m5 10V5m5 14v-7m5 7V7"/><path d="M2 22h20"/></svg></div>
+          <h3><span class="en" lang="en">Never steals focus</span><span class="ru" lang="ru">Не перехватывает ввод</span></h3>
+          <p class="en" lang="en">A click-through overlay and a 200-line history reader. The game keeps mouse and keyboard focus.</p>
+          <p class="ru" lang="ru">Оверлей не принимает ввод, а история на 200 строк открывается по требованию. Мышь и клавиатура остаются у игры.</p>
+        </article>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><strong>PP-OCRv6</strong><span><span class="en" lang="en">local recognition</span><span class="ru" lang="ru">локальное распознавание</span></span></div>
+        <div class="stat"><strong>5</strong><span><span class="en" lang="en">translation providers</span><span class="ru" lang="ru">провайдеров перевода</span></span></div>
+        <div class="stat"><strong>200</strong><span><span class="en" lang="en">lines of history</span><span class="ru" lang="ru">строк истории</span></span></div>
+        <div class="stat"><strong>0</strong><span><span class="en" lang="en">telemetry events</span><span class="ru" lang="ru">событий телеметрии</span></span></div>
+      </div>
+    </section>
+
+    <section class="install" id="install">
+      <div class="install-box">
+        <p class="eyebrow"><span class="en" lang="en">Install</span><span class="ru" lang="ru">Установка</span></p>
+        <h2><span class="en" lang="en">One command. No root.</span><span class="ru" lang="ru">Одна команда. Без root.</span></h2>
+        <p class="note en" lang="en">The installer resolves the latest release, downloads the archive, verifies its SHA-256 checksum, and unpacks it into <code>~/.local</code>.</p>
+        <p class="note ru" lang="ru">Установщик находит последний релиз, скачивает архив, проверяет контрольную сумму SHA-256 и распаковывает его в <code>~/.local</code>.</p>
+
+        <div class="command">
+          <code>wget -qO-<wbr> https://raw.githubusercontent.com/<wbr>ys-kalyakin/overglot/<wbr>main/install.sh<wbr> | sh</code>
+          <button class="copy" type="button" data-copy="wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | sh" data-copy-en="Copy" data-copy-ru="Копировать" data-copied-en="Copied" data-copied-ru="Скопировано"><span class="en" lang="en">Copy</span><span class="ru" lang="ru">Копировать</span></button>
+        </div>
+
+        <p class="fine en" lang="en">Set <code>PREFIX</code> to install elsewhere or <code>VERSION</code> to pin a release, for example <code>VERSION=0.1.0 sh</code>. Runtime packages are listed in the installation guide.</p>
+        <p class="fine ru" lang="ru">Задайте <code>PREFIX</code>, чтобы установить в другой каталог, или <code>VERSION</code>, чтобы закрепить релиз, например <code>VERSION=0.1.0 sh</code>. Пакеты для работы перечислены в руководстве по установке.</p>
+
+        <div class="install-links">
+          <a class="docs-link" href="en/installation.html" data-docs-path="installation.html"><span class="en" lang="en">Installation guide →</span><span class="ru" lang="ru">Руководство по установке →</span></a>
+          <a href="https://github.com/ys-kalyakin/overglot/releases/latest"><span class="en" lang="en">Portable binary →</span><span class="ru" lang="ru">Переносимый бинарник →</span></a>
+          <a href="https://github.com/ys-kalyakin/overglot"><span class="en" lang="en">Source on GitHub →</span><span class="ru" lang="ru">Исходники на GitHub →</span></a>
+        </div>
+      </div>
+    </section>
   </main>
+
+  <footer>
+    <div class="footer-inner">
+      <span><span class="en" lang="en">Built for KDE Plasma on Wayland. No telemetry.</span><span class="ru" lang="ru">Сделано для KDE Plasma на Wayland. Без телеметрии.</span></span>
+      <span class="footer-links">
+        <a class="docs-link" href="en/"><span class="en" lang="en">Documentation</span><span class="ru" lang="ru">Документация</span></a>
+        <a href="https://github.com/ys-kalyakin/overglot/releases"><span class="en" lang="en">Releases</span><span class="ru" lang="ru">Релизы</span></a>
+        <a href="https://github.com/ys-kalyakin/overglot/issues"><span class="en" lang="en">Issues</span><span class="ru" lang="ru">Проблемы</span></a>
+        <a href="https://github.com/ys-kalyakin/overglot">GitHub</a>
+      </span>
+    </div>
+  </footer>
+
   <script>
     (function () {
-      var lang;
-      try { lang = localStorage.getItem('overglot-docs-lang'); } catch (error) {}
-      if (lang !== 'en' && lang !== 'ru') {
-        var browser = ((navigator.languages && navigator.languages[0]) || navigator.language || '').toLowerCase();
-        lang = browser.indexOf('ru') === 0 ? 'ru' : 'en';
+      var root = document.documentElement;
+      var buttons = document.querySelectorAll('[data-set-lang]');
+
+      function remember(lang) {
+        try { localStorage.setItem('overglot-docs-lang', lang); } catch (error) {}
       }
-      location.replace(lang + '/' + location.hash);
+
+      function apply(lang) {
+        root.dataset.lang = lang;
+        root.lang = lang;
+        for (var i = 0; i < buttons.length; i += 1) {
+          buttons[i].setAttribute('aria-pressed', String(buttons[i].getAttribute('data-set-lang') === lang));
+        }
+        var docs = document.querySelectorAll('a.docs-link');
+        for (var j = 0; j < docs.length; j += 1) {
+          docs[j].href = lang + '/' + (docs[j].getAttribute('data-docs-path') || '');
+        }
+        document.title = lang === 'ru'
+          ? 'Overglot — перевод субтитров в реальном времени для KDE Plasma'
+          : 'Overglot — real-time subtitle translation for KDE Plasma';
+      }
+
+      var stored = null;
+      try { stored = localStorage.getItem('overglot-docs-lang'); } catch (error) {}
+      var requested = null;
+      try { requested = new URLSearchParams(location.search).get('lang'); } catch (error) {}
+      var initial = requested || stored;
+      if (initial !== 'en' && initial !== 'ru') {
+        initial = ((navigator.language || '').toLowerCase().indexOf('ru') === 0) ? 'ru' : 'en';
+      }
+      apply(initial);
+
+      for (var k = 0; k < buttons.length; k += 1) {
+        buttons[k].addEventListener('click', function () {
+          var lang = this.getAttribute('data-set-lang');
+          remember(lang);
+          apply(lang);
+        });
+      }
+
+      var copies = document.querySelectorAll('[data-copy]');
+      for (var m = 0; m < copies.length; m += 1) {
+        copies[m].addEventListener('click', function () {
+          var button = this;
+          var lang = root.dataset.lang;
+          var text = button.getAttribute('data-copy');
+          function done() {
+            button.classList.add('copied');
+            button.textContent = button.getAttribute('data-copied-' + lang);
+            setTimeout(function () {
+              button.classList.remove('copied');
+              button.textContent = button.getAttribute('data-copy-' + lang);
+            }, 1600);
+          }
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done, done);
+          } else {
+            done();
+          }
+        });
+      }
     })();
   </script>
 </body>
