@@ -103,12 +103,12 @@ provenance.
 ## Landing page screenshots
 
 `docs/book/landing/assets/` contains original screenshots and the same frames
-with Overglot's overlay renderer applied, from *Persona 3 Reload* (Atlus/SEGA)
-and *Grand Theft Auto IV* (Rockstar Games). They are used only as illustrative
-examples of the overlay, are not covered by the project's MIT/Apache-2.0
-license, and remain the property of their respective owners. Overglot is not
-affiliated with or endorsed by the rights holders. The screenshots will be
-removed on request.
+with Overglot's overlay renderer applied, from *Persona 3 Reload* (Atlus/SEGA),
+*Grand Theft Auto IV*, and *Grand Theft Auto: Liberty City Stories* (Rockstar
+Games). They are used only as illustrative examples of the overlay, are not
+covered by the project's MIT/Apache-2.0 license, and remain the property of
+their respective owners. Overglot is not affiliated with or endorsed by the
+rights holders. The screenshots will be removed on request.
 
 - Persona 3 Reload: `persona-3-reload-{dorm,night}.jpg` and
   `persona-3-reload-{dorm,night}-translated.jpg`, from
@@ -116,3 +116,5 @@ removed on request.
 - Grand Theft Auto IV: `gta-iv-subtitles.jpg` and
   `gta-iv-subtitles-translated.jpg`, frame from
   https://www.youtube.com/watch?v=gWcmvKXQnFY
+- Grand Theft Auto: Liberty City Stories: `gta-lcs-subtitles.jpg` and
+  `gta-lcs-subtitles-translated.jpg`, captured locally by the project author
