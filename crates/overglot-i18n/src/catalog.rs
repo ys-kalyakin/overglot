@@ -357,6 +357,10 @@ catalog! {
     OverlayFontNotInstalled => "{font} (не установлен)", "{font} (not installed)";
     OverlayFontFallback => "Шрифт «{font}» не установлен; используется системный fallback. Выберите установленный шрифт или «Системный».", "The font “{font}” is not installed; the system fallback is used. Choose an installed font or System default.";
     OverlayTextSize => "Размер текста", "Text size";
+    OverlayTextAlign => "Выравнивание текста", "Text alignment";
+    OverlayTextAlignLeft => "Слева", "Left";
+    OverlayTextAlignCenter => "По центру", "Center";
+    OverlayTextAlignRight => "Справа", "Right";
     OverlayTextColor => "Цвет текста", "Text color";
     OverlayPanelTitle => "Панель", "Panel";
     OverlayPanelWidth => "Ширина панели", "Panel width";

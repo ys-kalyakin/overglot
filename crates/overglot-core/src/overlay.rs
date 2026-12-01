@@ -61,6 +61,26 @@ impl InPlaceGrouping {
     }
 }
 
+/// Horizontal alignment of overlay text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+}
+
 impl OverlayPlacement {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -505,6 +525,9 @@ pub struct OverlayStyle {
     /// sans-serif default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_family: Option<String>,
+    /// Horizontal alignment shared by panel lines and in-place cards.
+    #[serde(default)]
+    pub text_align: TextAlign,
     pub max_width_px: u32,
     /// Previous lines kept above the current line. Total slots are
     /// `history_slots + 1`.
@@ -525,6 +548,7 @@ impl Default for OverlayStyle {
         Self {
             font_size: 28.0,
             font_family: None,
+            text_align: TextAlign::Left,
             max_width_px: 900,
             history_slots: 2,
             slot_lines: 2,
@@ -745,6 +769,29 @@ mod tests {
             serde_json::from_str::<InPlaceGrouping>("\"background\"").unwrap(),
             InPlaceGrouping::Background
         );
+    }
+
+    #[test]
+    fn text_align_defaults_to_left_and_parses_lowercase_names() {
+        assert_eq!(TextAlign::default(), TextAlign::Left);
+        assert_eq!(TextAlign::default().as_str(), "left");
+        assert_eq!(
+            serde_json::from_str::<TextAlign>("\"center\"").unwrap(),
+            TextAlign::Center
+        );
+        assert_eq!(
+            serde_json::from_str::<TextAlign>("\"right\"").unwrap(),
+            TextAlign::Right
+        );
+    }
+
+    #[test]
+    fn overlay_style_accepts_a_missing_text_align() {
+        let mut value = serde_json::to_value(OverlayStyle::default()).unwrap();
+        assert_eq!(value["text_align"], "left");
+        value.as_object_mut().unwrap().remove("text_align");
+        let parsed: OverlayStyle = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.text_align, TextAlign::Left);
     }
 
     #[test]

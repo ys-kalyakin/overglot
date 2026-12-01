@@ -69,6 +69,7 @@ compositors.
 The Overlay page and the `[overlay]` section control:
 
 - font family and size;
+- text alignment — left, center, or right, shared by the panel and in-place cards;
 - maximum width;
 - text color and background color in `#RRGGBBAA`;
 - padding and corner radius;
@@ -93,7 +94,7 @@ outside a card.
 
 - Cards use the configured background, forced fully opaque so the source text
   cannot show through.
-- Text is centered, starts from the card height, and is capped at 1.5× the
+- Text follows the configured alignment, starts from the card height, and is capped at 1.5× the
   configured font size.
 - A translation that does not fit is wrapped, reduced in 2 px steps, and finally
   ellipsized.

@@ -8,7 +8,7 @@ use cosmic_text::{
 };
 use overglot_core::{
     HistoryEntry, HistoryState, InPlaceContent, OverlayError, OverlayStyle, PanelContent,
-    PanelEntry, PanelEntryKind, PlaceholderMode, Rgba,
+    PanelEntry, PanelEntryKind, PlaceholderMode, Rgba, TextAlign,
 };
 use overglot_i18n::{Key, Language};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
@@ -833,15 +833,15 @@ impl TextRenderer {
             let max_lines = (available_height / line_height).floor().max(1.0) as usize;
             let family = resolved_family(&self.font_system, &candidate);
             let metrics = Metrics::new(size, line_height);
-            let buffer =
-                self.shape_aligned(text, metrics, available_width, family, Some(Align::Center));
+            let align = cosmic_align(style.text_align);
+            let buffer = self.shape_aligned(text, metrics, available_width, family, align);
             let (lines, width) = measure(&buffer);
             if lines <= max_lines && lines as f32 * line_height <= available_height + 0.5 {
                 return Ok((buffer, lines, width, size));
             }
             if size <= floor + f32::EPSILON {
                 let fitted =
-                    self.shape_fitted_centered(text, &candidate, available_width, max_lines)?;
+                    self.shape_fitted_aligned(text, &candidate, available_width, max_lines, align)?;
                 return Ok((fitted.0, fitted.1, fitted.2, size));
             }
             size = (size - 2.0).max(floor);
@@ -857,19 +857,13 @@ impl TextRenderer {
         available_width: f32,
         max_lines: usize,
     ) -> Result<(Buffer, usize, f32), OverlayError> {
-        self.shape_fitted_aligned(text, style, available_width, max_lines, None)
-    }
-
-    /// In-place cards center each line inside the card. Panels keep the
-    /// shared left-aligned cache, so centered shapes bypass it.
-    fn shape_fitted_centered(
-        &mut self,
-        text: &str,
-        style: &OverlayStyle,
-        available_width: f32,
-        max_lines: usize,
-    ) -> Result<(Buffer, usize, f32), OverlayError> {
-        self.shape_fitted_aligned(text, style, available_width, max_lines, Some(Align::Center))
+        self.shape_fitted_aligned(
+            text,
+            style,
+            available_width,
+            max_lines,
+            cosmic_align(style.text_align),
+        )
     }
 
     fn shape_fitted_aligned(
@@ -994,6 +988,14 @@ impl TextRenderer {
         buffer.set_text(text, &Attrs::new().family(family), Shaping::Advanced, align);
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
+    }
+}
+
+fn cosmic_align(align: TextAlign) -> Option<Align> {
+    match align {
+        TextAlign::Left => None,
+        TextAlign::Center => Some(Align::Center),
+        TextAlign::Right => Some(Align::Right),
     }
 }
 
@@ -1577,6 +1579,45 @@ mod tests {
         }
     }
 
+    fn panel_text_bounds(align: TextAlign) -> (u32, u32) {
+        let mut renderer = TextRenderer::new();
+        let mut style = test_style();
+        style.text_align = align;
+        style.background = Rgba([0, 0, 0, 255]);
+        style.text_color = Rgba([255, 255, 255, 255]);
+        let content = PanelContent::new(vec![PanelEntry::current("Я")]);
+        let rendered = renderer.render_panel(&content, &style, 400).unwrap();
+
+        let mut min_x = rendered.width;
+        let mut max_x = 0;
+        for y in 0..rendered.height {
+            for x in 0..rendered.width {
+                let index = ((y * rendered.width + x) * 4) as usize;
+                if &rendered.pixels[index..index + 3] != &[0, 0, 0] {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        (min_x, max_x)
+    }
+
+    #[test]
+    fn panel_lines_follow_text_alignment() {
+        let (left_min, left_max) = panel_text_bounds(TextAlign::Left);
+        let (center_min, center_max) = panel_text_bounds(TextAlign::Center);
+        let (right_min, right_max) = panel_text_bounds(TextAlign::Right);
+
+        assert!(
+            left_max + 100 < center_min,
+            "left/center bounds: {left_min}..{left_max} / {center_min}..{center_max}"
+        );
+        assert!(
+            center_max + 100 < right_min,
+            "center/right bounds: {center_min}..{center_max} / {right_min}..{right_max}"
+        );
+    }
+
     #[test]
     fn in_place_render_draws_opaque_cards_and_transparent_gaps() {
         let mut renderer = TextRenderer::new();
@@ -1721,11 +1762,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn in_place_card_text_is_centered() {
+    fn in_place_margins(align: TextAlign) -> (u32, u32) {
         let mut renderer = TextRenderer::new();
         let mut scratch = InPlaceScratch::default();
         let mut style = test_style();
+        style.text_align = align;
         style.background = Rgba([10, 20, 30, 255]);
         style.text_color = Rgba([255, 255, 255, 255]);
         let content = InPlaceContent::new(vec![
@@ -1748,11 +1789,30 @@ mod tests {
                 }
             }
         }
-        let left = min_x;
-        let right = 399 - max_x;
+        (min_x, 399 - max_x)
+    }
+
+    #[test]
+    fn in_place_card_text_is_centered() {
+        let (left, right) = in_place_margins(TextAlign::Center);
         assert!(
             left.abs_diff(right) < 30,
             "text should be centered, left margin {left}, right margin {right}"
+        );
+    }
+
+    #[test]
+    fn in_place_card_text_follows_left_and_right_alignment() {
+        let (left_margin, right_margin) = in_place_margins(TextAlign::Left);
+        assert!(
+            left_margin + 100 < right_margin,
+            "left alignment margins: {left_margin} / {right_margin}"
+        );
+
+        let (left_margin, right_margin) = in_place_margins(TextAlign::Right);
+        assert!(
+            right_margin + 100 < left_margin,
+            "right alignment margins: {left_margin} / {right_margin}"
         );
     }
 

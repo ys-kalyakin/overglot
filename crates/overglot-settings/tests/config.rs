@@ -1,8 +1,8 @@
 use std::fs;
 
 use overglot_core::{
-    AdvanceMode, Cutout, OverlayPlacement, PlaceholderMode, Region, SourceLanguage, TextRevealMode,
-    TranslationStyle,
+    AdvanceMode, Cutout, OverlayPlacement, PlaceholderMode, Region, SourceLanguage, TextAlign,
+    TextRevealMode, TranslationStyle,
 };
 use overglot_settings::{
     CaptureBackendKind, Config, OcrEngineKind, OverlayBackendKind, ProviderPreset, UiLanguage,
@@ -46,6 +46,7 @@ fn defaults_match_the_design() {
     assert_eq!(config.overlay.backend, OverlayBackendKind::Auto);
     assert_eq!(config.overlay.position.placement, OverlayPlacement::Below);
     assert_eq!(config.overlay.style.font_family, None);
+    assert_eq!(config.overlay.style.text_align, TextAlign::Left);
     assert_eq!(config.overlay.style.history_slots, 2);
     assert_eq!(config.overlay.style.slot_lines, 2);
     assert_eq!(config.overlay.style.previous_alpha, 0.5);
@@ -601,6 +602,38 @@ fn invalid_overlay_font_family_warns_and_falls_back() {
             .any(|warning| warning.contains("overlay.font_family")),
         "{warnings:?}"
     );
+}
+
+#[test]
+fn overlay_text_align_parses_defaults_warns_and_roundtrips() {
+    let (config, warnings) = Config::parse_str("[overlay]\nfont_size = 24.0\n").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.overlay.style.text_align, TextAlign::Left);
+
+    for (value, expected) in [
+        ("left", TextAlign::Left),
+        ("center", TextAlign::Center),
+        ("right", TextAlign::Right),
+    ] {
+        let (config, warnings) =
+            Config::parse_str(&format!("[overlay]\ntext_align = \"{value}\"\n")).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(config.overlay.style.text_align, expected);
+    }
+
+    let (config, warnings) = Config::parse_str("[overlay]\ntext_align = \"sideways\"\n").unwrap();
+    assert_eq!(config.overlay.style.text_align, TextAlign::Left);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("overlay.text_align")),
+        "{warnings:?}"
+    );
+
+    let mut config = Config::default();
+    config.overlay.style.text_align = TextAlign::Center;
+    let toml = config.to_toml_string().unwrap();
+    assert!(toml.contains("text_align = \"center\""), "{toml}");
 }
 
 #[test]

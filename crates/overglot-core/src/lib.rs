@@ -37,7 +37,7 @@ pub use overlay::{
     AdvanceMode, InPlaceBlock, InPlaceContent, InPlaceGrouping, ManualPosition, OutputInfo,
     OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayMode, OverlayPlacement,
     OverlayPosition, OverlayRequest, OverlayStyle, PanelContent, PanelEntry, PanelEntryKind,
-    PlaceholderMode, TextRevealMode,
+    PlaceholderMode, TextAlign, TextRevealMode,
 };
 pub use secret::{RedactingWriter, RedactionRegistry, SecretString};
 pub use status::{Stage, StatusEvent};

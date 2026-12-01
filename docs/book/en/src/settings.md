@@ -117,7 +117,7 @@ The Overlay page controls how translations look and where they appear:
   appearance, not position.
 - **Position:** open the fullscreen positioning session, or reset the profile's
   saved manual position.
-- **Text:** font family, size, text color.
+- **Text:** font family, size, alignment (left, center, right), text color.
 - **Panel:** width, background color, padding, corner radius.
 - **History:** previous lines and lines per entry.
 - **Pending:** placeholder style — source text, dots, or none.

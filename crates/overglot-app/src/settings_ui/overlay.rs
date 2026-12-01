@@ -3,7 +3,7 @@
 use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea, Vec2};
 use overglot_core::{
     AdvanceMode, InPlaceGrouping, OutputInfo, OverlayMode, OverlayPlacement, OverlayPosition,
-    PlaceholderMode, Rgba, TextRevealMode,
+    PlaceholderMode, Rgba, TextAlign, TextRevealMode,
 };
 use overglot_i18n::{Key, Language};
 
@@ -626,6 +626,15 @@ impl SettingsApp {
             ui.add_space(4.0);
             self.draft.edit_if_changed(|config| {
                 let mut changed = false;
+                ui.label(
+                    RichText::new(Key::OverlayTextAlign.text(self.language)).color(theme::MUTED),
+                );
+                changed |= theme::segmented(
+                    ui,
+                    &mut config.overlay.style.text_align,
+                    &text_align_options(self.language),
+                );
+                ui.add_space(4.0);
                 let mut size = config.overlay.style.font_size;
                 ui.horizontal(|ui| {
                     if ui.button("A−").clicked() {
@@ -849,6 +858,17 @@ pub(crate) fn position_source_label(
     }
 }
 
+fn text_align_options(language: Language) -> [(TextAlign, &'static str); 3] {
+    [
+        (TextAlign::Left, Key::OverlayTextAlignLeft.text(language)),
+        (
+            TextAlign::Center,
+            Key::OverlayTextAlignCenter.text(language),
+        ),
+        (TextAlign::Right, Key::OverlayTextAlignRight.text(language)),
+    ]
+}
+
 pub(crate) fn panel_controls_visible(mode: OverlayMode) -> bool {
     mode == OverlayMode::Panel
 }
@@ -897,6 +917,26 @@ mod tests {
             Key::OverlayModePanelOnly.text(Language::Russian),
             "Эти настройки относятся только к режиму панели."
         );
+    }
+
+    #[test]
+    fn text_alignment_control_offers_all_values_and_updates_the_draft() {
+        let options = text_align_options(Language::English);
+        assert_eq!(
+            options.map(|(align, _)| align),
+            [TextAlign::Left, TextAlign::Center, TextAlign::Right]
+        );
+        let mut draft =
+            overglot_settings::SettingsDraft::new(&overglot_settings::Config::default());
+        draft.edit(|config| config.overlay.style.text_align = TextAlign::Right);
+        for (align, _) in options {
+            assert!(draft.edit_if_changed(|config| {
+                let changed = config.overlay.style.text_align != align;
+                config.overlay.style.text_align = align;
+                changed
+            }));
+            assert_eq!(draft.config().overlay.style.text_align, align);
+        }
     }
 
     #[test]

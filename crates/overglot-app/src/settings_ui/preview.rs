@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 use overglot_core::{
     OutputInfo, OverlayError, OverlayPosition, OverlayStyle, PanelContent, PanelEntry,
-    PanelEntryKind, PixelRect,
+    PanelEntryKind, PixelRect, TextAlign,
 };
 use overglot_i18n::{Key, Language};
 use overglot_overlay::layout::{RenderedOverlay, TextRenderer};
@@ -256,9 +256,10 @@ impl OverlayPreview {
             );
             let [r, g, b, _] = style.background.0;
             painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgb(r, g, b));
+            let (anchor, align) = in_place_text_anchor(screen, style.text_align, scale);
             painter.text(
-                screen.min + vec2(5.0 * scale, 4.0 * scale),
-                Align2::LEFT_TOP,
+                anchor,
+                align,
                 text,
                 FontId::proportional((style.font_size * scale).clamp(9.0, 30.0)),
                 Color32::from_rgb(
@@ -357,6 +358,15 @@ impl OverlayPreview {
 
     fn rendered_size(&self) -> Option<(u32, u32)> {
         self.rendered_size
+    }
+}
+
+fn in_place_text_anchor(screen: Rect, align: TextAlign, scale: f32) -> (Pos2, Align2) {
+    let y = screen.top() + 4.0 * scale;
+    match align {
+        TextAlign::Left => (pos2(screen.left() + 5.0 * scale, y), Align2::LEFT_TOP),
+        TextAlign::Center => (pos2(screen.center().x, y), Align2::CENTER_TOP),
+        TextAlign::Right => (pos2(screen.right() - 5.0 * scale, y), Align2::RIGHT_TOP),
     }
 }
 
@@ -617,6 +627,20 @@ mod tests {
             assert!(rect.right() <= region.right());
             assert!(rect.bottom() <= region.bottom());
         }
+    }
+
+    #[test]
+    fn in_place_text_preview_moves_with_alignment() {
+        let screen = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 40.0));
+        let (left, left_align) = in_place_text_anchor(screen, TextAlign::Left, 2.0);
+        assert_eq!(left, pos2(20.0, 28.0));
+        assert_eq!(left_align, Align2::LEFT_TOP);
+        let (center, center_align) = in_place_text_anchor(screen, TextAlign::Center, 2.0);
+        assert_eq!(center, pos2(screen.center().x, 28.0));
+        assert_eq!(center_align, Align2::CENTER_TOP);
+        let (right, right_align) = in_place_text_anchor(screen, TextAlign::Right, 2.0);
+        assert_eq!(right, pos2(100.0, 28.0));
+        assert_eq!(right_align, Align2::RIGHT_TOP);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::{
 use overglot_core::{
     AdvanceMode, Cutout, CutoutError, EngineKind, GeometryError, InPlaceGrouping, ManualPosition,
     OverlayMode, OverlayPlacement, OverlayPosition, OverlayStyle, PlaceholderMode, Region, Rgba,
-    SecretString, SourceLanguage, TextRevealMode, TranslationStyle,
+    SecretString, SourceLanguage, TextAlign, TextRevealMode, TranslationStyle,
 };
 use overglot_i18n::UiLanguage;
 use serde::{Deserialize, Serialize};
@@ -919,6 +919,15 @@ impl Config {
                 }
             }
             None => style.font_family.clone(),
+        };
+        style.text_align = match raw.overlay.text_align.as_str() {
+            "left" => TextAlign::Left,
+            "center" => TextAlign::Center,
+            "right" => TextAlign::Right,
+            _ => {
+                warn(&mut warnings, "overlay.text_align", &raw.overlay.text_align);
+                style.text_align
+            }
         };
         style.max_width_px = if (100..=10_000).contains(&raw.overlay.max_width_px) {
             raw.overlay.max_width_px
@@ -1920,6 +1929,7 @@ struct RawOverlay {
     manual_y: Option<i32>,
     font_size: f32,
     font_family: Option<String>,
+    text_align: String,
     max_width_px: u32,
     /// Deprecated: replaced by `slot_lines`.
     max_lines: Option<u32>,
@@ -1947,6 +1957,7 @@ impl Default for RawOverlay {
             manual_y: None,
             font_size: style.font_size,
             font_family: style.font_family,
+            text_align: style.text_align.as_str().into(),
             max_width_px: style.max_width_px,
             max_lines: None,
             history_slots: style.history_slots,

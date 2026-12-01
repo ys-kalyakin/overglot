@@ -123,6 +123,7 @@ pub(crate) fn reset_group(config: &mut Config, group: OverlayGroup) {
         OverlayGroup::Text => {
             style.font_size = default.font_size;
             style.font_family = default.font_family;
+            style.text_align = default.text_align;
             style.text_color = default.text_color;
         }
         OverlayGroup::Panel => {
@@ -156,7 +157,7 @@ pub(crate) fn reset_behavior(config: &mut Config) {
 
 #[cfg(test)]
 mod tests {
-    use overglot_core::PlaceholderMode;
+    use overglot_core::{PlaceholderMode, TextAlign};
 
     use super::*;
 
@@ -233,11 +234,30 @@ mod tests {
     }
 
     #[test]
+    fn presets_preserve_and_ignore_text_alignment() {
+        let mut style = OverlayStyle {
+            text_align: TextAlign::Center,
+            ..OverlayStyle::default()
+        };
+        OverlayPreset::Cinema.apply(&mut style);
+        assert_eq!(style.text_align, TextAlign::Center);
+        assert_eq!(current(&style), Some(OverlayPreset::Cinema));
+    }
+
+    #[test]
     fn text_group_reset_clears_the_font_family() {
         let mut config = Config::default();
         config.overlay.style.font_family = Some("Noto Sans".into());
         reset_group(&mut config, OverlayGroup::Text);
         assert_eq!(config.overlay.style.font_family, None);
+    }
+
+    #[test]
+    fn text_group_reset_restores_left_alignment() {
+        let mut config = Config::default();
+        config.overlay.style.text_align = TextAlign::Right;
+        reset_group(&mut config, OverlayGroup::Text);
+        assert_eq!(config.overlay.style.text_align, TextAlign::Left);
     }
 
     #[test]

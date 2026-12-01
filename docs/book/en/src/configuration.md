@@ -288,6 +288,7 @@ profile; `typewriter` uses the global pipeline timings.
 | `manual_x`, `manual_y` | unset | `0..=100000`; both required for `manual` |
 | `font_size` | `28` | `6..=200` |
 | `font_family` | unset | installed family; empty means system sans-serif |
+| `text_align` | `left` | `left`, `center`, `right` |
 | `max_width_px` | `900` | `100..=10000` |
 | `history_slots` | `2` | `0..=4` |
 | `slot_lines` | `2` | `1..=4` |
