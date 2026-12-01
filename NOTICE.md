@@ -116,5 +116,6 @@ rights holders. The screenshots will be removed on request.
 - Grand Theft Auto IV: `gta-iv-subtitles.jpg` and
   `gta-iv-subtitles-translated.jpg`, frame from
   https://www.youtube.com/watch?v=gWcmvKXQnFY
-- Grand Theft Auto: Liberty City Stories: `gta-lcs-subtitles.jpg` and
-  `gta-lcs-subtitles-translated.jpg`, captured locally by the project author
+- Grand Theft Auto: Liberty City Stories: `gta-lcs-subtitles.jpg`,
+  `gta-lcs-subtitles-translated.jpg`, and `gta-lcs-panel.jpg`, captured
+  locally by the project author
