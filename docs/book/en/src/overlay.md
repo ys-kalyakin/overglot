@@ -101,20 +101,27 @@ outside a card.
 - The previous phrase slides above the current card over about 240 ms and fades
   to **Previous lines** opacity. It stays for `pipeline.linger_ms` and then
   disappears without moving the current card.
-- Dense menu grids are ignored and hide the current card. Cards resume when
-  dialogue returns.
+- Dense menus with two or more short labels on a row are ignored and hide the
+  current card. Cards resume when dialogue returns.
 - Custom OCR filters and the dialogue-plausibility gate apply to each recognized
   block. Filtered or implausible blocks such as plates and counters produce no
   card, and a card already shown for them is removed.
 - `pipeline.min_text_chars` is not applied, so short labels such as `MAP` can
   still be translated.
 - Closely stacked source lines are grouped into one translation and one card.
+  **Line grouping** chooses the rule. **Nearby lines** merges any vertically
+  adjacent lines; **Shared background** merges only lines whose gap matches the
+  visible plate, so separate bubbles and a name tab keep their own cards. A missing
+  frame or a gap outside the captured region falls back to Nearby for that pair.
 
 In-place mode has no history, pending slots, placement, gap, or manual
 coordinates. It always overlaps the captured region, so KWin capture exclusion
 is mandatory. It is a flat card, not a sampled patch of the game background, so
 it is more visible on detailed or animated scenes. Long translations may need a
-smaller font or be ellipsized. Each OCR block is translated independently.
+smaller font or be ellipsized. Each grouped block is translated independently and
+its card covers the grouped rectangle. A name drawn on the same plate as the
+dialogue cannot be separated by the background test; use Nearby lines or a custom
+filter if it must not be translated.
 
 ## Positioning the panel
 

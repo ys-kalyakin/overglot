@@ -146,6 +146,7 @@ impl SettingsController {
             filter_patterns: candidate.pipeline.filter_patterns.clone(),
             position,
             overlay_mode: candidate.overlay.mode,
+            in_place_grouping: Some(candidate.overlay.in_place_grouping),
         };
         profile_candidate.validate()?;
 
@@ -161,6 +162,7 @@ impl SettingsController {
         global_candidate.pipeline.filter_patterns = self.global.pipeline.filter_patterns.clone();
         global_candidate.overlay.position = self.global.overlay.position;
         global_candidate.overlay.mode = self.global.overlay.mode;
+        global_candidate.overlay.in_place_grouping = self.global.overlay.in_place_grouping;
         global_candidate.validate()?;
 
         self.profiles
@@ -797,6 +799,58 @@ mod tests {
 
         let reloaded = SettingsController::load(controller.path());
         assert_eq!(reloaded.config().overlay.mode, OverlayMode::InPlace);
+    }
+
+    #[test]
+    fn in_place_grouping_is_saved_in_the_active_profile_not_the_global_default() {
+        use overglot_core::InPlaceGrouping;
+
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.overlay.in_place_grouping = InPlaceGrouping::Nearby)
+            .unwrap();
+
+        let store = ProfileStore::new(controller.profiles_dir());
+        let (profile, warnings) = store.load(DEFAULT_PROFILE_SLUG).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(profile.in_place_grouping, Some(InPlaceGrouping::Nearby));
+
+        let global = Config::load(controller.path()).config;
+        assert_eq!(
+            global.overlay.in_place_grouping,
+            InPlaceGrouping::Background
+        );
+
+        let reloaded = SettingsController::load(controller.path());
+        assert_eq!(
+            reloaded.config().overlay.in_place_grouping,
+            InPlaceGrouping::Nearby
+        );
+    }
+
+    #[test]
+    fn selecting_a_profile_restores_its_in_place_grouping() {
+        use overglot_core::InPlaceGrouping;
+
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.overlay.in_place_grouping = InPlaceGrouping::Nearby)
+            .unwrap();
+        let slug = controller.create_profile("Second").unwrap();
+        controller
+            .update(|config| config.overlay.in_place_grouping = InPlaceGrouping::Background)
+            .unwrap();
+
+        controller.select_profile(DEFAULT_PROFILE_SLUG).unwrap();
+        assert_eq!(
+            controller.config().overlay.in_place_grouping,
+            InPlaceGrouping::Nearby
+        );
+        controller.select_profile(&slug).unwrap();
+        assert_eq!(
+            controller.config().overlay.in_place_grouping,
+            InPlaceGrouping::Background
+        );
     }
 
     #[test]

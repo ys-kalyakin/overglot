@@ -115,6 +115,7 @@ max_pending_lines = 12         # 1..=64
 [overlay]
 backend = "auto"               # auto or layer-shell
 mode = "panel"                 # panel or in_place
+in_place_grouping = "background"  # background or nearby
 placement = "below"            # below, above, overlay, or manual
 gap_px = 24                    # 0..=1000
 # manual_x = 100               # 0..=100000, requires manual_y
@@ -281,6 +282,7 @@ profile; `typewriter` uses the global pipeline timings.
 |---|---|---|
 | `backend` | `auto` | `auto`, `layer-shell` |
 | `mode` | `panel` | `panel`, `in_place` |
+| `in_place_grouping` | `background` | `nearby`, `background` |
 | `placement` | `below` | `below`, `above`, `overlay`, `manual` |
 | `gap_px` | `24` | `0..=1000` |
 | `manual_x`, `manual_y` | unset | `0..=100000`; both required for `manual` |
@@ -296,9 +298,16 @@ profile; `typewriter` uses the global pipeline timings.
 | `text_color` | `#FFFFFFFF` | `#RRGGBBAA` |
 | `background` | `#000000B0` | `#RRGGBBAA` |
 
-`mode`, `placement`, `gap_px`, and the manual coordinates are profile-owned.
-Appearance keys are global. A `manual` placement without both coordinates is
-invalid and falls back to `below` with a warning.
+`mode`, `in_place_grouping`, `placement`, `gap_px`, and the manual coordinates
+are profile-owned. Appearance keys are global. A `manual` placement without both
+coordinates is invalid and falls back to `below` with a warning.
+
+In-place grouping selects how stacked OCR lines share a card. `nearby` keeps the
+geometric merge: any vertically adjacent lines with horizontal overlap become one
+block, even a name or answer choices. `background` also requires the gap to look
+like the plate behind both lines, so separate bubbles and a name tab stay separate.
+An unknown value warns and falls back to `background`; a profile without the key
+follows the global value.
 
 ## `[translation]`
 

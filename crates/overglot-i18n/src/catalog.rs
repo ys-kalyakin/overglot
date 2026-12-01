@@ -391,6 +391,10 @@ catalog! {
     OverlayInPlacePreviousHelp => "Прошлая реплика висит над текущей полупрозрачной карточкой. Время 0 отключает её.", "The previous phrase sits above the current card, semi-transparent. A display time of 0 turns it off.";
     OverlayInPlacePreviousOpacity => "Прозрачность", "Opacity";
     OverlayInPlacePreviousDuration => "Время показа", "Display time";
+    OverlayInPlaceGroupingTitle => "Склеивание строк", "Line grouping";
+    OverlayInPlaceGroupingHelp => "«Близкие строки» склеивают соседние строки, даже если это имя или варианты ответа. «Общий фон» склеивает только строки на одной видимой плашке; имя и отдельные пузыри остаются отдельными карточками.", "“Nearby lines” merges adjacent lines even when they are a name or answer choices. “Shared background” merges only lines on one visible plate; names and separate bubbles stay separate cards.";
+    OverlayInPlaceGroupingNearby => "Близкие строки", "Nearby lines";
+    OverlayInPlaceGroupingBackground => "Общий фон", "Shared background";
     OverlayResetTitle => "Сброс", "Reset";
     OverlayResetText => "Текст", "Text";
     OverlayResetPanel => "Панель", "Panel";

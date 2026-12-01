@@ -116,6 +116,7 @@ max_pending_lines = 12         # 1..=64
 [overlay]
 backend = "auto"               # auto или layer-shell
 mode = "panel"                 # panel или in_place
+in_place_grouping = "background"  # background или nearby
 placement = "below"            # below, above, overlay или manual
 gap_px = 24                    # 0..=1000
 # manual_x = 100               # 0..=100000, нужен manual_y
@@ -285,6 +286,7 @@ CJK, иначе использует английский.
 |---|---|---|
 | `backend` | `auto` | `auto`, `layer-shell` |
 | `mode` | `panel` | `panel`, `in_place` |
+| `in_place_grouping` | `background` | `nearby`, `background` |
 | `placement` | `below` | `below`, `above`, `overlay`, `manual` |
 | `gap_px` | `24` | `0..=1000` |
 | `manual_x`, `manual_y` | не заданы | `0..=100000`; оба нужны для `manual` |
@@ -300,9 +302,17 @@ CJK, иначе использует английский.
 | `text_color` | `#FFFFFFFF` | `#RRGGBBAA` |
 | `background` | `#000000B0` | `#RRGGBBAA` |
 
-`mode`, `placement`, `gap_px` и ручные координаты принадлежат профилю. Ключи
-внешнего вида глобальные. Режим `manual` без обеих координат неверен и
-откатывается к `below` с предупреждением.
+`mode`, `in_place_grouping`, `placement`, `gap_px` и ручные координаты
+принадлежат профилю. Ключи внешнего вида глобальные. Режим `manual` без обеих
+координат неверен и откатывается к `below` с предупреждением.
+
+Склеивание строк в режиме «Поверх текста» выбирает, как соседние строки делят
+одну карточку. `nearby` оставляет геометрическое склеивание: любые вертикально
+соседние строки с горизонтальным перекрытием становятся одним блоком, даже имя
+или варианты ответа. `background` дополнительно требует, чтобы зазор выглядел
+как плашка за обеими строками, поэтому отдельные пузыри и вкладка имени остаются
+раздельными. Неизвестное значение предупреждает и откатывается к `background`;
+профиль без ключа берёт глобальное значение.
 
 ## `[translation]`
 

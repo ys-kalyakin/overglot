@@ -4,9 +4,9 @@ use overglot_app::pipeline::state::{
     TranslationTag,
 };
 use overglot_core::{
-    AdvanceMode, EngineKind, Frame, Language, OcrBlock, OcrError, OcrOutcome, OverlayMode,
-    OverlayStyle, PanelContent, PixelRect, PlaceholderMode, Region, Stage, StatusEvent,
-    TranslationError, TranslationStyle,
+    AdvanceMode, EngineKind, Frame, InPlaceGrouping, Language, OcrBlock, OcrError, OcrOutcome,
+    OverlayMode, OverlayStyle, PanelContent, PixelRect, PlaceholderMode, Region, Stage,
+    StatusEvent, TranslationError, TranslationStyle,
 };
 use overglot_overlay::layout::{PanelLayout, render_panel};
 use overglot_translation::cache::{
@@ -16,6 +16,7 @@ use overglot_translation::cache::{
 fn config() -> PipelineConfig {
     PipelineConfig {
         overlay_mode: OverlayMode::Panel,
+        in_place_grouping: InPlaceGrouping::Background,
         settle_ms: 500,
         growth_settle_ms: 1000,
         similarity: 0.85,
@@ -72,6 +73,24 @@ fn frame(seed: u8) -> Frame {
     Frame::new(1, 1, 20, 20, bytes).unwrap()
 }
 
+fn plate_frame(width: u32, height: u32, base: [u8; 3], plates: &[(PixelRect, [u8; 3])]) -> Frame {
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let color = plates
+                .iter()
+                .rev()
+                .find(|(rect, _)| {
+                    x >= rect.x() && x < rect.right() && y >= rect.y() && y < rect.bottom()
+                })
+                .map(|(_, color)| *color)
+                .unwrap_or(base);
+            rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
+        }
+    }
+    Frame::new(1, 1, width, height, rgba).unwrap()
+}
+
 fn text_outcome(text: &str) -> OcrOutcome {
     OcrOutcome::from_text(text, 0.9, Language::Ja).unwrap()
 }
@@ -121,6 +140,11 @@ impl Harness {
             now_ms: now,
             frame: frame(seed),
         })
+    }
+
+    fn frame_rgba(&mut self, frame: Frame) -> Vec<PipelineAction> {
+        let now = self.now;
+        self.handle(PipelineEvent::Frame { now_ms: now, frame })
     }
 
     fn ocr(&mut self, outcome: Result<OcrOutcome, OcrError>) -> Vec<PipelineAction> {
@@ -3788,6 +3812,343 @@ fn in_place_translates_stacked_lines_as_one_block() {
     assert_eq!(
         content.blocks()[0].rect(),
         PixelRect::new(10, 10, 180, 70).unwrap()
+    );
+}
+
+#[test]
+fn in_place_background_grouping_merges_dialogue_lines_on_one_plate() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        in_place_grouping: InPlaceGrouping::Background,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame_rgba(plate_frame(400, 200, [60, 45, 35], &[]));
+    let outcome = OcrOutcome::from_text("一行目\n二行目", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("一行目", 0.9, PixelRect::new(10, 20, 360, 30).unwrap()).unwrap(),
+            OcrBlock::new("二行目", 0.9, PixelRect::new(20, 60, 340, 30).unwrap()).unwrap(),
+        ]);
+
+    let actions = h.ocr(Ok(outcome));
+
+    assert_eq!(h.tags.len(), 1, "one plate is one request");
+    assert_eq!(
+        translate_source(&actions).as_deref(),
+        Some("一行目\n二行目")
+    );
+}
+
+#[test]
+fn in_place_background_grouping_keeps_choice_bubbles_apart() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        in_place_grouping: InPlaceGrouping::Background,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame_rgba(plate_frame(
+        400,
+        200,
+        [20, 20, 20],
+        &[
+            (PixelRect::new(10, 20, 360, 30).unwrap(), [245, 245, 245]),
+            (PixelRect::new(20, 60, 340, 30).unwrap(), [245, 245, 245]),
+        ],
+    ));
+    let outcome = OcrOutcome::from_text(
+        "Did your father go to work?\nDo you do the cooking?",
+        0.9,
+        Language::En,
+    )
+    .unwrap()
+    .with_blocks(vec![
+        OcrBlock::new(
+            "Did your father go to work?",
+            0.9,
+            PixelRect::new(10, 20, 360, 30).unwrap(),
+        )
+        .unwrap(),
+        OcrBlock::new(
+            "Do you do the cooking?",
+            0.9,
+            PixelRect::new(20, 60, 340, 30).unwrap(),
+        )
+        .unwrap(),
+    ]);
+
+    h.ocr(Ok(outcome));
+
+    assert_eq!(h.tags.len(), 2, "separate bubbles are separate requests");
+}
+
+#[test]
+fn in_place_background_grouping_keeps_a_name_apart_from_the_text() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        in_place_grouping: InPlaceGrouping::Background,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame_rgba(plate_frame(
+        400,
+        200,
+        [60, 45, 35],
+        &[(PixelRect::new(5, 15, 140, 35).unwrap(), [230, 150, 20])],
+    ));
+    let outcome = OcrOutcome::from_text("Nanako\nLet's eat.", 0.9, Language::En)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("Nanako", 0.9, PixelRect::new(10, 20, 120, 20).unwrap()).unwrap(),
+            OcrBlock::new("Let's eat.", 0.9, PixelRect::new(10, 50, 360, 30).unwrap()).unwrap(),
+        ]);
+
+    h.ocr(Ok(outcome));
+
+    assert_eq!(h.tags.len(), 2, "the name keeps its own request");
+}
+
+#[test]
+fn in_place_stale_ocr_result_does_not_consume_the_retained_frame() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        in_place_grouping: InPlaceGrouping::Background,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame_rgba(plate_frame(
+        400,
+        200,
+        [20, 20, 20],
+        &[
+            (PixelRect::new(10, 20, 360, 30).unwrap(), [245, 245, 245]),
+            (PixelRect::new(20, 60, 340, 30).unwrap(), [245, 245, 245]),
+        ],
+    ));
+    let outcome = OcrOutcome::from_text(
+        "Did your father go to work?\nDo you do the cooking?",
+        0.9,
+        Language::En,
+    )
+    .unwrap()
+    .with_blocks(vec![
+        OcrBlock::new(
+            "Did your father go to work?",
+            0.9,
+            PixelRect::new(10, 20, 360, 30).unwrap(),
+        )
+        .unwrap(),
+        OcrBlock::new(
+            "Do you do the cooking?",
+            0.9,
+            PixelRect::new(20, 60, 340, 30).unwrap(),
+        )
+        .unwrap(),
+    ]);
+    let stale_generation = h.ocr_generation + 1;
+
+    h.handle(PipelineEvent::OcrResult {
+        now_ms: h.now,
+        generation: stale_generation,
+        outcome: Ok(outcome.clone()),
+        duration_ms: 120,
+    });
+    assert!(h.tags.is_empty(), "a stale result is ignored");
+
+    h.ocr(Ok(outcome));
+
+    assert_eq!(
+        h.tags.len(),
+        2,
+        "the retained frame still separates the bubbles"
+    );
+}
+
+#[test]
+fn in_place_grouped_lines_reconcile_without_a_second_request() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        in_place_grouping: InPlaceGrouping::Background,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame_rgba(plate_frame(400, 200, [60, 45, 35], &[]));
+    let outcome = OcrOutcome::from_text("一行目\n二行目", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("一行目", 0.9, PixelRect::new(10, 20, 360, 30).unwrap()).unwrap(),
+            OcrBlock::new("二行目", 0.9, PixelRect::new(20, 60, 340, 30).unwrap()).unwrap(),
+        ]);
+    h.ocr(Ok(outcome.clone()));
+    h.translation_ok(h.tags[0], "Одна общая реплика");
+
+    h.ocr(Ok(outcome));
+
+    assert_eq!(
+        h.tags.len(),
+        1,
+        "the same grouped text and rectangle reuse the existing line"
+    );
+}
+
+#[test]
+fn in_place_background_grouping_matches_a_persona_style_dialogue() {
+    fn persona_config(grouping: InPlaceGrouping) -> PipelineConfig {
+        PipelineConfig {
+            overlay_mode: OverlayMode::InPlace,
+            in_place_grouping: grouping,
+            settle_ms: 0,
+            max_in_flight: 5,
+            ..config()
+        }
+    }
+
+    fn persona_frame() -> Frame {
+        plate_frame(
+            400,
+            260,
+            [20, 20, 20],
+            &[
+                (PixelRect::new(10, 20, 380, 30).unwrap(), [245, 245, 245]),
+                (PixelRect::new(10, 60, 360, 30).unwrap(), [245, 245, 245]),
+                (PixelRect::new(10, 140, 380, 110).unwrap(), [60, 45, 35]),
+                (PixelRect::new(10, 142, 140, 28).unwrap(), [230, 150, 20]),
+            ],
+        )
+    }
+
+    fn persona_outcome() -> OcrOutcome {
+        OcrOutcome::from_text(
+            "Did your father go to work?\nDo you do the cooking?\nNanako\n一行目\n二行目",
+            0.9,
+            Language::Ja,
+        )
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new(
+                "Did your father go to work?",
+                0.9,
+                PixelRect::new(10, 20, 380, 30).unwrap(),
+            )
+            .unwrap(),
+            OcrBlock::new(
+                "Do you do the cooking?",
+                0.9,
+                PixelRect::new(10, 60, 360, 30).unwrap(),
+            )
+            .unwrap(),
+            OcrBlock::new("Nanako", 0.9, PixelRect::new(20, 150, 120, 20).unwrap()).unwrap(),
+            OcrBlock::new("一行目", 0.9, PixelRect::new(20, 180, 360, 25).unwrap()).unwrap(),
+            OcrBlock::new("二行目", 0.9, PixelRect::new(20, 215, 340, 25).unwrap()).unwrap(),
+        ])
+    }
+
+    let mut h = Harness::with_config(persona_config(InPlaceGrouping::Background));
+    h.frame_rgba(persona_frame());
+    let outcome = persona_outcome();
+    let actions = h.ocr(Ok(outcome.clone()));
+
+    assert_eq!(
+        h.tags.len(),
+        4,
+        "two bubbles, the name, and the merged dialogue are four cards"
+    );
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::Translate { request, .. }
+                if request.source_text() == "一行目\n二行目"
+        )),
+        "the dialogue lines share one request"
+    );
+    for (index, tag) in h.tags.clone().into_iter().enumerate() {
+        h.translation_ok(tag, &format!("Перевод {index}"));
+    }
+    let content = h
+        .handle(PipelineEvent::Tick { now_ms: h.now })
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content.clone()),
+            _ => None,
+        });
+    if let Some(content) = content {
+        assert_eq!(content.len(), 4, "four separate in-place cards");
+    }
+
+    h.settings(persona_config(InPlaceGrouping::Nearby));
+    h.frame_rgba(persona_frame());
+    h.ocr(Ok(outcome));
+
+    assert_eq!(
+        h.tags.len(),
+        6,
+        "nearby merges the bubbles together and the name with the dialogue"
+    );
+}
+
+#[test]
+fn changing_the_grouping_mode_updates_the_running_pipeline() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        in_place_grouping: InPlaceGrouping::Nearby,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame_rgba(plate_frame(
+        400,
+        200,
+        [20, 20, 20],
+        &[
+            (PixelRect::new(10, 20, 360, 30).unwrap(), [245, 245, 245]),
+            (PixelRect::new(20, 60, 340, 30).unwrap(), [245, 245, 245]),
+        ],
+    ));
+    let outcome = OcrOutcome::from_text(
+        "Did your father go to work?\nDo you do the cooking?",
+        0.9,
+        Language::En,
+    )
+    .unwrap()
+    .with_blocks(vec![
+        OcrBlock::new(
+            "Did your father go to work?",
+            0.9,
+            PixelRect::new(10, 20, 360, 30).unwrap(),
+        )
+        .unwrap(),
+        OcrBlock::new(
+            "Do you do the cooking?",
+            0.9,
+            PixelRect::new(20, 60, 340, 30).unwrap(),
+        )
+        .unwrap(),
+    ]);
+    h.ocr(Ok(outcome.clone()));
+    assert_eq!(h.tags.len(), 1, "nearby merges the bubbles");
+
+    h.settings(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        in_place_grouping: InPlaceGrouping::Background,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame_rgba(plate_frame(
+        400,
+        200,
+        [20, 20, 20],
+        &[
+            (PixelRect::new(10, 20, 360, 30).unwrap(), [245, 245, 245]),
+            (PixelRect::new(20, 60, 340, 30).unwrap(), [245, 245, 245]),
+        ],
+    ));
+    h.ocr(Ok(outcome));
+
+    assert_eq!(
+        h.tags.len(),
+        3,
+        "the rebuilt pipeline uses background grouping"
     );
 }
 

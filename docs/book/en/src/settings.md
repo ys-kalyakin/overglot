@@ -121,7 +121,8 @@ The Overlay page controls how translations look and where they appear:
 - **Panel:** width, background color, padding, corner radius.
 - **History:** previous lines and lines per entry.
 - **Pending:** placeholder style — source text, dots, or none.
-- **Behavior:** advance mode, text reveal, and in-place previous-phrase options.
+- **Behavior:** advance mode, text reveal, in-place previous-phrase options, and
+  line grouping.
 
 A live preview shows the result. Moving the panel on screen uses a fullscreen
 session: drag the panel, press **Enter** or double-click to save, or **Esc** or
@@ -131,6 +132,12 @@ In-place mode has no placement, gap, history, or pending slots. It draws opaque
 cards over the recognized subtitle blocks and requires KWin capture exclusion.
 If exclusion is unavailable, Overglot shows no in-place content and reports the
 error; switch back to Panel and use Below or Above for a setup without exclusion.
+
+**Line grouping** decides how stacked OCR lines share a card. **Nearby lines**
+merges any vertically adjacent lines, even a name or answer choices. **Shared
+background** merges only lines on one visible plate, so separate bubbles and a
+name tab keep their own cards. The default is Shared background; the choice is
+saved in the active profile.
 
 See [Overlay](overlay.md) for the rendering behavior and limits.
 

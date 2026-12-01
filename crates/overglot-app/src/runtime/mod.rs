@@ -573,6 +573,7 @@ impl Runtime {
         let active_sample_ms = 1000 / u64::from(config.capture.fps.max(1));
         PipelineConfig {
             overlay_mode: config.overlay.mode,
+            in_place_grouping: config.overlay.in_place_grouping,
             settle_ms: text_reveal.effective_settle_ms(config.pipeline.settle_ms),
             growth_settle_ms: text_reveal
                 .effective_growth_settle_ms(config.pipeline.growth_settle_ms),

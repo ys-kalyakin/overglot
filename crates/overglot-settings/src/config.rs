@@ -5,9 +5,9 @@ use std::{
 };
 
 use overglot_core::{
-    AdvanceMode, Cutout, CutoutError, EngineKind, GeometryError, ManualPosition, OverlayMode,
-    OverlayPlacement, OverlayPosition, OverlayStyle, PlaceholderMode, Region, Rgba, SecretString,
-    SourceLanguage, TextRevealMode, TranslationStyle,
+    AdvanceMode, Cutout, CutoutError, EngineKind, GeometryError, InPlaceGrouping, ManualPosition,
+    OverlayMode, OverlayPlacement, OverlayPosition, OverlayStyle, PlaceholderMode, Region, Rgba,
+    SecretString, SourceLanguage, TextRevealMode, TranslationStyle,
 };
 use overglot_i18n::UiLanguage;
 use serde::{Deserialize, Serialize};
@@ -188,6 +188,7 @@ impl Default for DialogueConfig {
 pub struct OverlayConfig {
     pub backend: OverlayBackendKind,
     pub mode: OverlayMode,
+    pub in_place_grouping: InPlaceGrouping,
     #[serde(flatten)]
     pub position: OverlayPosition,
     #[serde(flatten)]
@@ -486,6 +487,7 @@ impl Default for OverlayConfig {
         Self {
             backend: OverlayBackendKind::Auto,
             mode: OverlayMode::Panel,
+            in_place_grouping: InPlaceGrouping::Background,
             position: OverlayPosition::default(),
             style: OverlayStyle::default(),
         }
@@ -834,6 +836,18 @@ impl Config {
             _ => {
                 warn(&mut warnings, "overlay.mode", &raw.overlay.mode);
                 default.overlay.mode
+            }
+        };
+        let in_place_grouping = match raw.overlay.in_place_grouping.as_str() {
+            "nearby" => InPlaceGrouping::Nearby,
+            "background" => InPlaceGrouping::Background,
+            _ => {
+                warn(
+                    &mut warnings,
+                    "overlay.in_place_grouping",
+                    &raw.overlay.in_place_grouping,
+                );
+                default.overlay.in_place_grouping
             }
         };
         let placement = match raw.overlay.placement.as_str() {
@@ -1206,6 +1220,7 @@ impl Config {
             overlay: OverlayConfig {
                 backend: overlay_backend,
                 mode,
+                in_place_grouping,
                 position,
                 style,
             },
@@ -1898,6 +1913,7 @@ impl Default for RawDialogue {
 struct RawOverlay {
     backend: String,
     mode: String,
+    in_place_grouping: String,
     placement: String,
     gap_px: i32,
     manual_x: Option<i32>,
@@ -1924,6 +1940,7 @@ impl Default for RawOverlay {
         Self {
             backend: "auto".into(),
             mode: OverlayMode::Panel.as_str().into(),
+            in_place_grouping: InPlaceGrouping::default().as_str().into(),
             placement: position.placement.as_str().into(),
             gap_px: position.gap_px,
             manual_x: None,

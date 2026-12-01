@@ -36,6 +36,31 @@ impl OverlayMode {
     }
 }
 
+/// How nearby OCR lines become one in-place display block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InPlaceGrouping {
+    /// Merge any vertically adjacent lines.
+    Nearby,
+    /// Merge only lines that sit on the same visible background plate.
+    Background,
+}
+
+impl Default for InPlaceGrouping {
+    fn default() -> Self {
+        Self::Background
+    }
+}
+
+impl InPlaceGrouping {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nearby => "nearby",
+            Self::Background => "background",
+        }
+    }
+}
+
 impl OverlayPlacement {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -702,6 +727,25 @@ pub trait OverlayBackend: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_place_grouping_defaults_to_background() {
+        assert_eq!(InPlaceGrouping::default(), InPlaceGrouping::Background);
+        assert_eq!(InPlaceGrouping::default().as_str(), "background");
+        assert_eq!(InPlaceGrouping::Nearby.as_str(), "nearby");
+    }
+
+    #[test]
+    fn in_place_grouping_parses_lowercase_names() {
+        assert_eq!(
+            serde_json::from_str::<InPlaceGrouping>("\"nearby\"").unwrap(),
+            InPlaceGrouping::Nearby
+        );
+        assert_eq!(
+            serde_json::from_str::<InPlaceGrouping>("\"background\"").unwrap(),
+            InPlaceGrouping::Background
+        );
+    }
 
     #[test]
     fn overlay_position_serializes_manual_coordinates_flat() {

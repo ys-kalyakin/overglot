@@ -987,3 +987,61 @@ mode = "sometimes"
         "{warnings:?}"
     );
 }
+
+#[test]
+fn in_place_grouping_defaults_to_background_and_roundtrips_nearby() {
+    use overglot_core::InPlaceGrouping;
+
+    let config = Config::default();
+    assert_eq!(
+        config.overlay.in_place_grouping,
+        InPlaceGrouping::Background
+    );
+
+    let toml = config.to_toml_string().unwrap();
+    assert!(
+        toml.contains("in_place_grouping = \"background\""),
+        "{toml}"
+    );
+    let (roundtrip, warnings) = Config::parse_str(&toml).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        roundtrip.overlay.in_place_grouping,
+        InPlaceGrouping::Background
+    );
+
+    let (config, warnings) = Config::parse_str(
+        r#"
+version = 2
+[overlay]
+in_place_grouping = "nearby"
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.overlay.in_place_grouping, InPlaceGrouping::Nearby);
+}
+
+#[test]
+fn invalid_in_place_grouping_warns_and_falls_back_to_background() {
+    use overglot_core::InPlaceGrouping;
+
+    let (config, warnings) = Config::parse_str(
+        r#"
+version = 2
+[overlay]
+in_place_grouping = "sometimes"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.overlay.in_place_grouping,
+        InPlaceGrouping::Background
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("overlay.in_place_grouping")),
+        "{warnings:?}"
+    );
+}

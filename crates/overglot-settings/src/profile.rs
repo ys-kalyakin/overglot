@@ -10,8 +10,8 @@ use std::{
 };
 
 use overglot_core::{
-    AdvanceMode, ManualPosition, OverlayMode, OverlayPlacement, OverlayPosition, Region,
-    TextRevealMode,
+    AdvanceMode, InPlaceGrouping, ManualPosition, OverlayMode, OverlayPlacement, OverlayPosition,
+    Region, TextRevealMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,8 @@ pub struct Profile {
     pub position: Option<OverlayPosition>,
     /// Panel or in-place rendering for this profile.
     pub overlay_mode: OverlayMode,
+    /// In-place line grouping override. `None` follows the global setting.
+    pub in_place_grouping: Option<InPlaceGrouping>,
 }
 
 impl Default for Profile {
@@ -58,6 +60,7 @@ impl Default for Profile {
             filter_patterns: Vec::new(),
             position: None,
             overlay_mode: OverlayMode::Panel,
+            in_place_grouping: None,
         }
     }
 }
@@ -92,6 +95,7 @@ impl Profile {
                 manual: None,
             }),
             overlay_mode: config.overlay.mode,
+            in_place_grouping: Some(config.overlay.in_place_grouping),
         }
     }
 
@@ -107,6 +111,9 @@ impl Profile {
             config.overlay.position = position;
         }
         config.overlay.mode = self.overlay_mode;
+        if let Some(grouping) = self.in_place_grouping {
+            config.overlay.in_place_grouping = grouping;
+        }
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -215,7 +222,7 @@ impl Profile {
                 default.text_reveal
             }
         };
-        let (position, overlay_mode) = match raw.overlay {
+        let (position, overlay_mode, in_place_grouping) = match raw.overlay {
             Some(overlay) => {
                 let overlay_mode = match overlay.mode.as_str() {
                     "panel" => OverlayMode::Panel,
@@ -225,6 +232,17 @@ impl Profile {
                         OverlayMode::Panel
                     }
                 };
+                let in_place_grouping =
+                    overlay
+                        .in_place_grouping
+                        .map(|grouping| match grouping.as_str() {
+                            "nearby" => InPlaceGrouping::Nearby,
+                            "background" => InPlaceGrouping::Background,
+                            other => {
+                                warn(&mut warnings, "profile.overlay.in_place_grouping", other);
+                                InPlaceGrouping::Background
+                            }
+                        });
                 let position = overlay.placement.map(|placement| {
                     let placement = match placement.as_str() {
                         "below" => OverlayPlacement::Below,
@@ -282,9 +300,9 @@ impl Profile {
                         manual,
                     }
                 });
-                (position, overlay_mode)
+                (position, overlay_mode, in_place_grouping)
             }
-            None => (None, OverlayMode::Panel),
+            None => (None, OverlayMode::Panel, None),
         };
         let filter_patterns = raw.pipeline.map_or_else(Vec::new, |pipeline| {
             crate::filters::sanitize(
@@ -314,6 +332,7 @@ impl Profile {
                 filter_patterns,
                 position,
                 overlay_mode,
+                in_place_grouping,
             },
             warnings,
         ))
@@ -334,7 +353,11 @@ impl Profile {
             pipeline: (!self.filter_patterns.is_empty()).then(|| ProfilePipelineDoc {
                 filter_patterns: &self.filter_patterns,
             }),
-            overlay: ProfileOverlayDoc::new(self.position, self.overlay_mode),
+            overlay: ProfileOverlayDoc::new(
+                self.position,
+                self.overlay_mode,
+                self.in_place_grouping,
+            ),
             setup: self.setup.clone(),
         };
         toml::to_string_pretty(&doc).map_err(|error| ConfigError::Serialize(error.to_string()))
@@ -693,11 +716,17 @@ struct ProfileOverlayDoc {
     #[serde(skip_serializing_if = "Option::is_none")]
     manual_y: Option<i32>,
     mode: OverlayMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_place_grouping: Option<InPlaceGrouping>,
 }
 
 impl ProfileOverlayDoc {
-    fn new(position: Option<OverlayPosition>, mode: OverlayMode) -> Option<Self> {
-        if position.is_none() && mode == OverlayMode::Panel {
+    fn new(
+        position: Option<OverlayPosition>,
+        mode: OverlayMode,
+        in_place_grouping: Option<InPlaceGrouping>,
+    ) -> Option<Self> {
+        if position.is_none() && mode == OverlayMode::Panel && in_place_grouping.is_none() {
             return None;
         }
         Some(Self {
@@ -706,6 +735,7 @@ impl ProfileOverlayDoc {
             manual_x: position.and_then(|position| position.manual.map(|manual| manual.x)),
             manual_y: position.and_then(|position| position.manual.map(|manual| manual.y)),
             mode,
+            in_place_grouping,
         })
     }
 }
@@ -767,6 +797,7 @@ struct RawProfileOverlay {
     gap_px: Option<i32>,
     manual_x: Option<i32>,
     manual_y: Option<i32>,
+    in_place_grouping: Option<String>,
 }
 
 impl Default for RawProfileOverlay {
@@ -777,6 +808,7 @@ impl Default for RawProfileOverlay {
             gap_px: None,
             manual_x: None,
             manual_y: None,
+            in_place_grouping: None,
         }
     }
 }
@@ -883,6 +915,7 @@ mod tests {
             manual: Some(ManualPosition { x: 320, y: 640 }),
         });
         profile.overlay_mode = OverlayMode::InPlace;
+        profile.in_place_grouping = Some(InPlaceGrouping::Nearby);
         profile.setup.region_confirmed = true;
         let text = profile.to_toml_string().unwrap();
         assert!(text.contains("translation_style = \"neutral\""), "{text}");
@@ -892,6 +925,7 @@ mod tests {
         assert!(text.contains("filter_patterns"), "{text}");
         assert!(text.contains("[overlay]"), "{text}");
         assert!(text.contains("mode = \"in_place\""), "{text}");
+        assert!(text.contains("in_place_grouping = \"nearby\""), "{text}");
         assert!(text.contains("manual_x = 320"), "{text}");
         let (parsed, warnings) = Profile::parse_str(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -1017,6 +1051,102 @@ name = "Legacy"
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(parsed.overlay_mode, OverlayMode::InPlace);
         assert_eq!(parsed.position, None);
+    }
+
+    #[test]
+    fn grouping_only_overlay_roundtrips_without_a_position_override() {
+        let mut profile = Profile::default();
+        profile.in_place_grouping = Some(InPlaceGrouping::Background);
+        let text = profile.to_toml_string().unwrap();
+        assert!(text.contains("[overlay]"), "{text}");
+        assert!(
+            text.contains("in_place_grouping = \"background\""),
+            "{text}"
+        );
+        assert!(text.contains("mode = \"panel\""), "{text}");
+        assert!(!text.contains("placement ="), "{text}");
+        let (parsed, warnings) = Profile::parse_str(&text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(parsed.in_place_grouping, Some(InPlaceGrouping::Background));
+    }
+
+    #[test]
+    fn missing_in_place_grouping_is_none_and_apply_keeps_the_global_value() {
+        let (profile, warnings) = Profile::parse_str(
+            r#"
+version = 1
+name = "Legacy"
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(profile.in_place_grouping, None);
+
+        let mut config = crate::config::Config::default();
+        config.overlay.in_place_grouping = InPlaceGrouping::Nearby;
+        profile.apply_to(&mut config);
+        assert_eq!(config.overlay.in_place_grouping, InPlaceGrouping::Nearby);
+    }
+
+    #[test]
+    fn profile_grouping_overrides_the_global_value_only_when_set() {
+        let (profile, warnings) = Profile::parse_str(
+            r#"
+version = 1
+name = "Menu"
+[overlay]
+in_place_grouping = "nearby"
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(profile.in_place_grouping, Some(InPlaceGrouping::Nearby));
+
+        let mut config = crate::config::Config::default();
+        config.overlay.in_place_grouping = InPlaceGrouping::Background;
+        profile.apply_to(&mut config);
+        assert_eq!(config.overlay.in_place_grouping, InPlaceGrouping::Nearby);
+    }
+
+    #[test]
+    fn invalid_profile_grouping_warns_and_falls_back_to_background() {
+        let (profile, warnings) = Profile::parse_str(
+            r#"
+version = 1
+name = "Broken"
+[overlay]
+in_place_grouping = "sometimes"
+"#,
+        )
+        .unwrap();
+        assert_eq!(profile.in_place_grouping, Some(InPlaceGrouping::Background));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("profile.overlay.in_place_grouping")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_and_rename_keep_the_grouping_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path().join("profiles"));
+        let mut profile = Profile::default();
+        profile.name = "Menu".into();
+        profile.in_place_grouping = Some(InPlaceGrouping::Nearby);
+        store.create(profile).unwrap();
+
+        let duplicate = store.duplicate("menu", "Menu Copy").unwrap();
+        let (copied, warnings) = store.load(&duplicate).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(copied.in_place_grouping, Some(InPlaceGrouping::Nearby));
+
+        store.rename(&duplicate, "Renamed").unwrap();
+        let (renamed, warnings) = store.load(&duplicate).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(renamed.name, "Renamed");
+        assert_eq!(renamed.in_place_grouping, Some(InPlaceGrouping::Nearby));
     }
 
     #[test]

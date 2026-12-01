@@ -2,8 +2,8 @@
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea, Vec2};
 use overglot_core::{
-    AdvanceMode, OutputInfo, OverlayMode, OverlayPlacement, OverlayPosition, PlaceholderMode, Rgba,
-    TextRevealMode,
+    AdvanceMode, InPlaceGrouping, OutputInfo, OverlayMode, OverlayPlacement, OverlayPosition,
+    PlaceholderMode, Rgba, TextRevealMode,
 };
 use overglot_i18n::{Key, Language};
 
@@ -124,6 +124,8 @@ impl SettingsApp {
             self.in_place_min_visible_card(ui);
             ui.add_space(12.0);
             self.in_place_previous_card(ui);
+            ui.add_space(12.0);
+            self.in_place_grouping_card(ui);
             ui.add_space(12.0);
             theme::help_text(ui, Key::OverlayModePanelOnly.text(self.language));
             return;
@@ -556,6 +558,34 @@ impl SettingsApp {
                 );
                 changed
             });
+        });
+    }
+
+    fn in_place_grouping_card(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                Key::OverlayInPlaceGroupingTitle.text(self.language),
+                Some(Key::OverlayInPlaceGroupingHelp.text(self.language)),
+            );
+            let mut grouping = self.draft.config().overlay.in_place_grouping;
+            if theme::segmented(
+                ui,
+                &mut grouping,
+                &[
+                    (
+                        InPlaceGrouping::Nearby,
+                        Key::OverlayInPlaceGroupingNearby.text(self.language),
+                    ),
+                    (
+                        InPlaceGrouping::Background,
+                        Key::OverlayInPlaceGroupingBackground.text(self.language),
+                    ),
+                ],
+            ) {
+                self.draft
+                    .edit(|config| config.overlay.in_place_grouping = grouping);
+            }
         });
     }
 

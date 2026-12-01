@@ -2,9 +2,9 @@ use std::collections::{HashMap, VecDeque};
 
 use overglot_core::{
     AdvanceMode, ContextLine, EngineKind, Frame, HistoryEntry, InPlaceBlock, InPlaceContent,
-    Language, OcrBlock, OcrError, OcrOutcome, OverlayMode, PanelContent, PanelEntry, PixelRect,
-    PlaceholderMode, Region, Stage, StatusEvent, TranslationContext, TranslationError,
-    TranslationRequest, TranslationStyle,
+    InPlaceGrouping, Language, OcrBlock, OcrError, OcrOutcome, OverlayMode, PanelContent,
+    PanelEntry, PixelRect, PlaceholderMode, Region, Stage, StatusEvent, TranslationContext,
+    TranslationError, TranslationRequest, TranslationStyle,
 };
 use overglot_translation::cache::{CacheKey, TranslationCache, cache_key, plain_cache_key};
 use overglot_translation::hygiene::{decode_html_entities, visible_partial_translation};
@@ -61,6 +61,7 @@ pub struct EngineOutcome {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineConfig {
     pub overlay_mode: OverlayMode,
+    pub in_place_grouping: InPlaceGrouping,
     pub settle_ms: u64,
     pub growth_settle_ms: u64,
     pub similarity: f32,
@@ -94,6 +95,7 @@ impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
             overlay_mode: OverlayMode::Panel,
+            in_place_grouping: InPlaceGrouping::Background,
             settle_ms: 500,
             growth_settle_ms: 1000,
             similarity: 0.85,
@@ -149,8 +151,8 @@ fn in_place_texts_match(a: &InPlaceContent, b: &InPlaceContent) -> bool {
 }
 
 /// A menu is a grid of short labels, not a sentence split across two lines.
-/// Requiring two rows and at least four short blocks keeps ordinary dialogue
-/// on the in-place card path.
+/// Requiring two rows, at least four short blocks, and two labels sharing a row
+/// keeps ordinary dialogue and one-per-row choice lists on the in-place path.
 fn is_menu_grid(blocks: &[OcrBlock]) -> bool {
     if blocks.len() < 4 {
         return false;
@@ -163,19 +165,20 @@ fn is_menu_grid(blocks: &[OcrBlock]) -> bool {
     }
     let mut sorted: Vec<&OcrBlock> = blocks.iter().collect();
     sorted.sort_by_key(|block| (block.rect().center_y(), block.rect().x()));
-    let mut rows: Vec<(u32, u32)> = Vec::new();
+    let mut rows: Vec<(u32, u32, usize)> = Vec::new();
     for block in sorted {
         let center = block.rect().center_y();
         let height = block.rect().height().max(1);
-        if let Some((row_center, row_height)) = rows.last_mut()
+        if let Some((row_center, row_height, count)) = rows.last_mut()
             && center.abs_diff(*row_center) <= (*row_height).max(height) / 2
         {
             *row_height = (*row_height).max(height);
+            *count += 1;
             continue;
         }
-        rows.push((center, height));
+        rows.push((center, height, 1));
     }
-    rows.len() >= 2
+    rows.len() >= 2 && rows.iter().any(|(_, _, count)| *count >= 2)
 }
 
 fn menu_rows(items: &[InPlaceState]) -> Vec<Vec<&InPlaceState>> {
@@ -200,9 +203,15 @@ fn menu_rows(items: &[InPlaceState]) -> Vec<Vec<&InPlaceState>> {
 /// Two physically separate OCR lines of one subtitle are closer than menu
 /// rows. Treat a small vertical gap with horizontal overlap as one block: it
 /// must be translated once, otherwise the two passes produce near-duplicates
-/// that cannot be matched reliably after translation.
-fn merge_stacked_ocr_blocks(blocks: Vec<OcrBlock>) -> Vec<OcrBlock> {
+/// that cannot be matched reliably after translation. Background grouping
+/// additionally requires the gap to look like the plate behind both lines.
+fn merge_stacked_ocr_blocks(
+    blocks: Vec<OcrBlock>,
+    grouping: InPlaceGrouping,
+    frame: Option<&Frame>,
+) -> (Vec<OcrBlock>, u64) {
     let mut merged: Vec<OcrBlock> = Vec::new();
+    let mut splits = 0;
     for block in blocks {
         let stacked = merged
             .iter()
@@ -211,6 +220,14 @@ fn merge_stacked_ocr_blocks(blocks: Vec<OcrBlock>) -> Vec<OcrBlock> {
             merged.push(block);
             continue;
         };
+        if grouping == InPlaceGrouping::Background
+            && let Some(frame) = frame
+            && classify_plate(frame, merged[index].rect(), block.rect()) == PlateMatch::Different
+        {
+            splits += 1;
+            merged.push(block);
+            continue;
+        }
         let previous = merged[index].rect();
         let text = format!("{}\n{}", merged[index].text(), block.text());
         let x = previous.x().min(block.rect().x());
@@ -230,7 +247,7 @@ fn merge_stacked_ocr_blocks(blocks: Vec<OcrBlock>) -> Vec<OcrBlock> {
             .expect("grouped text was already valid");
         }
     }
-    merged
+    (merged, splits)
 }
 
 fn rects_stack(a: PixelRect, b: PixelRect) -> bool {
@@ -238,6 +255,117 @@ fn rects_stack(a: PixelRect, b: PixelRect) -> bool {
     let gap = lower.y().saturating_sub(upper.bottom());
     let height = upper.height().max(lower.height()).max(1);
     gap <= height / 2 && a.x() < b.right() && b.x() < a.right()
+}
+
+/// Per-channel color distance allowed between the gap and the two blocks.
+const PLATE_COLOR_TOLERANCE: u8 = 24;
+/// Share of gap pixels that must be close to the gap median.
+const PLATE_UNIFORMITY_PERCENT: u32 = 80;
+/// Upper bound on samples taken from one region.
+const PLATE_MAX_SAMPLES: u32 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlateMatch {
+    Same,
+    Different,
+    /// The frame is missing or a sampling region is outside it.
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlateColor {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+impl PlateColor {
+    fn close_to(self, other: Self) -> bool {
+        self.r.abs_diff(other.r) <= PLATE_COLOR_TOLERANCE
+            && self.g.abs_diff(other.g) <= PLATE_COLOR_TOLERANCE
+            && self.b.abs_diff(other.b) <= PLATE_COLOR_TOLERANCE
+    }
+}
+
+struct PlateSample {
+    median: PlateColor,
+    uniform_percent: u32,
+}
+
+fn plate_sample(frame: &Frame, region: PixelRect) -> Option<PlateSample> {
+    if region.width() == 0 || region.height() == 0 {
+        return None;
+    }
+    if region.right() > frame.width() || region.bottom() > frame.height() {
+        return None;
+    }
+    let step = region.width().max(region.height()).div_ceil(64).max(1) as usize;
+    let stride = frame.width() as usize * 4;
+    let rgba = frame.rgba();
+    let mut samples: Vec<PlateColor> = Vec::new();
+    for y in (region.y()..region.bottom()).step_by(step) {
+        for x in (region.x()..region.right()).step_by(step) {
+            let offset = y as usize * stride + x as usize * 4;
+            samples.push(PlateColor {
+                r: rgba[offset],
+                g: rgba[offset + 1],
+                b: rgba[offset + 2],
+            });
+        }
+    }
+    if samples.is_empty() || samples.len() > PLATE_MAX_SAMPLES as usize {
+        return None;
+    }
+    let median = PlateColor {
+        r: median_channel(&samples, |color| color.r),
+        g: median_channel(&samples, |color| color.g),
+        b: median_channel(&samples, |color| color.b),
+    };
+    let uniform = samples
+        .iter()
+        .filter(|color| color.close_to(median))
+        .count();
+    let uniform_percent = (uniform * 100 / samples.len()) as u32;
+    Some(PlateSample {
+        median,
+        uniform_percent,
+    })
+}
+
+fn median_channel(samples: &[PlateColor], channel: impl Fn(&PlateColor) -> u8) -> u8 {
+    let mut values: Vec<u8> = samples.iter().map(channel).collect();
+    values.sort_unstable();
+    values[values.len() / 2]
+}
+
+/// A solid gap that matches both interiors is one plate. A textured gap or a
+/// gap that differs from either interior is a boundary between plates.
+fn classify_plate(frame: &Frame, a: PixelRect, b: PixelRect) -> PlateMatch {
+    let (upper, lower) = if a.y() <= b.y() { (a, b) } else { (b, a) };
+    let gap = lower.y().saturating_sub(upper.bottom());
+    if gap == 0 {
+        return PlateMatch::Same;
+    }
+    let left = upper.x().max(lower.x());
+    let right = upper.right().min(lower.right());
+    let Ok(band) = PixelRect::new(left, upper.bottom(), right.saturating_sub(left), gap) else {
+        return PlateMatch::Unavailable;
+    };
+    let Some(band) = plate_sample(frame, band) else {
+        return PlateMatch::Unavailable;
+    };
+    if band.uniform_percent < PLATE_UNIFORMITY_PERCENT {
+        return PlateMatch::Different;
+    }
+    let (Some(upper), Some(lower)) = (plate_sample(frame, upper), plate_sample(frame, lower))
+    else {
+        return PlateMatch::Unavailable;
+    };
+    if band.median.close_to(upper.median) && band.median.close_to(lower.median) {
+        PlateMatch::Same
+    } else {
+        PlateMatch::Different
+    }
 }
 
 /// Same cards in the same places, within OCR jitter. A real merge or move
@@ -461,6 +589,8 @@ pub struct Diagnostics {
     pub phrase_variants_suppressed: u64,
     /// Recognitions whose normalized text contains more than one physical line.
     pub multiline_blocks: u64,
+    /// Candidate stacked pairs kept apart by the background plate test.
+    pub in_place_group_splits: u64,
     /// Cross-frame fragments merged into the current line.
     pub line_fragments_merged: u64,
     /// Continuation-looking fragments that did not fit the current line.
@@ -621,6 +751,9 @@ pub struct Pipeline {
     ocr_generation: u64,
     ocr_in_flight: bool,
     queued_frame: Option<Frame>,
+    /// The frame that produced the in-flight OCR result, kept for the
+    /// background plate test.
+    ocr_frame: Option<(u64, Frame)>,
     next_seq: u64,
     lines: VecDeque<Line>,
     visible: VecDeque<u64>,
@@ -680,6 +813,7 @@ impl Pipeline {
             ocr_generation: 0,
             ocr_in_flight: false,
             queued_frame: None,
+            ocr_frame: None,
             next_seq: 0,
             lines: VecDeque::new(),
             visible: VecDeque::new(),
@@ -866,6 +1000,7 @@ impl Pipeline {
     fn dispatch_ocr(&mut self, _now_ms: u64, frame: Frame, actions: &mut Vec<PipelineAction>) {
         self.ocr_generation += 1;
         self.ocr_in_flight = true;
+        self.ocr_frame = Some((self.ocr_generation, frame.clone()));
         self.diagnostics.ocr_runs += 1;
         actions.push(PipelineAction::RunOcr {
             frame,
@@ -895,6 +1030,11 @@ impl Pipeline {
             return;
         }
         self.ocr_in_flight = false;
+        let frame = self
+            .ocr_frame
+            .take()
+            .filter(|(frame_generation, _)| *frame_generation == generation)
+            .map(|(_, frame)| frame);
         self.diagnostics.last_ocr_ms = Some(duration_ms);
 
         match outcome {
@@ -928,7 +1068,7 @@ impl Pipeline {
                     "OCR text"
                 );
                 let chars = if self.config.overlay_mode == OverlayMode::InPlace {
-                    self.handle_in_place(now_ms, blocks, language, actions);
+                    self.handle_in_place(now_ms, blocks, language, frame.as_ref(), actions);
                     self.in_place
                         .iter()
                         .map(|block| block.source.chars().count())
@@ -1204,6 +1344,7 @@ impl Pipeline {
         now_ms: u64,
         blocks: Vec<OcrBlock>,
         language: Language,
+        frame: Option<&Frame>,
         actions: &mut Vec<PipelineAction>,
     ) {
         if is_menu_grid(&blocks) {
@@ -1214,7 +1355,12 @@ impl Pipeline {
             self.in_place_menu = false;
             self.last_menu = None;
         }
-        let blocks = merge_stacked_ocr_blocks(blocks);
+        let (blocks, splits) =
+            merge_stacked_ocr_blocks(blocks, self.config.in_place_grouping, frame);
+        self.diagnostics.in_place_group_splits = self
+            .diagnostics
+            .in_place_group_splits
+            .saturating_add(splits);
         if blocks.is_empty() {
             self.defer_in_place_hide(now_ms, actions);
             return;
@@ -2464,6 +2610,7 @@ impl Pipeline {
         self.ocr_generation += 1;
         self.ocr_in_flight = false;
         self.queued_frame = None;
+        self.ocr_frame = None;
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.idle.reset();
@@ -2482,6 +2629,7 @@ impl Pipeline {
         self.gate.reset();
         self.queued_frame = None;
         self.ocr_in_flight = false;
+        self.ocr_frame = None;
         self.ocr_generation += 1;
         self.generation += 1;
         self.idle.reset();
@@ -2492,6 +2640,7 @@ impl Pipeline {
         self.ocr_generation += 1;
         self.ocr_in_flight = false;
         self.queued_frame = None;
+        self.ocr_frame = None;
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.context.clear();
@@ -2513,6 +2662,7 @@ impl Pipeline {
         self.ocr_generation += 1;
         self.ocr_in_flight = false;
         self.queued_frame = None;
+        self.ocr_frame = None;
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.context.clear();
@@ -2545,6 +2695,7 @@ impl Pipeline {
         self.ocr_generation += 1;
         self.ocr_in_flight = false;
         self.queued_frame = None;
+        self.ocr_frame = None;
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.context.clear();
@@ -3325,5 +3476,192 @@ mod tests {
         assert!(pipeline.lines.is_empty());
         assert_eq!(pipeline.diagnostics.non_dialogue_ignored, 1);
         assert_eq!(pipeline.diagnostics.last_skip_reason, Some("not-dialogue"));
+    }
+
+    fn plate_block(text: &str, x: u32, y: u32, width: u32, height: u32) -> OcrBlock {
+        OcrBlock::new(text, 0.9, PixelRect::new(x, y, width, height).unwrap()).unwrap()
+    }
+
+    fn plate_frame(
+        width: u32,
+        height: u32,
+        base: [u8; 3],
+        plates: &[(PixelRect, [u8; 3])],
+    ) -> Frame {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let color = plates
+                    .iter()
+                    .rev()
+                    .find(|(rect, _)| {
+                        x >= rect.x() && x < rect.right() && y >= rect.y() && y < rect.bottom()
+                    })
+                    .map(|(_, color)| *color)
+                    .unwrap_or(base);
+                rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
+            }
+        }
+        Frame::new(1, 1, width, height, rgba).unwrap()
+    }
+
+    #[test]
+    fn one_block_per_row_is_dialogue_not_a_menu_grid() {
+        let blocks = vec![
+            plate_block("Did your father go to work?", 10, 20, 380, 30),
+            plate_block("Do you do the cooking?", 10, 60, 360, 30),
+            plate_block("Nanako", 20, 150, 120, 20),
+            plate_block("Let's eat.", 20, 180, 360, 25),
+        ];
+
+        assert!(!is_menu_grid(&blocks));
+    }
+
+    #[test]
+    fn two_short_labels_per_row_are_a_menu_grid() {
+        let blocks = vec![
+            plate_block("Yes", 10, 10, 80, 20),
+            plate_block("No", 110, 10, 80, 20),
+            plate_block("Back", 10, 40, 80, 20),
+            plate_block("Next", 110, 40, 80, 20),
+        ];
+
+        assert!(is_menu_grid(&blocks));
+    }
+
+    #[test]
+    fn background_grouping_merges_lines_on_one_plate() {
+        let frame = plate_frame(200, 140, [60, 45, 35], &[]);
+        let blocks = vec![
+            plate_block("上", 10, 20, 180, 30),
+            plate_block("下", 20, 60, 160, 30),
+        ];
+
+        let (merged, splits) =
+            merge_stacked_ocr_blocks(blocks, InPlaceGrouping::Background, Some(&frame));
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text(), "上\n下");
+        assert_eq!(splits, 0);
+    }
+
+    #[test]
+    fn background_grouping_keeps_two_light_bubbles_apart() {
+        let frame = plate_frame(
+            200,
+            140,
+            [20, 20, 20],
+            &[
+                (PixelRect::new(10, 20, 180, 30).unwrap(), [245, 245, 245]),
+                (PixelRect::new(20, 60, 160, 30).unwrap(), [245, 245, 245]),
+            ],
+        );
+        let blocks = vec![
+            plate_block("Did your father go to work?", 10, 20, 180, 30),
+            plate_block("Do you do the cooking?", 20, 60, 160, 30),
+        ];
+
+        let (merged, splits) =
+            merge_stacked_ocr_blocks(blocks, InPlaceGrouping::Background, Some(&frame));
+
+        assert_eq!(merged.len(), 2, "separate bubbles stay separate cards");
+        assert_eq!(splits, 1);
+    }
+
+    #[test]
+    fn background_grouping_keeps_an_orange_name_tab_apart() {
+        let frame = plate_frame(
+            200,
+            140,
+            [60, 45, 35],
+            &[(PixelRect::new(5, 15, 120, 35).unwrap(), [230, 150, 20])],
+        );
+        let blocks = vec![
+            plate_block("Nanako", 10, 20, 100, 20),
+            plate_block("Let's eat.", 10, 50, 180, 30),
+        ];
+
+        let (merged, splits) =
+            merge_stacked_ocr_blocks(blocks, InPlaceGrouping::Background, Some(&frame));
+
+        assert_eq!(merged.len(), 2, "the name keeps its own card");
+        assert_eq!(splits, 1);
+    }
+
+    #[test]
+    fn background_grouping_keeps_a_textured_gap_apart() {
+        let frame = plate_frame(
+            200,
+            140,
+            [60, 45, 35],
+            &[
+                (PixelRect::new(10, 50, 180, 2).unwrap(), [0, 0, 0]),
+                (PixelRect::new(10, 52, 180, 2).unwrap(), [255, 255, 255]),
+                (PixelRect::new(10, 54, 180, 2).unwrap(), [0, 0, 0]),
+                (PixelRect::new(10, 56, 180, 2).unwrap(), [255, 255, 255]),
+                (PixelRect::new(10, 58, 180, 2).unwrap(), [0, 0, 0]),
+            ],
+        );
+        let blocks = vec![
+            plate_block("一行目", 10, 20, 180, 30),
+            plate_block("二行目", 10, 60, 180, 30),
+        ];
+
+        let (merged, splits) =
+            merge_stacked_ocr_blocks(blocks, InPlaceGrouping::Background, Some(&frame));
+
+        assert_eq!(merged.len(), 2, "a textured gap is a plate boundary");
+        assert_eq!(splits, 1);
+    }
+
+    #[test]
+    fn background_grouping_falls_back_to_nearby_outside_the_frame() {
+        let frame = plate_frame(20, 20, [0, 0, 0], &[]);
+        let blocks = vec![
+            plate_block("一行目", 10, 10, 180, 30),
+            plate_block("二行目", 20, 50, 160, 30),
+        ];
+
+        let (merged, splits) =
+            merge_stacked_ocr_blocks(blocks, InPlaceGrouping::Background, Some(&frame));
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(splits, 0);
+    }
+
+    #[test]
+    fn background_grouping_without_a_frame_falls_back_to_nearby() {
+        let blocks = vec![
+            plate_block("Did your father go to work?", 10, 20, 180, 30),
+            plate_block("Do you do the cooking?", 20, 60, 160, 30),
+        ];
+
+        let (merged, splits) = merge_stacked_ocr_blocks(blocks, InPlaceGrouping::Background, None);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(splits, 0);
+    }
+
+    #[test]
+    fn nearby_grouping_ignores_the_frame() {
+        let frame = plate_frame(
+            200,
+            140,
+            [20, 20, 20],
+            &[
+                (PixelRect::new(10, 20, 180, 30).unwrap(), [245, 245, 245]),
+                (PixelRect::new(20, 60, 160, 30).unwrap(), [245, 245, 245]),
+            ],
+        );
+        let blocks = vec![
+            plate_block("Did your father go to work?", 10, 20, 180, 30),
+            plate_block("Do you do the cooking?", 20, 60, 160, 30),
+        ];
+
+        let (merged, splits) =
+            merge_stacked_ocr_blocks(blocks, InPlaceGrouping::Nearby, Some(&frame));
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(splits, 0);
     }
 }
