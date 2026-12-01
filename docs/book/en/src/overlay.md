@@ -96,9 +96,12 @@ outside a card.
   cannot show through.
 - Text follows the configured alignment, starts from the card height, and is capped at 1.5× the
   configured font size.
-- A translation that does not fit is wrapped, reduced in 2 px steps, and finally
-  ellipsized.
-- A card that falls partly outside the region is clipped.
+- A current translation that does not fit is first wrapped and reduced in 2 px
+  steps. If it still would not fit, the card widens around the source block and
+  then grows taller until the text fits inside the captured region. Text is
+  ellipsized only when the whole region cannot hold it.
+- A grown card is shifted and kept fully inside the region; the previous phrase
+  never grows and stays in its transition rectangle.
 - The previous phrase slides above the current card over about 240 ms and fades
   to **Previous lines** opacity. It stays for `pipeline.linger_ms` and then
   disappears without moving the current card.
@@ -118,8 +121,10 @@ outside a card.
 In-place mode has no history, pending slots, placement, gap, or manual
 coordinates. It always overlaps the captured region, so KWin capture exclusion
 is mandatory. It is a flat card, not a sampled patch of the game background, so
-it is more visible on detailed or animated scenes. Long translations may need a
-smaller font or be ellipsized. Each grouped block is translated independently and
+it is more visible on detailed or animated scenes. A long translation grows its
+card within the captured region and can cover nearby interface elements; if the
+region still cannot hold it, the text is ellipsized. Enlarge the region or use
+panel mode to show all of it. Each grouped block is translated independently and
 its card covers the grouped rectangle. A name drawn on the same plate as the
 dialogue cannot be separated by the background test; use Nearby lines or a custom
 filter if it must not be translated.

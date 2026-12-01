@@ -8,7 +8,7 @@ use cosmic_text::{
 };
 use overglot_core::{
     HistoryEntry, HistoryState, InPlaceContent, OverlayError, OverlayStyle, PanelContent,
-    PanelEntry, PanelEntryKind, PlaceholderMode, Rgba, TextAlign,
+    PanelEntry, PanelEntryKind, PixelRect, PlaceholderMode, Rgba, TextAlign,
 };
 use overglot_i18n::{Key, Language};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
@@ -404,6 +404,20 @@ struct ShapedText {
     alpha: u8,
 }
 
+struct CardTextFit {
+    buffer: Buffer,
+    lines: usize,
+    width: f32,
+    size: f32,
+    complete: bool,
+}
+
+struct CardLayout {
+    rect: PixelRect,
+    padding: f32,
+    fit: CardTextFit,
+}
+
 impl TextRenderer {
     pub fn new() -> Self {
         Self {
@@ -703,7 +717,8 @@ impl TextRenderer {
 
     /// Rasterizes translated blocks over a transparent region-sized surface.
     /// Each block gets an opaque square patch on the configured background;
-    /// text wraps, shrinks to a legibility floor, then ellipsizes.
+    /// text wraps, shrinks to a legibility floor, and a current card grows
+    /// within the surface before any text is ellipsized.
     pub fn render_in_place_into(
         &mut self,
         content: &InPlaceContent,
@@ -737,12 +752,12 @@ impl TextRenderer {
         pixmap.data_mut().fill(0);
 
         for block in content.blocks() {
-            self.draw_in_place_block(pixmap, block, style, 255, width, height)?;
+            self.draw_in_place_block(pixmap, block, style, 255, width, height, true)?;
         }
         let previous_alpha = content.previous_alpha().unwrap_or(style.previous_alpha);
         let faint = (previous_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         if let Some(previous) = content.previous() {
-            self.draw_in_place_block(pixmap, previous, style, faint, width, height)?;
+            self.draw_in_place_block(pixmap, previous, style, faint, width, height, false)?;
         }
         scratch.content_version = scratch.content_version.saturating_add(1);
         Ok(PanelRender {
@@ -764,39 +779,36 @@ impl TextRenderer {
         alpha: u8,
         width: u32,
         height: u32,
+        grow: bool,
     ) -> Result<(), OverlayError> {
-        let source = block.rect();
-        let left = source.x().min(width.saturating_sub(1));
-        let top = source.y().min(height.saturating_sub(1));
-        let right = source.right().min(width);
-        let bottom = source.bottom().min(height);
-        if right <= left || bottom <= top {
+        let Some(mut layout) =
+            self.layout_in_place_block(block.text(), style, block.rect(), width, height, grow)?
+        else {
             return Ok(());
-        }
+        };
+        let rect = layout.rect;
         let [red, green, blue, _] = style.background.0;
         let mut paint = Paint::default();
         paint.set_color_rgba8(red, green, blue, alpha);
         paint.anti_alias = false;
         let card = Rect::from_xywh(
-            left as f32,
-            top as f32,
-            (right - left) as f32,
-            (bottom - top) as f32,
+            rect.x() as f32,
+            rect.y() as f32,
+            rect.width() as f32,
+            rect.height() as f32,
         )
         .ok_or_else(|| OverlayError::Render("card rectangle is invalid".into()))?;
         pixmap.fill_rect(card, &paint, Transform::identity(), None);
 
-        let padding = in_place_padding(style, right - left, bottom - top);
-        let available_width = ((right - left) as f32 - 2.0 * padding).max(1.0);
-        let available_height = ((bottom - top) as f32 - 2.0 * padding).max(1.0);
-        let (mut buffer, _, _, fitted_size) =
-            self.fit_card_text(block.text(), style, available_width, available_height)?;
         tracing::debug!(
-            x = left,
-            y = top,
-            width = right - left,
-            height = bottom - top,
-            fitted_size,
+            x = rect.x(),
+            y = rect.y(),
+            width = rect.width(),
+            height = rect.height(),
+            fitted_size = layout.fit.size,
+            lines = layout.fit.lines,
+            text_width = layout.fit.width,
+            complete = layout.fit.complete,
             alpha,
             text = block.text(),
             "in-place card fit"
@@ -806,13 +818,138 @@ impl TextRenderer {
             &mut self.font_system,
             &mut self.swash,
             pixmap,
-            &mut buffer,
-            (left as f32 + padding).round() as i32,
-            (top as f32 + padding).round() as i32,
+            &mut layout.fit.buffer,
+            (rect.x() as f32 + layout.padding).round() as i32,
+            (rect.y() as f32 + layout.padding).round() as i32,
             [text_color[0], text_color[1], text_color[2]],
             (u16::from(text_color[3]) * u16::from(alpha) / 255) as u8,
         );
         Ok(())
+    }
+
+    /// Fits a block's text inside the surface. A current block may grow to
+    /// avoid ellipsis; the fading previous block always keeps its source box.
+    fn layout_in_place_block(
+        &mut self,
+        text: &str,
+        style: &OverlayStyle,
+        source: PixelRect,
+        surface_width: u32,
+        surface_height: u32,
+        grow: bool,
+    ) -> Result<Option<CardLayout>, OverlayError> {
+        let Some(source) = clip_in_place_rect(source, surface_width, surface_height) else {
+            return Ok(None);
+        };
+        let padding = in_place_padding(style, source.width(), source.height());
+        let available_width = (source.width() as f32 - 2.0 * padding).max(1.0);
+        let available_height = (source.height() as f32 - 2.0 * padding).max(1.0);
+        let fit = self.fit_card_text(text, style, available_width, available_height)?;
+        if !grow || fit.complete {
+            return Ok(Some(CardLayout {
+                rect: source,
+                padding,
+                fit,
+            }));
+        }
+
+        let floor = in_place_font_floor(style, available_height);
+        let mut size = in_place_font_size(style, available_height).max(floor);
+        loop {
+            if let Some(layout) = self.grow_in_place_card(
+                text,
+                style,
+                source,
+                padding,
+                surface_width,
+                surface_height,
+                size,
+            )? {
+                return Ok(Some(layout));
+            }
+            if size <= floor + f32::EPSILON {
+                break;
+            }
+            size = (size - 2.0).max(floor);
+        }
+
+        let padding = in_place_padding(style, surface_width, surface_height);
+        let available_width = (surface_width as f32 - 2.0 * padding).max(1.0);
+        let available_height = (surface_height as f32 - 2.0 * padding).max(1.0);
+        let fit = self.fit_card_text(text, style, available_width, available_height)?;
+        Ok(Some(CardLayout {
+            rect: pixel_rect(0, 0, surface_width, surface_height)?,
+            padding,
+            fit,
+        }))
+    }
+
+    /// Tries one font size for a grown card. Width grows first: the card takes
+    /// the natural one-line width when possible, otherwise the full surface
+    /// width. Height then follows the wrapped line count.
+    fn grow_in_place_card(
+        &mut self,
+        text: &str,
+        style: &OverlayStyle,
+        source: PixelRect,
+        padding: f32,
+        surface_width: u32,
+        surface_height: u32,
+        size: f32,
+    ) -> Result<Option<CardLayout>, OverlayError> {
+        let mut candidate = style.clone();
+        candidate.font_size = size;
+        let family = resolved_family(&self.font_system, &candidate);
+        let metrics = Metrics::new(size, size * 1.25);
+        let align = cosmic_align(style.text_align);
+        let full_width = surface_width as f32;
+        let full_available = (full_width - 2.0 * padding).max(1.0);
+        let full = self.shape_aligned(text, metrics, full_available, family, align);
+        let (full_lines, full_text_width) = measure(&full);
+
+        let (buffer, lines, text_width, card_width) = if full_lines == 1 {
+            let target = (full_text_width + 2.0 * padding)
+                .ceil()
+                .max(source.width() as f32)
+                .min(full_width) as u32;
+            if target >= surface_width {
+                (full, full_lines, full_text_width, surface_width)
+            } else {
+                let target_available = (target as f32 - 2.0 * padding).max(1.0);
+                let shaped = self.shape_aligned(text, metrics, target_available, family, align);
+                let (lines, text_width) = measure(&shaped);
+                (shaped, lines, text_width, target)
+            }
+        } else {
+            (full, full_lines, full_text_width, surface_width)
+        };
+
+        let height = (lines as f32 * size * 1.25 + 2.0 * padding)
+            .ceil()
+            .max(source.height() as f32) as u32;
+        if height > surface_height {
+            return Ok(None);
+        }
+        let x = source
+            .center_x()
+            .saturating_sub(card_width / 2)
+            .min(surface_width - card_width);
+        let y = if source.y().saturating_add(height) <= surface_height {
+            source.y()
+        } else {
+            surface_height - height
+        };
+        Ok(Some(CardLayout {
+            rect: pixel_rect(x, y, card_width, height)?,
+            padding,
+            fit: CardTextFit {
+                buffer,
+                lines,
+                width: text_width,
+                size,
+                complete: true,
+            },
+        }))
     }
 
     /// Padding is capped relative to the OCR box. A fixed padding larger than
@@ -823,7 +960,7 @@ impl TextRenderer {
         style: &OverlayStyle,
         available_width: f32,
         available_height: f32,
-    ) -> Result<(Buffer, usize, f32, f32), OverlayError> {
+    ) -> Result<CardTextFit, OverlayError> {
         let floor = in_place_font_floor(style, available_height);
         let mut size = in_place_font_size(style, available_height).max(floor);
         loop {
@@ -837,12 +974,24 @@ impl TextRenderer {
             let buffer = self.shape_aligned(text, metrics, available_width, family, align);
             let (lines, width) = measure(&buffer);
             if lines <= max_lines && lines as f32 * line_height <= available_height + 0.5 {
-                return Ok((buffer, lines, width, size));
+                return Ok(CardTextFit {
+                    buffer,
+                    lines,
+                    width,
+                    size,
+                    complete: true,
+                });
             }
             if size <= floor + f32::EPSILON {
                 let fitted =
                     self.shape_fitted_aligned(text, &candidate, available_width, max_lines, align)?;
-                return Ok((fitted.0, fitted.1, fitted.2, size));
+                return Ok(CardTextFit {
+                    buffer: fitted.0,
+                    lines: fitted.1,
+                    width: fitted.2,
+                    size,
+                    complete: false,
+                });
             }
             size = (size - 2.0).max(floor);
         }
@@ -1481,6 +1630,22 @@ pub fn render_panel(
     TextRenderer::new().render_panel(panel, style, output_width)
 }
 
+fn clip_in_place_rect(source: PixelRect, width: u32, height: u32) -> Option<PixelRect> {
+    let left = source.x().min(width.saturating_sub(1));
+    let top = source.y().min(height.saturating_sub(1));
+    let right = source.right().min(width);
+    let bottom = source.bottom().min(height);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    PixelRect::new(left, top, right - left, bottom - top).ok()
+}
+
+fn pixel_rect(x: u32, y: u32, width: u32, height: u32) -> Result<PixelRect, OverlayError> {
+    PixelRect::new(x, y, width, height)
+        .map_err(|_| OverlayError::Render("card rectangle is invalid".into()))
+}
+
 fn in_place_padding(style: &OverlayStyle, width: u32, height: u32) -> f32 {
     style
         .padding
@@ -1717,6 +1882,138 @@ mod tests {
     }
 
     #[test]
+    fn in_place_grown_card_clamps_inside_the_surface() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let source = PixelRect::new(540, 40, 60, 30).unwrap();
+
+        let layout = renderer
+            .layout_in_place_block(
+                "Девушка с короткими волосами",
+                &style,
+                source,
+                600,
+                200,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert!(layout.fit.complete);
+        assert!(layout.rect.width() > source.width());
+        assert_eq!(
+            layout.rect.x() + layout.rect.width(),
+            600,
+            "the card must be clamped to the right edge"
+        );
+    }
+
+    #[test]
+    fn in_place_grown_card_shifts_up_at_the_bottom_edge() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let source = PixelRect::new(250, 150, 100, 30).unwrap();
+
+        let layout = renderer
+            .layout_in_place_block(
+                "Девушка с короткими волосами и очень длинной причёской, которая не помещается в блок",
+                &style,
+                source,
+                400,
+                200,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert!(layout.fit.complete);
+        assert!(layout.rect.height() > source.height());
+        assert!(layout.rect.y() < source.y());
+        assert_eq!(layout.rect.y() + layout.rect.height(), 200);
+    }
+
+    #[test]
+    fn in_place_unfit_translation_falls_back_to_ellipsis_inside_the_surface() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let source = PixelRect::new(10, 10, 40, 16).unwrap();
+
+        let layout = renderer
+            .layout_in_place_block(
+                "Девушка с короткими волосами и очень длинной причёской, которая не помещается в блок",
+                &style,
+                source,
+                100,
+                30,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert!(!layout.fit.complete);
+        assert_eq!(layout.rect.x(), 0);
+        assert_eq!(layout.rect.y(), 0);
+        assert_eq!(layout.rect.width(), 100);
+        assert_eq!(layout.rect.height(), 30);
+    }
+
+    #[test]
+    fn in_place_render_draws_a_grown_card_below_the_source() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = InPlaceScratch::default();
+        let mut style = test_style();
+        style.background = Rgba([10, 20, 30, 255]);
+        let content = InPlaceContent::new(vec![
+            InPlaceBlock::new(
+                "Девушка с короткими волосами и очень длинной причёской, которая не помещается в блок",
+                PixelRect::new(10, 10, 100, 30).unwrap(),
+            )
+            .unwrap(),
+        ]);
+
+        renderer
+            .render_in_place_into(&content, &style, 400, 200, &mut scratch)
+            .unwrap();
+
+        let pixels = scratch.pixels().unwrap();
+        let alpha = |x: u32, y: u32| pixels[((y * 400 + x) * 4 + 3) as usize];
+        assert_eq!(alpha(10, 50), 255, "the grown card must cover this area");
+        assert_eq!(
+            alpha(10, 9),
+            0,
+            "the card must still start at the source top"
+        );
+    }
+
+    #[test]
+    fn in_place_previous_card_keeps_its_source_box() {
+        let mut renderer = TextRenderer::new();
+        let mut scratch = InPlaceScratch::default();
+        let mut style = test_style();
+        style.background = Rgba([10, 20, 30, 255]);
+        style.previous_alpha = 0.5;
+        let content = InPlaceContent::new(vec![
+            InPlaceBlock::new("Сейчас", PixelRect::new(10, 100, 100, 30).unwrap()).unwrap(),
+        ])
+        .with_previous(
+            InPlaceBlock::new(
+                "Девушка с короткими волосами и очень длинной причёской",
+                PixelRect::new(10, 10, 100, 30).unwrap(),
+            )
+            .unwrap(),
+        );
+
+        renderer
+            .render_in_place_into(&content, &style, 400, 200, &mut scratch)
+            .unwrap();
+
+        let pixels = scratch.pixels().unwrap();
+        let alpha = |x: u32, y: u32| pixels[((y * 400 + x) * 4 + 3) as usize];
+        assert_eq!(alpha(10, 10), 128);
+        assert_eq!(alpha(200, 20), 0, "the previous card must not grow");
+    }
+
+    #[test]
     fn short_in_place_cards_do_not_collapse_to_the_font_floor() {
         let mut renderer = TextRenderer::new();
         let style = OverlayStyle {
@@ -1725,7 +2022,7 @@ mod tests {
             ..test_style()
         };
         let padding = in_place_padding(&style, 180, 40);
-        let (_, _, _, size) = renderer
+        let fit = renderer
             .fit_card_text(
                 "Короткая реплика",
                 &style,
@@ -1734,8 +2031,9 @@ mod tests {
             )
             .unwrap();
         assert!(
-            size >= 24.0,
-            "a 40 px card must keep a readable font, fitted {size} px"
+            fit.size >= 24.0,
+            "a 40 px card must keep a readable font, fitted {} px",
+            fit.size
         );
     }
 
@@ -1748,7 +2046,7 @@ mod tests {
             ..test_style()
         };
         let padding = in_place_padding(&style, 600, 68);
-        let (_, _, _, size) = renderer
+        let fit = renderer
             .fit_card_text(
                 "Короткая реплика",
                 &style,
@@ -1757,8 +2055,93 @@ mod tests {
             )
             .unwrap();
         assert!(
-            size > style.font_size,
-            "a tall card should use the space, got {size} px"
+            fit.size > style.font_size,
+            "a tall card should use the space, got {} px",
+            fit.size
+        );
+        assert!(fit.complete, "the short text must not be truncated");
+    }
+
+    #[test]
+    fn in_place_fit_reports_whether_the_full_text_fits() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+
+        let fitting = renderer
+            .fit_card_text("Короткая реплика", &style, 300.0, 40.0)
+            .unwrap();
+        assert!(fitting.complete);
+
+        let truncated = renderer
+            .fit_card_text(
+                "Девушка с короткими волосами и очень длинной причёской",
+                &style,
+                60.0,
+                20.0,
+            )
+            .unwrap();
+        assert!(!truncated.complete);
+    }
+
+    #[test]
+    fn in_place_overflowing_card_grows_in_both_directions() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let source = PixelRect::new(150, 40, 100, 30).unwrap();
+
+        let layout = renderer
+            .layout_in_place_block(
+                "Девушка с короткими волосами и очень длинной причёской, которая не помещается в блок",
+                &style,
+                source,
+                400,
+                200,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert!(layout.fit.complete, "the full translation must fit");
+        assert!(
+            layout.rect.width() > source.width(),
+            "the card must widen, got {} px",
+            layout.rect.width()
+        );
+        assert!(
+            layout.rect.height() > source.height(),
+            "the card must become taller, got {} px",
+            layout.rect.height()
+        );
+        assert!(layout.rect.x() + layout.rect.width() <= 400);
+        assert!(layout.rect.y() + layout.rect.height() <= 200);
+    }
+
+    #[test]
+    fn in_place_grown_card_widens_around_the_source_center() {
+        let mut renderer = TextRenderer::new();
+        let style = test_style();
+        let source = PixelRect::new(250, 40, 100, 30).unwrap();
+
+        let layout = renderer
+            .layout_in_place_block(
+                "Девушка с короткими волосами",
+                &style,
+                source,
+                600,
+                200,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert!(layout.fit.complete);
+        assert!(layout.rect.width() > source.width());
+        assert_eq!(layout.rect.height(), source.height());
+        assert!(
+            layout.rect.center_x().abs_diff(source.center_x()) <= 1,
+            "card center {} must follow source center {}",
+            layout.rect.center_x(),
+            source.center_x()
         );
     }
 

@@ -21,8 +21,9 @@ Russian) · **Releases:** <https://github.com/ys-kalyakin/overglot/releases> ·
   still replying; the final translation replaces it.
 - **Panel and in-place modes.** Use a fixed-width dialogue panel below, above,
   over, or manually placed in the game, or cover the source subtitle cards in
-  place while filtered HUD blocks are skipped. In-place grouping can follow the
-  shared background, keeping names and answer choices as separate cards.
+  place while filtered HUD blocks are skipped. Cards grow under long translations
+  within the captured region. In-place grouping can follow the shared background,
+  keeping names and answer choices as separate cards.
 - **Per-game profiles.** Each profile has its own region, language pair, game
   notes, translation style, and overlay placement.
 - **Dialogue-aware filtering.** Duplicate OCR boxes, transient lines, HUD noise,
