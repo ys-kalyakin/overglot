@@ -14,6 +14,17 @@ Bergamot и рисует панель поверх игры, не перехва
 английский) · **Релизы:** <https://github.com/ys-kalyakin/overglot/releases> ·
 **Проблемы:** <https://github.com/ys-kalyakin/overglot/issues>
 
+## Пример
+
+| Оригинал | Overglot |
+| --- | --- |
+| ![Оригинальный скриншот Persona 3 Reload](https://ys-kalyakin.github.io/overglot/assets/persona-3-reload-night.jpg) | ![Persona 3 Reload с переводом поверх текста](https://ys-kalyakin.github.io/overglot/assets/persona-3-reload-night-translated.jpg) |
+
+Японский → русский, режим «Поверх текста». [Больше примеров](https://ys-kalyakin.github.io/overglot/#examples).
+
+*Скриншот Persona 3 Reload © Atlus/SEGA. Overglot не связан с Atlus/SEGA и не
+одобрен ею; скриншот будет удалён по требованию правообладателя.*
+
 ## Возможности
 
 - **Локальный OCR.** PP-OCRv6 small распознаёт японский и английский на

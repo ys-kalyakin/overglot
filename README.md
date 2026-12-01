@@ -13,6 +13,17 @@ Bergamot, and draws a click-through panel above the game.
 Russian) · **Releases:** <https://github.com/ys-kalyakin/overglot/releases> ·
 **Issues:** <https://github.com/ys-kalyakin/overglot/issues>
 
+## Example
+
+| Original | Overglot |
+| --- | --- |
+| ![Persona 3 Reload original screenshot](https://ys-kalyakin.github.io/overglot/assets/persona-3-reload-night.jpg) | ![Persona 3 Reload with an in-place Russian translation](https://ys-kalyakin.github.io/overglot/assets/persona-3-reload-night-translated.jpg) |
+
+Japanese → Russian, in-place overlay rendered by Overglot. [More examples](https://ys-kalyakin.github.io/overglot/#examples).
+
+*Persona 3 Reload screenshot © Atlus/SEGA. Overglot is not affiliated with or
+endorsed by Atlus/SEGA; the screenshot will be removed on request.*
+
 ## Features
 
 - **Local OCR.** PP-OCRv6 small recognizes Japanese and English on the CPU.
