@@ -1,4 +1,4 @@
-//! Real DeepSeek benchmark used to fill docs/spikes/deepseek.md.
+//! Real DeepSeek benchmark for translation quality and latency.
 //!
 //! Run with:
 //! DEEPSEEK_API_KEY="$(cat key-file)" cargo test -p overglot-translation \

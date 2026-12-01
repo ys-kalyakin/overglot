@@ -1,9 +1,0 @@
-[package]
-name = "portal-capture-spike"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-ashpd = { version = "0.14.3", features = ["screencast"] }
-tokio = { version = "1", features = ["full"] }
-libc = "0.2"

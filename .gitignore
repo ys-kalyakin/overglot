@@ -1,8 +1,18 @@
-/target
-/spikes/**/target
+# Local agent tooling and scratch experiments
+/.opencode/
+/.agents/
+/.zcode/
+/spikes/
+/docs/spikes/
+
+# Build artifacts
+/target/
+/dist/
 **/*.log
 .idea/
 .vscode/
+.DS_Store
+
 # Downloaded upstream dictionary archive; fetch with scripts/fetch-lexicon.sh.
 /crates/overglot-ocr/data/hunspell-en_US.zip
 

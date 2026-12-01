@@ -1,9 +1,0 @@
-[package]
-name = "layer-shell-overlay"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-smithay-client-toolkit = "0.21.1"
-wayland-client = "0.31"
-calloop = "0.14"
