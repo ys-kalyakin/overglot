@@ -40,7 +40,67 @@ app. Synthetic baseline at 4 fps, 12 seconds wall clock:
 The app keeps one RGBA copy per frame in a latest-value slot, about 14 MB at
 1440p. A static screen still flows through `videorate`, so idle capture has a
 small constant cost rather than zero. The live portal session adds compositor
-capture and PipeWire decode; a live idle measurement is still pending.
+capture and PipeWire decode; the measured live baseline is below.
+
+## Live runtime baseline
+
+Measured on the reference machine with the profiling build, portal capture at
+4 fps, PP-OCRv6 with 2 threads, and the `default` profile with static-content
+idle enabled. Each scenario ran for 30 seconds after a 10-second warmup and was
+sampled with `scripts/perf-snapshot.sh`:
+
+| Scenario | App CPU, before → after | Capture CPU, before → after | Total CPU, before → after | Context switches/s, before → after | App RSS, before → after |
+|---|---:|---:|---:|---:|---:|
+| Paused | 2.00 → 2.00% | 2.59 → 2.53% | 4.59 → 4.52% | 50.3 → 4.1 | 245 → 251 MB |
+| Static capture | 2.03 → 2.00% | 2.63 → 2.59% | 4.66 → 4.59% | 50.2 → 4.0 | 245 → 251 MB |
+| Active dialogue | 12.97 → 13.51% | 2.56 → 2.56% | 15.53 → 16.07% | 52.2 → 13.0 | 462 → 401 MB |
+| Settings open | 2.06 → 2.06% | 2.63 → 2.49% | 4.96 → 4.86% | 50.5 → 4.1 | 385 → 338 MB |
+
+The active dialogue row used a fullscreen 900 ms line-change loop and local
+Ollama `translategemma:4b`, so it measures OCR and local inference rather than a
+cloud provider. Both builds used a fresh translation cache so provider work was
+not hidden by cache hits. Active CPU is inside the observed run-to-run range: a
+60 s pair measured 12.50% before and 12.94% after. The settings row also includes
+the settings client child (0.27 → 0.30% CPU, 12 threads, 98 → 99 MB, 18.6 →
+18.0 context switches/s).
+
+The fixed 20 ms runtime loop woke at 50 Hz even when the idle sampler was at
+4000 ms. After the deadline-driven poll, idle context switches fell to about
+4/s and active ones to 13/s. Thread counts stayed at 44 for paused and static
+capture, 45 for active dialogue, and 45 plus the settings client's 12. The app
+and capture CPU stayed flat, the OCR log still showed 28 runs in 30 s with a
+1500 ms sample interval, and the capture child still ran at 4 fps.
+
+The provisional target for static capture is at most 1% of one core for the app
+and 3% for the app plus the capture child. It is still not met: zero-filling the
+capture buffer dominates the remaining static cost (see the static profile
+above). The change is accepted because it more than halves the idle
+context-switch rate without a CPU or sampling regression.
+
+### DeepSeek provider follow-up
+
+A follow-up run replaced local Ollama with the DeepSeek preset (`deepseek-flash`,
+streaming, 5 s timeout) and kept the same 900 ms line-change loop. With an
+isolated translation cache, 33 OCR runs and 10 provider requests over 30 s gave
+12.41% app CPU, 2.46% capture CPU, 14.87% total CPU and 11.8 context switches/s.
+Provider TTFT averaged 492 ms and total request time 668 ms; the client itself
+was not a CPU hotspot.
+
+Two scheduling fixes came out of this run:
+
+- When OCR keeps seeing different text, the sampler now stays at
+  `idle_sample_ms` (1500 ms) instead of dropping to `deep_sample_ms` (4000 ms).
+  That caps added subtitle delay at about 1.5 s instead of 4 s. It costs OCR CPU
+  while dialogue keeps changing, and does not affect static screens.
+- While only waiting for a provider reply, the runtime polls at 50 ms instead of
+  20 ms. Streaming replies still wake the loop; context switches fell from
+  16.2/s to 11.8/s in the 1500 ms scenario.
+
+The static frame copy was removed by storing the capture `Vec<u8>` directly in
+an `Arc` instead of copying it into an `Arc<[u8]>`. Static app CPU fell from
+2.03% to 1.66% and total CPU from 4.66% to 4.22%. Avoiding the remaining
+zero-fill would need a pooled buffer or an unsafe read path and is not part of
+this change.
 
 ## OCR
 
@@ -151,8 +211,22 @@ RUST_LOG=info cargo run --release -p overglot-app
 # Overlay render benchmark.
 cargo run --release -p overglot-overlay --example overlay-bench
 cargo run --release -p overglot-overlay --example overlay-bench -- --full
+
+# Profiling build with line tables and a sampler that separates the capture child.
+cargo build --profile profiling -p overglot-app --bin overglot
+./scripts/perf-snapshot.sh --name overglot --duration 30
+
+# CPU counters and sampled stacks for the running app (install `perf` first).
+perf stat -p <pid> -- sleep 30
+perf record -F 99 -g -p <pid> -- sleep 30
+perf report
 ```
 
+`perf-snapshot.sh` samples `/proc` once a second and prints app, `gst-launch-1.0`
+capture-child, and aggregate CPU, RSS, threads, and context switches. Use `--pid`
+when several processes share the name. The profiling profile inherits release
+optimizations and keeps line tables, so `perf report` resolves Overglot functions.
+If call graphs are unavailable (`perf_event_paranoid` is 2 or higher), record
+without stacks: `perf record -e task-clock:u -F 99 -p <pid> -- sleep 30`.
+
 Inspect capture CPU with `pidstat -p <gst-launch-pid> 1` or `top -H -p <pid>`.
-Live portal idle/active numbers still need to be recorded on a stable monitor
-link.

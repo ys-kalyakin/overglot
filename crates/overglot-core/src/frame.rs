@@ -10,7 +10,7 @@ pub struct Frame {
     captured_at: Instant,
     width: u32,
     height: u32,
-    rgba: Arc<[u8]>,
+    rgba: Arc<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -29,7 +29,7 @@ impl Frame {
         seq: u64,
         width: u32,
         height: u32,
-        rgba: impl Into<Arc<[u8]>>,
+        rgba: impl Into<Arc<Vec<u8>>>,
     ) -> Result<Self, FrameError> {
         if width == 0 || height == 0 {
             return Err(FrameError::EmptyDimensions);

@@ -137,7 +137,7 @@ Pausing SHALL stop frame sampling, OCR, and translation requests, hide the overl
 - **THEN** sampling restarts and the next new subtitle is translated normally
 
 ### Requirement: Recovery and diagnostics
-The pipeline SHALL survive OCR, translation, or overlay errors without exiting, SHALL report the failing stage, and SHALL continue processing later frames. It SHALL expose diagnostics including frame timing, OCR duration, translation duration, time to first streamed token, stream completion duration, partial update count, stream failure count, skip reasons, recognized, translated, and displayed line counts, pending display queue depth, and display drops. It SHALL additionally expose idle-lock enter and exit events, the accumulated time spent in the idle lock, sampling interval transitions, and fast-detection bursts.
+The pipeline SHALL survive OCR, translation, or overlay errors without exiting, SHALL report the failing stage, and SHALL continue processing later frames. It SHALL expose diagnostics including frame timing, OCR duration, translation duration, time to first streamed token, stream completion duration, partial update count, stream failure count, skip reasons, recognized, translated, and displayed line counts, pending display queue depth, and display drops. It SHALL additionally expose idle-lock enter and exit events, the accumulated time spent in the idle lock, sampling interval transitions, and fast-detection bursts. It SHALL accumulate total time and run counts for OCR, translation, and overlay rendering, and count forwarded frames and frames skipped as unchanged, OCR-busy, or idle-locked, so per-stage averages and frame attribution are available in a release build.
 
 #### Scenario: OCR failure
 - **WHEN** a recognition run fails
@@ -166,6 +166,14 @@ The pipeline SHALL survive OCR, translation, or overlay errors without exiting, 
 #### Scenario: Cadence diagnostics
 - **WHEN** the sampling interval changes ladder level or a fast-detection burst runs
 - **THEN** diagnostics record the interval transition or the burst
+
+#### Scenario: Cumulative stage totals
+- **WHEN** OCR, translation, or overlay work completes several times
+- **THEN** diagnostics report the accumulated time and count for that stage
+
+#### Scenario: Frame skip attribution
+- **WHEN** frames are forwarded, skipped as unchanged, skipped while OCR is busy, or skipped while idle-locked
+- **THEN** diagnostics report each count separately
 
 ### Requirement: Dialogue advance mode
 The system SHALL use an explicitly configured advance mode for every game session, `manual` or `auto`, and SHALL NOT infer or change the mode automatically. Manual mode SHALL NOT auto-scroll the dialogue history or force a minimum display time. Auto mode SHALL advance the history with the recognized source lines, enforce a minimum visible time per translation, and queue lines when translation is slower than recognition.

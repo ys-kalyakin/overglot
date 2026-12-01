@@ -541,9 +541,11 @@ pub struct Diagnostics {
     pub frames_seen: u64,
     pub frames_skipped_unchanged: u64,
     pub frames_skipped_paused: u64,
+    pub frames_skipped_ocr_busy: u64,
     pub ocr_runs: u64,
     pub ocr_errors: u64,
     pub last_ocr_ms: Option<u64>,
+    pub ocr_total_ms: u64,
     pub translation_requests: u64,
     pub translation_errors: u64,
     /// Lines dropped because the provider returned only previous-line context.
@@ -559,7 +561,10 @@ pub struct Diagnostics {
     /// The most recent failure reason per engine.
     pub last_engine_failure: HashMap<EngineKind, String>,
     pub last_translation_ms: Option<u64>,
+    pub translation_total_ms: u64,
     pub translation_ttft_ms: Option<u64>,
+    pub translation_ttft_total_ms: u64,
+    pub translation_ttft_samples: u64,
     pub translation_partial_updates: u64,
     pub translation_stream_failures: u64,
     pub cache_hits: u64,
@@ -605,6 +610,7 @@ pub struct Diagnostics {
     pub requests_cancelled: u64,
     pub overlay_renders: u64,
     pub overlay_last_render_ms: Option<u64>,
+    pub overlay_total_ms: u64,
     pub overlay_superseded_updates: u64,
     pub frames_skipped_idle: u64,
     pub idle_lock_enters: u64,
@@ -613,6 +619,26 @@ pub struct Diagnostics {
     pub idle_lock_active: bool,
     pub cadence_transitions: u64,
     pub fast_bursts: u64,
+}
+
+impl Diagnostics {
+    pub fn average_ocr_ms(&self) -> Option<u64> {
+        self.ocr_total_ms.checked_div(self.ocr_runs)
+    }
+
+    pub fn average_translation_ms(&self) -> Option<u64> {
+        self.translation_total_ms
+            .checked_div(self.translation_requests)
+    }
+
+    pub fn average_translation_ttft_ms(&self) -> Option<u64> {
+        self.translation_ttft_total_ms
+            .checked_div(self.translation_ttft_samples)
+    }
+
+    pub fn average_overlay_ms(&self) -> Option<u64> {
+        self.overlay_total_ms.checked_div(self.overlay_renders)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -872,6 +898,43 @@ impl Pipeline {
         self.idle.sampling_interval_ms()
     }
 
+    /// True while the pipeline has work that can make progress on a short poll.
+    /// Work the runtime can advance without waiting on a translation reply.
+    pub fn needs_local_poll(&self) -> bool {
+        if !self.started || self.paused || self.state == PipelineState::Idle {
+            return false;
+        }
+        self.ocr_in_flight
+            || self.queued_frame.is_some()
+            || !self.display_queue.is_empty()
+            || !self.in_place_queue.is_empty()
+    }
+
+    pub fn needs_active_poll(&self) -> bool {
+        if !self.started || self.paused || self.state == PipelineState::Idle {
+            return false;
+        }
+        self.needs_local_poll()
+            || !self.translation_queue.is_empty()
+            || !self.pending_requests.is_empty()
+    }
+
+    /// The nearest pipeline timer deadline in `PipelineEvent` milliseconds.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        [
+            self.lines
+                .iter()
+                .filter_map(|line| line.settle_deadline)
+                .min(),
+            self.linger_deadline,
+            self.in_place_hide_deadline,
+            self.in_place_show_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     pub fn start(&mut self) -> Vec<PipelineAction> {
         if self.started {
             return Vec::new();
@@ -939,6 +1002,8 @@ impl Pipeline {
                 if let Some(render_ms) = render_ms {
                     self.diagnostics.overlay_renders += 1;
                     self.diagnostics.overlay_last_render_ms = Some(render_ms);
+                    self.diagnostics.overlay_total_ms =
+                        self.diagnostics.overlay_total_ms.saturating_add(render_ms);
                 }
                 self.diagnostics.overlay_superseded_updates = self
                     .diagnostics
@@ -991,6 +1056,7 @@ impl Pipeline {
         }
         if self.ocr_in_flight {
             self.queued_frame = Some(frame);
+            self.diagnostics.frames_skipped_ocr_busy += 1;
             self.diagnostics.last_skip_reason = Some("ocr-busy");
             return;
         }
@@ -1036,6 +1102,7 @@ impl Pipeline {
             .filter(|(frame_generation, _)| *frame_generation == generation)
             .map(|(_, frame)| frame);
         self.diagnostics.last_ocr_ms = Some(duration_ms);
+        self.diagnostics.ocr_total_ms = self.diagnostics.ocr_total_ms.saturating_add(duration_ms);
 
         match outcome {
             Err(error) => {
@@ -1553,6 +1620,10 @@ impl Pipeline {
             return;
         };
         self.diagnostics.last_translation_ms = Some(duration_ms);
+        self.diagnostics.translation_total_ms = self
+            .diagnostics
+            .translation_total_ms
+            .saturating_add(duration_ms);
         match result {
             Ok(text) => {
                 let text = decode_html_entities(&text);
@@ -2327,17 +2398,19 @@ impl Pipeline {
         if revision != tag.revision || state != LineState::Pending {
             return;
         }
-        let visible = {
+        let (first_delta, visible) = {
             let Some(pending) = self.pending_requests.get_mut(&(tag.seq, tag.revision)) else {
                 return;
             };
+            let first_delta = pending.raw_partial.is_empty();
             pending.raw_partial.push_str(&text);
-            strip_leading_context_echo(
+            let visible = strip_leading_context_echo(
                 &pending.raw_partial,
                 &pending.source_text,
                 &pending.context_pairs,
                 true,
-            )
+            );
+            (first_delta, visible)
         };
         let filtered = if visible.is_empty() {
             None
@@ -2350,6 +2423,13 @@ impl Pipeline {
         self.diagnostics.translation_partial_updates += 1;
         if self.diagnostics.translation_ttft_ms.is_none() {
             self.diagnostics.translation_ttft_ms = Some(elapsed_ms);
+        }
+        if first_delta {
+            self.diagnostics.translation_ttft_samples += 1;
+            self.diagnostics.translation_ttft_total_ms = self
+                .diagnostics
+                .translation_ttft_total_ms
+                .saturating_add(elapsed_ms);
         }
         if self.diagnostics.translation_partial_updates == 1
             || now_ms.saturating_sub(self.last_partial_refresh_ms) >= 50
@@ -2388,6 +2468,10 @@ impl Pipeline {
             return;
         }
         self.diagnostics.last_translation_ms = Some(duration_ms);
+        self.diagnostics.translation_total_ms = self
+            .diagnostics
+            .translation_total_ms
+            .saturating_add(duration_ms);
 
         match result {
             Ok(text) => {
@@ -3005,6 +3089,203 @@ mod tests {
             PipelineAction::Translate { request, .. } => Some(request.source_text()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn stage_totals_accumulate_and_average() {
+        let mut pipeline = started();
+        let mut actions = Vec::new();
+        for (seed, duration_ms) in [(1, 30), (2, 40)] {
+            let frame = Frame::new(1, 1, 2, 2, vec![seed; 16]).expect("frame");
+            pipeline.dispatch_ocr(0, frame, &mut actions);
+            let generation = pipeline.ocr_generation;
+            pipeline.on_ocr_result(
+                0,
+                generation,
+                Ok(OcrOutcome::NoText),
+                duration_ms,
+                &mut actions,
+            );
+        }
+
+        assert_eq!(pipeline.diagnostics.ocr_runs, 2);
+        assert_eq!(pipeline.diagnostics.ocr_total_ms, 70);
+        assert_eq!(pipeline.diagnostics.average_ocr_ms(), Some(35));
+
+        let _ = pipeline.handle(PipelineEvent::OverlayStats {
+            render_ms: Some(4),
+            superseded: 0,
+        });
+        let _ = pipeline.handle(PipelineEvent::OverlayStats {
+            render_ms: Some(6),
+            superseded: 0,
+        });
+        assert_eq!(pipeline.diagnostics.overlay_renders, 2);
+        assert_eq!(pipeline.diagnostics.overlay_total_ms, 10);
+        assert_eq!(pipeline.diagnostics.average_overlay_ms(), Some(5));
+
+        pipeline.diagnostics.overlay_total_ms = u64::MAX - 5;
+        let _ = pipeline.handle(PipelineEvent::OverlayStats {
+            render_ms: Some(10),
+            superseded: 0,
+        });
+        assert_eq!(pipeline.diagnostics.overlay_total_ms, u64::MAX);
+    }
+
+    #[test]
+    fn translation_totals_count_ttft_once_per_request() {
+        let mut pipeline = started();
+        let mut actions = Vec::new();
+        let _ = handle_english(&mut pipeline, "Hello there", 0);
+        let (seq, revision) = pipeline
+            .pending_requests
+            .keys()
+            .next()
+            .copied()
+            .expect("a pending translation");
+        let tag = TranslationTag {
+            generation: pipeline.generation,
+            seq,
+            revision,
+        };
+
+        pipeline.on_translation_delta(0, tag, "Пр".to_owned(), 55, &mut actions);
+        pipeline.on_translation_delta(0, tag, "ивет".to_owned(), 70, &mut actions);
+        assert_eq!(pipeline.diagnostics.translation_ttft_total_ms, 55);
+        assert_eq!(pipeline.diagnostics.translation_ttft_samples, 1);
+        assert_eq!(pipeline.diagnostics.average_translation_ttft_ms(), Some(55));
+
+        pipeline.on_translation_result(
+            0,
+            tag,
+            Ok("Привет".to_owned()),
+            120,
+            EngineOutcome::default(),
+            &mut actions,
+        );
+        assert_eq!(pipeline.diagnostics.translation_total_ms, 120);
+        assert_eq!(pipeline.diagnostics.average_translation_ms(), Some(120));
+    }
+
+    #[test]
+    fn empty_diagnostics_have_no_stage_averages() {
+        let diagnostics = Diagnostics::default();
+        assert_eq!(diagnostics.average_ocr_ms(), None);
+        assert_eq!(diagnostics.average_translation_ms(), None);
+        assert_eq!(diagnostics.average_translation_ttft_ms(), None);
+        assert_eq!(diagnostics.average_overlay_ms(), None);
+    }
+
+    #[test]
+    fn active_poll_follows_pending_work() {
+        let mut pipeline = started();
+        assert!(!pipeline.needs_active_poll());
+
+        pipeline.ocr_in_flight = true;
+        assert!(pipeline.needs_active_poll());
+        pipeline.ocr_in_flight = false;
+
+        pipeline.display_queue.push_back(1);
+        assert!(pipeline.needs_active_poll());
+        pipeline.display_queue.clear();
+
+        pipeline.paused = true;
+        pipeline.ocr_in_flight = true;
+        assert!(!pipeline.needs_active_poll());
+    }
+
+    #[test]
+    fn network_wait_is_not_local_work() {
+        let mut pipeline = started();
+        handle_english(&mut pipeline, "Hello there friend", 0);
+        assert!(pipeline.needs_active_poll());
+        assert!(!pipeline.needs_local_poll());
+    }
+
+    #[test]
+    fn next_deadline_is_the_earliest_settle_time() {
+        let mut pipeline = Pipeline::new(PipelineConfig {
+            settle_ms: 100,
+            ..config()
+        });
+        pipeline.start();
+        let mut actions = Vec::new();
+        pipeline.handle_text(
+            1000,
+            "Hello there".to_owned(),
+            0.9,
+            Language::En,
+            &mut actions,
+        );
+        assert_eq!(pipeline.next_deadline_ms(), Some(1100));
+
+        pipeline.on_tick(1100, &mut actions);
+        assert_eq!(pipeline.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn idle_pipeline_has_no_active_poll_or_deadline() {
+        let mut pipeline = Pipeline::new(config());
+        assert!(!pipeline.needs_active_poll());
+        assert_eq!(pipeline.next_deadline_ms(), None);
+        pipeline.start();
+        assert!(!pipeline.needs_active_poll());
+        assert_eq!(pipeline.next_deadline_ms(), None);
+    }
+
+    fn frame_with_patch(left: usize, top: usize) -> Frame {
+        let mut bytes = vec![0; 20 * 20 * 4];
+        for index in (3..bytes.len()).step_by(4) {
+            bytes[index] = 255;
+        }
+        for y in top..top + 2 {
+            for x in left..left + 2 {
+                let index = (y * 20 + x) * 4;
+                bytes[index..index + 3].fill(255);
+            }
+        }
+        Frame::new(1, 1, 20, 20, bytes).expect("frame")
+    }
+
+    #[test]
+    fn frame_diagnostics_attribute_each_skip_reason() {
+        let mut pipeline = started();
+        let mut actions = Vec::new();
+        let black = Frame::new(1, 1, 20, 20, {
+            let mut bytes = vec![0; 20 * 20 * 4];
+            for index in (3..bytes.len()).step_by(4) {
+                bytes[index] = 255;
+            }
+            bytes
+        })
+        .expect("frame");
+        let changed = frame_with_patch(0, 0);
+
+        pipeline.on_frame(0, black, &mut actions);
+        pipeline.on_frame(1, changed.clone(), &mut actions);
+        pipeline.on_frame(2, changed.clone(), &mut actions);
+
+        pipeline.paused = true;
+        pipeline.on_frame(3, frame_with_patch(4, 0), &mut actions);
+        pipeline.paused = false;
+
+        pipeline.config.idle = IdleParams {
+            enabled: true,
+            ..IdleParams::default()
+        };
+        pipeline.idle = IdleController::new(pipeline.config.idle.clone());
+        for _ in 0..pipeline.config.idle.passes {
+            pipeline.idle.note_ocr_text(4, Some("same text"));
+        }
+        assert!(pipeline.idle.is_locked());
+        pipeline.on_frame(4, frame_with_patch(2, 0), &mut actions);
+
+        assert_eq!(pipeline.diagnostics.frames_seen, 5);
+        assert_eq!(pipeline.diagnostics.ocr_runs, 1);
+        assert_eq!(pipeline.diagnostics.frames_skipped_unchanged, 1);
+        assert_eq!(pipeline.diagnostics.frames_skipped_ocr_busy, 1);
+        assert_eq!(pipeline.diagnostics.frames_skipped_paused, 1);
+        assert_eq!(pipeline.diagnostics.frames_skipped_idle, 1);
     }
 
     #[test]

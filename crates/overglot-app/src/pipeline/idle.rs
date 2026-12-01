@@ -205,6 +205,11 @@ impl IdleController {
             .last_ocr_text
             .as_deref()
             .is_some_and(|previous| text_similarity(previous, text) >= self.params.text_similarity);
+        if !similar && self.quiet_samples >= DEEP_AFTER_SAMPLES {
+            // New text is dialogue, not a static screen: do not stretch the
+            // cadence past the idle interval while lines keep changing.
+            self.quiet_samples = IDLE_AFTER_SAMPLES;
+        }
         self.similar_passes = if similar { self.similar_passes + 1 } else { 1 };
         self.last_ocr_text = Some(text.to_owned());
         if self.locked || self.similar_passes < self.params.passes {
@@ -314,6 +319,18 @@ mod tests {
         idle.note_ocr_text(400, Some("Совсем другой текст здесь"));
         idle.note_ocr_text(500, Some("Совсем другой текст здесь"));
         assert!(idle.is_locked());
+    }
+
+    #[test]
+    fn changing_text_does_not_stay_in_deep_idle() {
+        let mut idle = controller();
+        for sample in 0..DEEP_AFTER_SAMPLES {
+            idle.observe_frame(u64::from(sample) * 100, 0.001);
+        }
+        assert_eq!(idle.sampling_interval_ms(), params().deep_sample_ms);
+        idle.note_ocr_text(2000, Some("Первая строка длинная"));
+        idle.note_ocr_text(2100, Some("Совсем другой текст здесь"));
+        assert_eq!(idle.sampling_interval_ms(), params().idle_sample_ms);
     }
 
     #[test]

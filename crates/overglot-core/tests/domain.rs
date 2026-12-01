@@ -214,6 +214,14 @@ fn frame_validates_buffer_length_and_dimensions() {
 }
 
 #[test]
+fn frame_shares_buffer_without_copying() {
+    let buffer = Arc::new(vec![0u8; 2 * 2 * 4]);
+    let frame = Frame::new(1, 1, 2, 2, buffer.clone()).unwrap();
+    assert_eq!(Arc::strong_count(&buffer), 2);
+    assert!(std::ptr::eq(frame.rgba().as_ptr(), buffer.as_ptr()));
+}
+
+#[test]
 fn rgba_parses_hex_with_and_without_alpha() {
     assert_eq!(
         Rgba::from_hex("#FFFFFFFF").unwrap(),

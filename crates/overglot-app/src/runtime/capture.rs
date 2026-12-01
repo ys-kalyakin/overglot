@@ -25,8 +25,8 @@ use overglot_overlay::{
 use overglot_settings::CaptureReply;
 use tracing::{info, warn};
 
-use super::Runtime;
 use super::commands::RuntimeCommand;
+use super::{ACTIVE_POLL_MS, Runtime};
 use crate::history::ActiveHistoryReader;
 use crate::kwin::{CaptureExclusionState, KwinCaptureExclusion};
 use crate::overlay_positioner::{
@@ -622,6 +622,10 @@ impl Runtime {
                         .unwrap_or_else(|| "capture stream ended".into()),
                 );
             }
+        }
+        if forwarding && sampling_due && latest.is_none() {
+            // Retry soon: the frame may arrive just after the sampling deadline.
+            self.next_sample_due_ms = now.saturating_add(ACTIVE_POLL_MS);
         }
         if let Some(frame) = latest {
             self.capture_last_frame_at = Some(Instant::now());

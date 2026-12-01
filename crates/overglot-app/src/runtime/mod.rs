@@ -45,6 +45,10 @@ mod services;
 #[cfg(test)]
 mod test_support;
 
+const ACTIVE_POLL_MS: u64 = 20;
+const TRANSLATION_POLL_MS: u64 = 50;
+const IDLE_POLL_MS: u64 = 250;
+
 #[cfg(test)]
 type HistoryStarter =
     Box<dyn Fn(HistoryRequest) -> Result<Box<dyn crate::history::ActiveHistoryReader>, String>>;
@@ -279,7 +283,7 @@ impl Runtime {
         info!("overglot runtime started");
 
         while !self.quit {
-            match self.command_rx.recv_timeout(Duration::from_millis(20)) {
+            match self.command_rx.recv_timeout(self.poll_delay()) {
                 Ok(command) => self.handle_command(command),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -302,6 +306,48 @@ impl Runtime {
 
     fn now_ms(&self) -> u64 {
         self.started_at.elapsed().as_millis() as u64
+    }
+
+    /// Poll fast while work is pending, otherwise wake for the next sample or
+    /// pipeline timer. The command channel still wakes the loop immediately.
+    fn poll_delay(&self) -> Duration {
+        if self.paused.load(Ordering::SeqCst) || !self.pipeline_active {
+            return Duration::from_millis(IDLE_POLL_MS);
+        }
+        if self
+            .pipeline
+            .as_ref()
+            .is_some_and(Pipeline::needs_local_poll)
+        {
+            return Duration::from_millis(ACTIVE_POLL_MS);
+        }
+        // A streaming reply wakes the loop often enough; polling it at the
+        // local-work cadence only burns wakeups while the provider thinks.
+        if self
+            .pipeline
+            .as_ref()
+            .is_some_and(Pipeline::needs_active_poll)
+            || self
+                .translation
+                .as_ref()
+                .is_some_and(|service| service.in_flight() > 0 || service.queued() > 0)
+        {
+            return Duration::from_millis(TRANSLATION_POLL_MS);
+        }
+
+        let now = self.now_ms();
+        let mut delay = self
+            .next_sample_due_ms
+            .saturating_sub(now)
+            .clamp(ACTIVE_POLL_MS, IDLE_POLL_MS);
+        if let Some(deadline) = self.pipeline.as_ref().and_then(Pipeline::next_deadline_ms) {
+            delay = delay.min(
+                deadline
+                    .saturating_sub(now)
+                    .clamp(ACTIVE_POLL_MS, IDLE_POLL_MS),
+            );
+        }
+        Duration::from_millis(delay)
     }
 
     fn handle_pipeline(&mut self, event: PipelineEvent) {
@@ -850,6 +896,23 @@ impl Runtime {
                 idle_ms = diagnostics.idle_time_ms,
                 cadence_transitions = diagnostics.cadence_transitions,
                 fast_bursts = diagnostics.fast_bursts,
+                frames_seen = diagnostics.frames_seen,
+                frames_unchanged = diagnostics.frames_skipped_unchanged,
+                frames_paused = diagnostics.frames_skipped_paused,
+                frames_ocr_busy = diagnostics.frames_skipped_ocr_busy,
+                frames_idle = diagnostics.frames_skipped_idle,
+                ocr_total_ms = diagnostics.ocr_total_ms,
+                ocr_runs = diagnostics.ocr_runs,
+                ocr_avg_ms = diagnostics.average_ocr_ms(),
+                translation_total_ms = diagnostics.translation_total_ms,
+                translation_requests = diagnostics.translation_requests,
+                translation_avg_ms = diagnostics.average_translation_ms(),
+                translation_ttft_total_ms = diagnostics.translation_ttft_total_ms,
+                translation_ttft_samples = diagnostics.translation_ttft_samples,
+                translation_ttft_avg_ms = diagnostics.average_translation_ttft_ms(),
+                overlay_total_ms = diagnostics.overlay_total_ms,
+                overlay_renders = diagnostics.overlay_renders,
+                overlay_avg_ms = diagnostics.average_overlay_ms(),
                 sample_interval_ms = pipeline.sampling_interval_ms(),
                 "pipeline diagnostics"
             );
@@ -971,7 +1034,8 @@ mod tests {
         CaptureReply, ControlCommand, ControlReply, DEFAULT_PROFILE_SLUG, SettingsController,
     };
 
-    use crate::runtime::test_support::{set_capture, test_runtime};
+    use crate::pipeline::state::{Pipeline, PipelineConfig, PipelineEvent};
+    use crate::runtime::test_support::{frame, set_capture, test_runtime};
     use crate::tray::TrayStatus;
 
     #[test]
@@ -1538,5 +1602,49 @@ mod tests {
             runtime.translation.is_none(),
             "a style change is part of the prompt and must reload the translation client"
         );
+    }
+
+    #[test]
+    fn poll_delay_uses_work_sample_and_deadline() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.pipeline = Some(Pipeline::new(PipelineConfig::default()));
+        runtime.pipeline_active = true;
+        runtime.next_sample_due_ms = runtime.now_ms().saturating_add(1_000);
+        assert_eq!(runtime.poll_delay(), std::time::Duration::from_millis(250));
+
+        runtime
+            .paused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(runtime.poll_delay(), std::time::Duration::from_millis(250));
+        runtime
+            .paused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        runtime.next_sample_due_ms = runtime.now_ms();
+        assert_eq!(runtime.poll_delay(), std::time::Duration::from_millis(20));
+
+        let mut pipeline = Pipeline::new(PipelineConfig::default());
+        let _ = pipeline.start();
+        let _ = pipeline.handle(PipelineEvent::Frame {
+            now_ms: 0,
+            frame: frame(1),
+        });
+        assert!(pipeline.needs_active_poll());
+        runtime.pipeline = Some(pipeline);
+        runtime.next_sample_due_ms = runtime.now_ms().saturating_add(1_000);
+        assert_eq!(runtime.poll_delay(), std::time::Duration::from_millis(20));
+
+        runtime.pipeline = Some(Pipeline::new(PipelineConfig::default()));
+        let context = overglot_core::TranslationContext::new(Vec::new(), "", "ru").unwrap();
+        let request = overglot_core::TranslationRequest::new("hello", context, 0).unwrap();
+        runtime.translation.as_mut().unwrap().start(
+            request,
+            crate::pipeline::state::TranslationTag {
+                generation: 0,
+                seq: 0,
+                revision: 0,
+            },
+        );
+        assert_eq!(runtime.poll_delay(), std::time::Duration::from_millis(50));
     }
 }

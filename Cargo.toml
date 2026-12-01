@@ -19,6 +19,11 @@ incremental = true
 [profile.dev.package."*"]
 debug = false
 
+# Release optimizations with line tables for readable `perf report` output.
+[profile.profiling]
+inherits = "release"
+debug = 1
+
 [workspace.dependencies]
 overglot-core = { path = "crates/overglot-core" }
 overglot-capture = { path = "crates/overglot-capture" }
