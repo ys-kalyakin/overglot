@@ -22,7 +22,6 @@
       --shadow: 0 24px 80px rgba(0, 0, 0, .45);
       --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
       --sans: system-ui, -apple-system, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
-      --jp: "Noto Sans CJK JP", "Noto Sans JP", "Hiragino Sans", "Yu Gothic", var(--sans);
     }
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
@@ -150,58 +149,9 @@
         linear-gradient(180deg, #1a2738 0%, #101926 46%, #080d15 100%);
       box-shadow: var(--shadow), inset 0 0 90px rgba(0, 0, 0, .45);
     }
-    .screen::after {
-      content: ""; position: absolute; inset: 0; pointer-events: none;
-      background: linear-gradient(180deg, transparent 55%, rgba(0, 0, 0, .35) 100%);
-    }
     .screen .game-shot {
       position: absolute; inset: 0; width: 100%; height: 100%;
       object-fit: cover; object-position: center;
-    }
-    .pill {
-      position: absolute; z-index: 4; top: 7%; right: 7%;
-      padding: .3rem .55rem; border: 1px solid rgba(110, 199, 255, .35); border-radius: 999px;
-      background: rgba(5, 11, 19, .62); color: #bfe8ff;
-      font: 700 .65rem/1 var(--mono); letter-spacing: .08em;
-      backdrop-filter: blur(6px);
-    }
-    .p3-panel {
-      position: absolute; z-index: 3; left: 18%; right: 5%; bottom: 5.5%;
-      padding: .7rem .95rem .75rem 1.15rem;
-      border: 1px solid rgba(104, 188, 255, .75);
-      background: rgba(4, 9, 22, .91);
-      box-shadow: 0 0 0 1px rgba(0, 0, 0, .55), 0 14px 34px rgba(0, 0, 0, .5), inset 0 0 24px rgba(24, 96, 190, .18);
-      clip-path: polygon(0 0, 100% 0, 100% 82%, calc(100% - 14px) 100%, 0 100%);
-      text-shadow: 0 1px 2px #000;
-    }
-    .p3-panel::before {
-      content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 4px;
-      background: #5db9ff;
-    }
-    .p3-name {
-      display: block; margin-bottom: .2rem; color: #7fd0ff;
-      font: 700 .66rem/1 var(--mono); letter-spacing: .12em; text-transform: uppercase;
-    }
-    .p3-source {
-      margin: 0; color: #fff;
-      font: 600 clamp(.72rem, 1.35vw, 1rem)/1.35 var(--jp);
-    }
-    .p3-translation {
-      margin: .28rem 0 0; color: #cfe8ff;
-      font-size: clamp(.66rem, 1.2vw, .9rem); line-height: 1.35;
-    }
-    .gta-subtitle {
-      position: absolute; z-index: 3; left: 8%; right: 8%; bottom: 5%;
-      text-align: center;
-      text-shadow: 0 2px 3px #000, 0 0 10px rgba(0, 0, 0, .9);
-    }
-    .gta-source {
-      margin: 0 0 .25rem; color: rgba(255, 255, 255, .78);
-      font-size: clamp(.64rem, 1.15vw, .82rem); letter-spacing: .01em;
-    }
-    .gta-translation {
-      margin: 0; color: #fff; font-weight: 600;
-      font-size: clamp(.8rem, 1.7vw, 1.18rem); line-height: 1.3;
     }
     .shot-credit {
       margin: .7rem .2rem 0; color: #7f91a9; font-size: .72rem; text-align: right;
@@ -209,13 +159,17 @@
 
     .examples { border-top: 1px solid rgba(34, 48, 73, .6); }
     .example-note { margin: 1rem 0 0; color: #7f91a9; font-size: .78rem; }
-    .example-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1.4rem; }
+    .example-grid { display: grid; grid-template-columns: 1fr; gap: 1.4rem; }
     .example-card {
       padding: .8rem; border: 1px solid var(--border); border-radius: var(--radius);
       background: linear-gradient(180deg, rgba(17, 27, 43, .9), rgba(11, 18, 29, .9));
       box-shadow: 0 12px 34px rgba(0, 0, 0, .18);
     }
-    .example-card .screen { border-radius: 12px; box-shadow: inset 0 0 60px rgba(0, 0, 0, .4); }
+    .shot-pair { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
+    .shot { min-width: 0; margin: 0; }
+    .shot .screen { border-radius: 10px; box-shadow: inset 0 0 60px rgba(0, 0, 0, .4); }
+    .shot-label { display: block; margin: .5rem .2rem 0; color: #7f91a9; font: 700 .66rem/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; }
+    .shot-label.overglot { color: var(--accent); }
     .example-caption { display: flex; flex-wrap: wrap; gap: .45rem .8rem; align-items: baseline; padding: .85rem .35rem .2rem; }
     .example-caption strong { font-size: .92rem; }
     .example-caption span { color: var(--muted); font-size: .78rem; }
@@ -288,11 +242,7 @@
       .command code { white-space: normal; }
       .command .copy { align-self: flex-start; }
       .example-grid, .feature-grid, .stats { grid-template-columns: 1fr; }
-      .p3-panel { left: 6%; right: 4%; bottom: 4%; padding: .55rem .7rem .6rem .85rem; }
-      .p3-name { font-size: .58rem; }
-      .p3-source { font-size: .68rem; }
-      .p3-translation { font-size: .62rem; }
-      .gta-subtitle { left: 5%; right: 5%; bottom: 4%; }
+      .shot-pair { grid-template-columns: 1fr; }
       .shot-credit { text-align: left; }
       .stats { gap: .2rem; }
       .stat { display: flex; justify-content: space-between; align-items: baseline; text-align: left; padding: .45rem .6rem; border-bottom: 1px solid rgba(34, 48, 73, .5); }
@@ -359,61 +309,66 @@
       <div class="hero-visual">
         <div class="glow" aria-hidden="true"></div>
         <div class="screen">
-          <img class="game-shot" src="assets/persona-3-reload-dorm.jpg" alt="Persona 3 Reload screenshot with an Overglot translation panel" width="1280" height="720" fetchpriority="high">
-          <span class="pill">JA → RU</span>
-          <div class="p3-panel">
-            <span class="p3-name">Aigis · アイギス</span>
-            <p class="p3-source" lang="ja">初めまして、アイギスです。シャドウ討伐を目的に活動中です。</p>
-            <p class="p3-translation" lang="ru">Приятно познакомиться, я Эгида. Мы охотимся на Теней.</p>
-          </div>
+          <img class="game-shot" src="assets/persona-3-reload-dorm-translated.jpg" alt="Persona 3 Reload screenshot with Overglot's in-place Russian translation" width="1280" height="720" fetchpriority="high">
         </div>
-        <p class="shot-credit"><span class="en" lang="en">Persona 3 Reload screenshot © Atlus/SEGA · overlay by Overglot</span><span class="ru" lang="ru">Скриншот Persona 3 Reload © Atlus/SEGA · оверлей Overglot</span></p>
+        <p class="shot-credit"><span class="en" lang="en">Persona 3 Reload screenshot © Atlus/SEGA · overlay rendered by Overglot</span><span class="ru" lang="ru">Скриншот Persona 3 Reload © Atlus/SEGA · оверлей отрисован Overglot</span></p>
       </div>
     </section>
 
     <section class="examples" id="examples">
       <p class="eyebrow"><span class="en" lang="en">See it in action</span><span class="ru" lang="ru">Как это выглядит</span></p>
       <h2><span class="en" lang="en">Subtitles that stay out of the way.</span><span class="ru" lang="ru">Субтитры, которые не мешают играть.</span></h2>
-      <p class="section-lede en" lang="en">Real screenshots from games we play, with Overglot's overlay drawn on top. The panel is rendered by the app, not baked into the image.</p>
-      <p class="section-lede ru" lang="ru">Настоящие скриншоты из игр, поверх которых работает оверлей Overglot. Панель рисует приложение, а не игра.</p>
+      <p class="section-lede en" lang="en">Real screenshots from games we play. Left: the original frame. Right: the same frame with Overglot's actual overlay renderer drawing the translation in place.</p>
+      <p class="section-lede ru" lang="ru">Настоящие скриншоты из игр. Слева — оригинальный кадр. Справа — тот же кадр, где перевод на месте текста рисует настоящий рендерер Overglot.</p>
 
       <div class="example-grid">
         <article class="example-card">
-          <div class="screen">
-            <img class="game-shot" src="assets/persona-3-reload-night.jpg" alt="Persona 3 Reload night scene with an Overglot Japanese-to-Russian translation panel" width="1280" height="720">
-            <span class="pill">JA → RU</span>
-            <div class="p3-panel">
-              <span class="p3-name">Mitsuru · 桐条 美鶴</span>
-              <p class="p3-source" lang="ja">情報のバックアップを、今日はここから行う。</p>
-              <p class="p3-translation" lang="ru">Резервное копирование начнём сегодня отсюда.</p>
-            </div>
+          <div class="shot-pair">
+            <figure class="shot">
+              <div class="screen">
+                <img class="game-shot" src="assets/persona-3-reload-night.jpg" alt="Original Persona 3 Reload frame with Japanese dialogue" width="1280" height="720">
+              </div>
+              <figcaption class="shot-label"><span class="en" lang="en">Original</span><span class="ru" lang="ru">Оригинал</span></figcaption>
+            </figure>
+            <figure class="shot">
+              <div class="screen">
+                <img class="game-shot" src="assets/persona-3-reload-night-translated.jpg" alt="The same Persona 3 Reload frame with Overglot's Russian in-place translation" width="1280" height="720">
+              </div>
+              <figcaption class="shot-label overglot"><span class="en" lang="en">Overglot</span><span class="ru" lang="ru">Overglot</span></figcaption>
+            </figure>
           </div>
           <div class="example-caption">
             <strong>Persona 3 Reload</strong>
-            <span><span class="en" lang="en">Japanese → Russian · real screenshot</span><span class="ru" lang="ru">японский → русский · настоящий скриншот</span></span>
+            <span><span class="en" lang="en">Japanese → Russian · in-place overlay</span><span class="ru" lang="ru">японский → русский · оверлей на месте текста</span></span>
             <span class="shot-source">© Atlus/SEGA</span>
           </div>
         </article>
 
         <article class="example-card">
-          <div class="screen">
-            <img class="game-shot" src="assets/gta-iv-apartment.jpg" alt="Grand Theft Auto IV apartment scene with Overglot English-to-Russian subtitles" width="1024" height="640">
-            <span class="pill">EN → RU</span>
-            <div class="gta-subtitle">
-              <p class="gta-source" lang="en">This city takes everything. Then it asks for more.</p>
-              <p class="gta-translation" lang="ru">Этот город забирает всё. А потом просит ещё.</p>
-            </div>
+          <div class="shot-pair">
+            <figure class="shot">
+              <div class="screen">
+                <img class="game-shot" src="assets/gta-iv-subtitles.jpg" alt="Original Grand Theft Auto IV cutscene with English subtitles" width="1280" height="720">
+              </div>
+              <figcaption class="shot-label"><span class="en" lang="en">Original</span><span class="ru" lang="ru">Оригинал</span></figcaption>
+            </figure>
+            <figure class="shot">
+              <div class="screen">
+                <img class="game-shot" src="assets/gta-iv-subtitles-translated.jpg" alt="The same Grand Theft Auto IV frame with Overglot's Russian subtitle" width="1280" height="720">
+              </div>
+              <figcaption class="shot-label overglot"><span class="en" lang="en">Overglot</span><span class="ru" lang="ru">Overglot</span></figcaption>
+            </figure>
           </div>
           <div class="example-caption">
             <strong>Grand Theft Auto IV</strong>
-            <span><span class="en" lang="en">English → Russian · real screenshot</span><span class="ru" lang="ru">английский → русский · настоящий скриншот</span></span>
+            <span><span class="en" lang="en">English → Russian · in-place subtitle</span><span class="ru" lang="ru">английский → русский · субтитр на месте</span></span>
             <span class="shot-source">© Rockstar Games</span>
           </div>
         </article>
       </div>
       <p class="example-note">
-        <span class="en" lang="en">Real screenshots from Persona 3 Reload (© Atlus/SEGA) and Grand Theft Auto IV (© Rockstar Games). The translation panels are drawn by Overglot and are not part of the games. Overglot is not affiliated with or endorsed by the rights holders; screenshots will be removed on request.</span>
-        <span class="ru" lang="ru">Настоящие скриншоты Persona 3 Reload (© Atlus/SEGA) и Grand Theft Auto IV (© Rockstar Games). Панели перевода рисует Overglot, а не игры. Overglot не связан с правообладателями и не одобрен ими; скриншоты удалим по запросу.</span>
+        <span class="en" lang="en">Original screenshots from Persona 3 Reload (© Atlus/SEGA) and Grand Theft Auto IV (© Rockstar Games). The translated frames were produced by Overglot's overlay renderer and are not part of the games. Overglot is not affiliated with or endorsed by the rights holders; screenshots will be removed on request.</span>
+        <span class="ru" lang="ru">Оригинальные скриншоты Persona 3 Reload (© Atlus/SEGA) и Grand Theft Auto IV (© Rockstar Games). Кадры с переводом отрисованы оверлеем Overglot и не являются частью игр. Overglot не связан с правообладателями и не одобрен ими; скриншоты удалим по запросу.</span>
       </p>
     </section>
 

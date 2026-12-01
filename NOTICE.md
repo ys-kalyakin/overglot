@@ -102,12 +102,17 @@ provenance.
 
 ## Landing page screenshots
 
-`docs/book/landing/assets/` contains screenshots from *Persona 3 Reload*
-(Atlus/SEGA) and *Grand Theft Auto IV* (Rockstar Games), used only as
-illustrative examples of the overlay. They are not covered by the project's
-MIT/Apache-2.0 license and remain the property of their respective owners.
-Overglot is not affiliated with or endorsed by the rights holders. The
-screenshots will be removed on request.
+`docs/book/landing/assets/` contains original screenshots and the same frames
+with Overglot's overlay renderer applied, from *Persona 3 Reload* (Atlus/SEGA)
+and *Grand Theft Auto IV* (Rockstar Games). They are used only as illustrative
+examples of the overlay, are not covered by the project's MIT/Apache-2.0
+license, and remain the property of their respective owners. Overglot is not
+affiliated with or endorsed by the rights holders. The screenshots will be
+removed on request.
 
-- Persona 3 Reload: https://p3re.jp/en/
-- Grand Theft Auto IV: https://store.steampowered.com/app/12210/Grand_Theft_Auto_IV/
+- Persona 3 Reload: `persona-3-reload-{dorm,night}.jpg` and
+  `persona-3-reload-{dorm,night}-translated.jpg`, from
+  https://p3re.jp/en/
+- Grand Theft Auto IV: `gta-iv-subtitles.jpg` and
+  `gta-iv-subtitles-translated.jpg`, frame from
+  https://www.youtube.com/watch?v=gWcmvKXQnFY
