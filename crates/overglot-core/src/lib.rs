@@ -18,6 +18,7 @@ mod overlay;
 mod secret;
 mod status;
 mod translation;
+mod wake;
 
 pub use capture::{CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, FrameSource};
 pub use color::{ColorError, Rgba};
@@ -46,6 +47,7 @@ pub use translation::{
     TranslationDeltaSink, TranslationError, TranslationRequest, TranslationStyle,
     TranslationStyleError, Translator, infer_source_language,
 };
+pub use wake::{Wake, WakingSender};
 
 /// The version reported by the application and its crates.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

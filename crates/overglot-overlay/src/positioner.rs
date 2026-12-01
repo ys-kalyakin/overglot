@@ -13,6 +13,7 @@ use std::{
 
 use overglot_core::{
     ManualPosition, OutputInfo, OverlayPosition, OverlayStyle, PanelContent, PanelEntry, PixelRect,
+    Wake, WakingSender,
 };
 use overglot_i18n::{Key, Language};
 use smithay_client_toolkit::{
@@ -541,8 +542,13 @@ pub struct PositionSession {
 
 impl PositionSession {
     pub fn start(request: PositionRequest) -> Result<Self, PositionerError> {
+        Self::start_with_wake(request, Wake::default())
+    }
+
+    pub fn start_with_wake(request: PositionRequest, wake: Wake) -> Result<Self, PositionerError> {
         let (setup_tx, setup_rx) = mpsc::sync_channel(1);
         let (result_tx, result_rx) = mpsc::channel();
+        let result_tx = WakingSender::new(result_tx, wake);
         let join = thread::Builder::new()
             .name("overglot-overlay-positioner".into())
             .spawn(move || run_session(request, setup_tx, result_tx))
@@ -622,7 +628,7 @@ impl Drop for PositionSession {
 fn run_session(
     request: PositionRequest,
     setup_tx: SyncSender<Result<Sender<Command>, PositionerError>>,
-    result_tx: mpsc::Sender<Result<PositionOutcome, PositionerError>>,
+    result_tx: WakingSender<Result<PositionOutcome, PositionerError>>,
 ) {
     match setup(request, result_tx.clone()) {
         Ok((command_tx, mut event_loop, mut state)) => {
@@ -657,7 +663,7 @@ fn run_session(
 
 fn setup(
     request: PositionRequest,
-    result_tx: mpsc::Sender<Result<PositionOutcome, PositionerError>>,
+    result_tx: WakingSender<Result<PositionOutcome, PositionerError>>,
 ) -> Result<(Sender<Command>, EventLoop<'static, State>, State), PositionerError> {
     let connection = Connection::connect_to_env().map_err(|error| {
         PositionerError::Unavailable(format!("Wayland connection failed: {error}"))
@@ -875,7 +881,7 @@ struct State {
     configured: bool,
     finished: bool,
     clicks: ClickTracker,
-    result_tx: mpsc::Sender<Result<PositionOutcome, PositionerError>>,
+    result_tx: WakingSender<Result<PositionOutcome, PositionerError>>,
     signal: LoopSignal,
     connection: Connection,
 }

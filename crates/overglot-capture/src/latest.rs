@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use overglot_core::Frame;
+use overglot_core::{Frame, Wake};
 
 /// A latest-frame-only slot shared between a capture thread and the pipeline.
 ///
@@ -9,6 +9,7 @@ use overglot_core::Frame;
 #[derive(Clone, Debug)]
 pub struct LatestFrame {
     inner: Arc<Mutex<LatestInner>>,
+    wake: Wake,
 }
 
 #[derive(Debug, Default)]
@@ -22,6 +23,7 @@ impl Default for LatestFrame {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(LatestInner::default())),
+            wake: Wake::default(),
         }
     }
 }
@@ -31,11 +33,20 @@ impl LatestFrame {
         Self::default()
     }
 
+    pub fn with_wake(wake: Wake) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(LatestInner::default())),
+            wake,
+        }
+    }
+
     /// Replaces the pending frame with `frame`. Publishing after the stream has
     /// ended keeps the ended flag; the frame is still delivered once.
     pub fn publish(&self, frame: Frame) {
         let mut inner = self.lock();
         inner.pending = Some(frame);
+        drop(inner);
+        self.wake.wake();
     }
 
     /// Takes the newest frame if one arrived since the last call.
@@ -47,6 +58,7 @@ impl LatestFrame {
     /// kept.
     pub fn mark_ended(&self) {
         self.lock().ended = true;
+        self.wake.wake();
     }
 
     /// Marks the stream as ended and records why. The first reason wins so a
@@ -57,6 +69,8 @@ impl LatestFrame {
         if inner.end_reason.is_none() {
             inner.end_reason = Some(reason.into());
         }
+        drop(inner);
+        self.wake.wake();
     }
 
     pub fn is_ended(&self) -> bool {

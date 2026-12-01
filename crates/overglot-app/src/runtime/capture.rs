@@ -25,8 +25,10 @@ use overglot_overlay::{
 use overglot_settings::CaptureReply;
 use tracing::{info, warn};
 
+use super::Runtime;
+#[cfg(test)]
+use super::commands::CommandSender;
 use super::commands::RuntimeCommand;
-use super::{ACTIVE_POLL_MS, Runtime};
 use crate::history::ActiveHistoryReader;
 use crate::kwin::{CaptureExclusionState, KwinCaptureExclusion};
 use crate::overlay_positioner::{
@@ -37,6 +39,9 @@ use crate::region_picker::{
     PickerUiState, mark_picker_active, mark_picker_finished, picker_request, resolve_picker_output,
 };
 use crate::tray::TrayStatus;
+
+/// Retry delay when a sampling deadline passes before the frame arrives.
+const FRAME_RETRY_MS: u64 = 20;
 
 pub(super) struct StartedCapture {
     // The backend owns the weak handle used by `stop`. Dropping it would stop
@@ -54,13 +59,7 @@ pub(super) struct StartedCapture {
 /// never open a system dialog.
 #[cfg(test)]
 pub(super) type TestCaptureStarter = Box<
-    dyn Fn(
-            CaptureRequest,
-            CaptureCancel,
-            Option<String>,
-            u64,
-            std::sync::mpsc::Sender<RuntimeCommand>,
-        ) -> Result<(), String>
+    dyn Fn(CaptureRequest, CaptureCancel, Option<String>, u64, CommandSender) -> Result<(), String>
         + Send,
 >;
 
@@ -334,11 +333,13 @@ impl Runtime {
         generation: u64,
     ) -> Result<(), String> {
         let commands = self.commands.clone();
+        let wake = self.wake.clone();
         thread::Builder::new()
             .name("overglot-capture-start".into())
             .spawn(move || {
                 let result = (|| -> Result<StartedCapture, CaptureError> {
                     let mut backend = PortalBackend::new();
+                    backend.set_wake(wake);
                     let source = backend.start_cancellable(request, cancel)?;
                     let info = source.info().clone();
                     let (mapping, calibration) = match query_outputs() {
@@ -500,6 +501,28 @@ impl Runtime {
         self.set_error(message);
     }
 
+    /// The next moment capture liveness or its watchdog needs servicing.
+    pub(super) fn capture_wait_deadline(&self) -> Option<Instant> {
+        if self.capture_starting {
+            return self.capture_attempt_started_at.map(|started| {
+                started + start_deadline(self.capture_used_token) + START_WATCHDOG_GRACE
+            });
+        }
+        if self.capture.is_none()
+            || self
+                .capture
+                .as_ref()
+                .is_some_and(|source| source.is_ended())
+        {
+            return None;
+        }
+        match (self.capture_last_frame_at, self.capture_connected_at) {
+            (Some(last), _) => Some(last + STALL_DEADLINE),
+            (None, Some(connected)) => Some(connected + FIRST_FRAME_DEADLINE),
+            (None, None) => None,
+        }
+    }
+
     pub(super) fn check_capture_liveness(&mut self) {
         if self.capture_starting {
             let deadline = start_deadline(self.capture_used_token) + START_WATCHDOG_GRACE;
@@ -597,12 +620,18 @@ impl Runtime {
         }
     }
 
-    pub(super) fn poll_capture(&mut self) {
-        let forwarding = self.picker.is_none()
+    /// Whether frames should currently reach the pipeline.
+    pub(super) fn capture_forwarding(&self) -> bool {
+        self.capture.is_some()
+            && self.picker.is_none()
             && self.positioner.is_none()
             && self.history_reader.is_none()
             && self.pipeline_active
-            && !self.paused.load(Ordering::SeqCst);
+            && !self.paused.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn poll_capture(&mut self) {
+        let forwarding = self.capture_forwarding();
         let now = self.now_ms();
         // The static-content idle mode stretches the sampling interval through
         // its ladder. When a pull is not due, the newest frame stays in the
@@ -625,7 +654,7 @@ impl Runtime {
         }
         if forwarding && sampling_due && latest.is_none() {
             // Retry soon: the frame may arrive just after the sampling deadline.
-            self.next_sample_due_ms = now.saturating_add(ACTIVE_POLL_MS);
+            self.next_sample_due_ms = now.saturating_add(FRAME_RETRY_MS);
         }
         if let Some(frame) = latest {
             self.capture_last_frame_at = Some(Instant::now());
@@ -786,7 +815,7 @@ impl Runtime {
                 return;
             }
         };
-        match PickerSession::start(request) {
+        match PickerSession::start_with_wake(request, self.wake.clone()) {
             Ok(session) => {
                 self.hide_overlay_surface();
                 self.picker = Some(Box::new(session));
@@ -899,7 +928,7 @@ impl Runtime {
             .as_ref()
             .map(KwinCaptureExclusion::report_count)
             .unwrap_or(0);
-        match PositionSession::start(request) {
+        match PositionSession::start_with_wake(request, self.wake.clone()) {
             Ok(session) => {
                 if let Some(bridge) = &mut self.capture_exclusion
                     && let Err(error) = bridge.wait_for_exclusion_since(mark)
@@ -1052,7 +1081,8 @@ impl Runtime {
             return starter(request);
         }
         Ok(Box::new(
-            HistorySession::start(request).map_err(|error| error.to_string())?,
+            HistorySession::start_with_wake(request, self.wake.clone())
+                .map_err(|error| error.to_string())?,
         ))
     }
 
@@ -1094,7 +1124,7 @@ impl Runtime {
         if self.capture_exclusion.is_some() {
             return Ok(());
         }
-        match KwinCaptureExclusion::start() {
+        match KwinCaptureExclusion::start_with_wake(self.wake.clone()) {
             Ok(bridge) => {
                 self.capture_exclusion_state = bridge.state().clone();
                 self.capture_exclusion = Some(bridge);

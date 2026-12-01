@@ -102,6 +102,38 @@ an `Arc` instead of copying it into an `Arc<[u8]>`. Static app CPU fell from
 zero-fill would need a pooled buffer or an unsafe read path and is not part of
 this change.
 
+### Runtime wake channel
+
+A later change replaced the timeout-based runtime loop with one coalescing wake
+channel. Every event source publishes its event first and then wakes the
+runtime; the runtime blocks until an event arrives or the nearest real deadline
+expires. The fixed 20/50/250 ms poll cadence is gone.
+
+| Scenario | App CPU, before → after | Capture CPU, before → after | Context switches/s, before → after |
+|---|---:|---:|---:|
+| Paused | 2.00 → 1.53% | 2.53 → 2.46% | 4.1 → 4.7 |
+| Static capture | 1.66 → 1.56% | 2.56 → 2.46% | 4.3 → 4.9 |
+| Active dialogue | 12.41 → 12.04% | 2.46 → 2.43% | 11.8 → 10.6 |
+| Settings open | 2.06 → 1.80% | 2.49 → 2.53% | 4.1 → 5.7 |
+
+The active row includes diagnostic logging; an info-level run measured 11.71%
+app CPU and 11.3 context switches/s. The settings child stayed at 0.30% CPU and
+17.9 context switches/s.
+
+This is not a CPU optimization. The differences are within run-to-run noise.
+Static capture is still dominated by zero-filling the capture buffer, and
+active dialogue by OCR inference. The wake channel matters for event latency
+and architecture: it removes timeout-based discovery, but frames still arrive
+at 4 fps and the sampler still runs at 1500 ms. OCR averaged 112 → 100 ms,
+provider TTFT 492 → 504 ms, and total translation 668 → 680 ms; all within
+provider noise.
+
+The control round trip stayed at about 49 ms. The control accept loop sleeps
+50 ms on `WouldBlock`, so the runtime wake does not set that floor.
+
+Memory and thread counts were not stable between the two runs, so they are not
+used as evidence here.
+
 ## OCR
 
 PP-OCRv6 small, 2 threads, 1× upscale (production defaults), after warmup:

@@ -1,5 +1,5 @@
 use overglot_capture::latest::LatestFrame;
-use overglot_core::Frame;
+use overglot_core::{Frame, Wake};
 
 fn frame(seq: u64, value: u8) -> Frame {
     let bytes = vec![value; 4 * 4 * 4];
@@ -53,6 +53,26 @@ fn publish_after_end_is_still_delivered_once() {
     let taken = latest.take().expect("a frame");
     assert_eq!(taken.seq(), 9);
     assert!(latest.is_ended());
+}
+
+#[test]
+fn publishes_coalesce_one_wake_and_stream_end_wakes_again() {
+    let (wake, wake_rx) = Wake::channel();
+    let latest = LatestFrame::with_wake(wake);
+    latest.publish(frame(1, 1));
+    latest.publish(frame(2, 2));
+    latest.publish(frame(3, 3));
+
+    assert!(wake_rx.try_recv().is_ok(), "the first publish must wake");
+    assert!(
+        wake_rx.try_recv().is_err(),
+        "later publishes must coalesce into one pending wake"
+    );
+
+    latest.mark_ended_with("capture stopped");
+    assert!(wake_rx.try_recv().is_ok(), "stream end must wake");
+    assert!(latest.is_ended());
+    assert_eq!(latest.ended_reason().as_deref(), Some("capture stopped"));
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use overglot_core::{CaptureError, OcrError};
+use overglot_core::{CaptureError, OcrError, WakingSender};
 use overglot_settings::{
     CAPTURE_IO_TIMEOUT, ControlCommand, ControlError, ControlReply, ControlServer,
 };
@@ -18,6 +18,8 @@ use super::capture::StartedCapture;
 use crate::ocr_service::OcrService;
 use crate::translation_service::TranslationService;
 use crate::tray::TrayAction;
+
+pub(super) type CommandSender = WakingSender<RuntimeCommand>;
 
 pub(super) enum RuntimeCommand {
     Tray(TrayAction),

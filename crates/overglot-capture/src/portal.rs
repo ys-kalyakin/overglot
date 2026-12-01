@@ -18,6 +18,7 @@ use ashpd::desktop::{
 };
 use overglot_core::{
     CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, Frame, FrameSource, SecretString,
+    Wake,
 };
 use tokio::sync::{Notify, oneshot};
 
@@ -175,6 +176,7 @@ pub struct PortalBackend {
     spawner: Box<dyn FrameSpawner>,
     active: Weak<SessionState>,
     generation: u64,
+    wake: Wake,
 }
 
 impl Default for PortalBackend {
@@ -190,6 +192,7 @@ impl PortalBackend {
             spawner: Box::new(GstSpawner),
             active: Weak::new(),
             generation: 0,
+            wake: Wake::default(),
         }
     }
 
@@ -200,6 +203,7 @@ impl PortalBackend {
             spawner,
             active: Weak::new(),
             generation: 0,
+            wake: Wake::default(),
         }
     }
 
@@ -220,7 +224,7 @@ impl PortalBackend {
             serial,
             mut control,
         } = self.opener.open(&request, cancel)?;
-        let latest = LatestFrame::new();
+        let latest = LatestFrame::with_wake(self.wake.clone());
         let process =
             match self
                 .spawner
@@ -248,6 +252,10 @@ impl PortalBackend {
 impl CaptureBackend for PortalBackend {
     fn name(&self) -> &'static str {
         "portal"
+    }
+
+    fn set_wake(&mut self, wake: Wake) {
+        self.wake = wake;
     }
 
     fn start(&mut self, request: CaptureRequest) -> Result<Box<dyn FrameSource>, CaptureError> {
@@ -817,6 +825,22 @@ mod tests {
         assert!(fixture.process_stopped.load(Ordering::SeqCst));
         assert!(control_stopped.load(Ordering::SeqCst));
         assert_eq!(fixture.opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn portal_frames_wake_the_runtime() {
+        let control_stopped = Arc::new(AtomicBool::new(false));
+        let mut fixture = fixture(vec![("HDMI-A-1", control_stopped)], false);
+        let (wake, wake_rx) = Wake::channel();
+        fixture.backend.set_wake(wake);
+        let _source = fixture.backend.start(request()).expect("started");
+        let latest = lock(&fixture.latest)
+            .as_ref()
+            .cloned()
+            .expect("the spawner received the slot");
+
+        latest.publish(Frame::new(1, 1, 2, 2, vec![0u8; 16]).expect("frame"));
+        assert!(wake_rx.try_recv().is_ok(), "a captured frame must wake");
     }
 
     #[test]

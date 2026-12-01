@@ -5,7 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use overglot_core::{EngineKind, TranslationError, TranslationRequest, Translator};
+use overglot_core::{
+    EngineKind, TranslationError, TranslationRequest, Translator, Wake, WakingSender,
+};
 use overglot_translation::client::OpenAiClient;
 use overglot_translation::engine::{ChainFailure, translate_chain};
 use overglot_translation::hygiene::clean_output;
@@ -68,7 +70,7 @@ pub struct TranslationService {
     warmup_client: Option<OpenAiClient>,
     deadline: Duration,
     results: mpsc::Receiver<TranslationEvent>,
-    result_tx: mpsc::Sender<TranslationEvent>,
+    result_tx: WakingSender<TranslationEvent>,
     in_flight: HashMap<TranslationTag, tokio::task::JoinHandle<()>>,
     queued: VecDeque<(TranslationRequest, TranslationTag)>,
     max_in_flight: usize,
@@ -81,6 +83,22 @@ impl TranslationService {
         deadline: Duration,
         max_in_flight: usize,
     ) -> Result<Self, TranslationError> {
+        Self::with_wake(
+            engines,
+            warmup_client,
+            deadline,
+            max_in_flight,
+            Wake::default(),
+        )
+    }
+
+    pub fn with_wake(
+        engines: Vec<Arc<dyn Translator>>,
+        warmup_client: Option<OpenAiClient>,
+        deadline: Duration,
+        max_in_flight: usize,
+        wake: Wake,
+    ) -> Result<Self, TranslationError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(max_in_flight.clamp(1, 5))
             .enable_all()
@@ -91,6 +109,7 @@ impl TranslationService {
                 ))
             })?;
         let (result_tx, results) = mpsc::channel();
+        let result_tx = WakingSender::new(result_tx, wake);
         Ok(Self {
             runtime: Some(runtime),
             engines,
@@ -524,6 +543,41 @@ mod tests {
         assert_eq!(event_tag, tag(7));
         assert_eq!(result.unwrap(), "Привет");
         assert_eq!(deltas, vec!["При", "вет"]);
+    }
+
+    #[test]
+    fn streamed_and_finished_events_wake_the_runtime() {
+        let (wake, wake_rx) = Wake::channel();
+        let mut service = TranslationService::with_wake(
+            vec![Arc::new(StreamingTranslator)],
+            None,
+            Duration::from_secs(10),
+            2,
+            wake,
+        )
+        .unwrap();
+        service.start(request("こんにちは"), tag(7));
+
+        let mut deltas = Vec::new();
+        let mut finished = None;
+        for _ in 0..100 {
+            let _ = wake_rx.recv_timeout(Duration::from_secs(1));
+            service.poll();
+            while let Some(event) = service.try_event() {
+                match event {
+                    TranslationEvent::Delta { text, .. } => deltas.push(text),
+                    TranslationEvent::Finished { result, .. } => {
+                        finished = Some(result);
+                    }
+                }
+            }
+            if finished.is_some() {
+                break;
+            }
+        }
+
+        assert_eq!(deltas, vec!["При", "вет"]);
+        assert_eq!(finished.unwrap().unwrap(), "Привет");
     }
 
     #[test]

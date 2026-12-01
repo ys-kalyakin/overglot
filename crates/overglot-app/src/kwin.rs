@@ -14,11 +14,12 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
 };
 
+use overglot_core::{Wake, WakingSender};
 use thiserror::Error;
 use tracing::{info, warn};
 use zbus::{blocking::Connection, interface};
@@ -88,7 +89,7 @@ pub enum KwinError {
 }
 
 struct ExclusionService {
-    events: Sender<BridgeEvent>,
+    events: WakingSender<BridgeEvent>,
     sequence: Arc<AtomicU64>,
 }
 
@@ -162,6 +163,10 @@ impl KwinCaptureExclusion {
     /// Loads the KWin script and waits until KWin confirms that scripting is
     /// running. The first report for a surface arrives after its creation.
     pub fn start() -> Result<Self, KwinError> {
+        Self::start_with_wake(Wake::default())
+    }
+
+    pub fn start_with_wake(wake: Wake) -> Result<Self, KwinError> {
         let pid = process::id();
         let service_name = service_name(pid);
         let nonce = std::time::SystemTime::now()
@@ -192,7 +197,7 @@ impl KwinCaptureExclusion {
         let (events_tx, events_rx) = mpsc::channel();
         let report_sequence = Arc::new(AtomicU64::new(0));
         let service = ExclusionService {
-            events: events_tx,
+            events: WakingSender::new(events_tx, wake),
             sequence: Arc::clone(&report_sequence),
         };
         connection

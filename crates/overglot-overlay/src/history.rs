@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use overglot_core::{HistoryEntry, OutputInfo, OverlayStyle};
+use overglot_core::{HistoryEntry, OutputInfo, OverlayStyle, Wake, WakingSender};
 use overglot_i18n::Language;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -322,8 +322,13 @@ pub struct HistorySession {
 
 impl HistorySession {
     pub fn start(request: HistoryRequest) -> Result<Self, HistoryError> {
+        Self::start_with_wake(request, Wake::default())
+    }
+
+    pub fn start_with_wake(request: HistoryRequest, wake: Wake) -> Result<Self, HistoryError> {
         let (setup_tx, setup_rx) = mpsc::sync_channel(1);
         let (result_tx, result_rx) = mpsc::channel();
+        let result_tx = WakingSender::new(result_tx, wake);
         let join = thread::Builder::new()
             .name("overglot-history-reader".into())
             .spawn(move || run_session(request, setup_tx, result_tx))
@@ -411,7 +416,7 @@ impl Drop for HistorySession {
 fn run_session(
     request: HistoryRequest,
     setup_tx: SyncSender<Result<Sender<Command>, HistoryError>>,
-    result_tx: mpsc::Sender<Result<HistoryOutcome, HistoryError>>,
+    result_tx: WakingSender<Result<HistoryOutcome, HistoryError>>,
 ) {
     match setup(request, result_tx.clone()) {
         Ok((command_tx, mut event_loop, mut state)) => {
@@ -446,7 +451,7 @@ fn run_session(
 
 fn setup(
     request: HistoryRequest,
-    result_tx: mpsc::Sender<Result<HistoryOutcome, HistoryError>>,
+    result_tx: WakingSender<Result<HistoryOutcome, HistoryError>>,
 ) -> Result<(Sender<Command>, EventLoop<'static, State>, State), HistoryError> {
     let connection = Connection::connect_to_env().map_err(|error| {
         HistoryError::Unavailable(format!("Wayland connection failed: {error}"))
@@ -614,7 +619,7 @@ struct State {
     configured: bool,
     needs_redraw: bool,
     finished: bool,
-    result_tx: mpsc::Sender<Result<HistoryOutcome, HistoryError>>,
+    result_tx: WakingSender<Result<HistoryOutcome, HistoryError>>,
     signal: LoopSignal,
     connection: Connection,
     logical_width: u32,

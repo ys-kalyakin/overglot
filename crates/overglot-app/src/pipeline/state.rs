@@ -37,6 +37,9 @@ const IN_PLACE_HIDE_GRACE_MS: u64 = 500;
 /// The previous phrase slides into its history slot over this fixed time.
 const IN_PLACE_TRANSITION_MS: u64 = 240;
 
+/// Request a frame while the previous phrase slides, so the move stays smooth.
+const IN_PLACE_ANIMATION_MS: u64 = 20;
+
 /// One entry of the fallback chain as the pipeline sees it: the engine kind
 /// plus the cache-key components for that engine's settings identity.
 #[derive(Clone, Debug, PartialEq)]
@@ -921,7 +924,43 @@ impl Pipeline {
 
     /// The nearest pipeline timer deadline in `PipelineEvent` milliseconds.
     pub fn next_deadline_ms(&self) -> Option<u64> {
+        let display_hold = if !self.display_queue.is_empty()
+            && self.config.advance_mode == AdvanceMode::Auto
+            && self.config.min_visible_ms > 0
+        {
+            self.visible
+                .iter()
+                .filter_map(|seq| {
+                    let line = self.line(*seq)?;
+                    if line.state == LineState::Pending {
+                        return None;
+                    }
+                    line_visible_since(line)
+                        .map(|since| since.saturating_add(self.config.min_visible_ms))
+                })
+                .min()
+        } else {
+            None
+        };
+        let animation = self.in_place_previous.as_ref().and_then(|previous| {
+            let end = previous.start_ms.saturating_add(IN_PLACE_TRANSITION_MS);
+            (self.now_ms < end)
+                .then(|| self.now_ms.saturating_add(IN_PLACE_ANIMATION_MS).min(end))
+        });
+        let transition = self.in_place_next.as_ref().and_then(|_| {
+            self.in_place_previous
+                .as_ref()
+                .map(|previous| previous.start_ms.saturating_add(IN_PLACE_TRANSITION_MS))
+        });
+        let previous_expiry = self
+            .in_place_previous
+            .as_ref()
+            .map(|previous| previous.until_ms);
         [
+            display_hold,
+            animation,
+            transition,
+            previous_expiry,
             self.lines
                 .iter()
                 .filter_map(|line| line.settle_deadline)
@@ -1793,6 +1832,8 @@ impl Pipeline {
                     actions.push(PipelineAction::ShowInPlace(frame));
                 }
                 if current_matches {
+                    self.in_place_next = None;
+                    self.in_place_show_deadline = None;
                     return;
                 }
                 self.in_place_next = Some(content.clone());
@@ -1934,6 +1975,7 @@ impl Pipeline {
     }
 
     fn on_tick(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        self.now_ms = now_ms;
         if !self.started || self.paused || self.state == PipelineState::Idle {
             return;
         }
@@ -1991,6 +2033,22 @@ impl Pipeline {
             } else {
                 self.clear_dialogue(actions);
             }
+        }
+
+        let in_place_due = self
+            .in_place_show_deadline
+            .is_some_and(|deadline| now_ms >= deadline)
+            || (self.in_place_next.is_some()
+                && self.in_place_previous.as_ref().is_some_and(|previous| {
+                    now_ms >= previous.start_ms.saturating_add(IN_PLACE_TRANSITION_MS)
+                }))
+            || self
+                .in_place_previous
+                .as_ref()
+                .is_some_and(|previous| now_ms >= previous.until_ms);
+        if in_place_due {
+            self.in_place_show_deadline = None;
+            self.refresh_in_place(actions);
         }
 
         if let Some(deadline) = self.in_place_hide_deadline
@@ -3221,6 +3279,157 @@ mod tests {
 
         pipeline.on_tick(1100, &mut actions);
         assert_eq!(pipeline.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn display_advances_at_the_visible_hold_deadline() {
+        let mut config = config();
+        config.history_slots = 0;
+        config.min_visible_ms = 500;
+        let mut pipeline = Pipeline::new(config);
+        pipeline.start();
+        let first = display_one(&mut pipeline, "First line", 1000);
+        pipeline.line_mut(first).expect("visible line").state = LineState::Ready;
+        let mut actions = Vec::new();
+        pipeline.handle_text(
+            1000,
+            "Second line".to_owned(),
+            0.9,
+            Language::En,
+            &mut actions,
+        );
+        let second = pipeline.lines.back().expect("second line").seq;
+        pipeline.on_tick(1000, &mut actions);
+
+        assert_eq!(pipeline.visible.back(), Some(&first));
+        assert!(pipeline.display_queue.contains(&second));
+        assert_eq!(pipeline.next_deadline_ms(), Some(1500));
+
+        pipeline.on_tick(1500, &mut actions);
+
+        assert_eq!(pipeline.visible.back(), Some(&second));
+        assert!(pipeline.display_queue.is_empty());
+    }
+
+    #[test]
+    fn in_place_transition_advances_at_the_deadline() {
+        let mut pipeline = started();
+        pipeline.config.overlay_mode = OverlayMode::InPlace;
+        let rect = PixelRect::new(0, 0, 20, 20).expect("rect");
+        pipeline.in_place.push(InPlaceState {
+            id: 1,
+            source: "New".to_owned(),
+            language: Language::En,
+            rect,
+            translation: Some("Нов".to_owned()),
+        });
+        let start_rect = PixelRect::new(0, 40, 20, 20).expect("start rect");
+        pipeline.in_place_previous = Some(InPlacePrevious {
+            text: "Previous".to_owned(),
+            start: start_rect,
+            target: rect,
+            start_ms: 1000,
+            until_ms: 5000,
+        });
+
+        pipeline.now_ms = 1000;
+        let mut actions = Vec::new();
+        pipeline.refresh_in_place(&mut actions);
+        assert_eq!(pipeline.next_deadline_ms(), Some(1020));
+        let start_y = pipeline
+            .last_in_place
+            .as_ref()
+            .and_then(InPlaceContent::previous)
+            .map(|previous| previous.rect().y())
+            .expect("the previous card is visible at the start");
+
+        pipeline.on_tick(1020, &mut actions);
+        let moved_y = pipeline
+            .last_in_place
+            .as_ref()
+            .and_then(InPlaceContent::previous)
+            .map(|previous| previous.rect().y())
+            .expect("the previous card is still visible");
+        assert!(
+            moved_y < start_y,
+            "the previous card must move between frames"
+        );
+        assert_eq!(pipeline.next_deadline_ms(), Some(1040));
+
+        pipeline.on_tick(1240, &mut actions);
+        assert_eq!(pipeline.next_deadline_ms(), Some(5000));
+
+        pipeline.on_tick(5000, &mut actions);
+        assert!(pipeline.in_place_previous.is_none());
+    }
+
+    #[test]
+    fn in_place_content_emits_at_the_visible_deadline() {
+        let mut config = config();
+        config.overlay_mode = OverlayMode::InPlace;
+        config.min_visible_ms = 500;
+        let mut pipeline = Pipeline::new(config);
+        pipeline.start();
+        let rect = PixelRect::new(0, 0, 20, 20).expect("rect");
+        let old = InPlaceContent::new(vec![
+            InPlaceBlock::new("Old".to_owned(), rect).expect("block"),
+        ]);
+        let new = InPlaceContent::new(vec![
+            InPlaceBlock::new("New".to_owned(), rect).expect("block"),
+        ]);
+        pipeline.last_in_place = Some(old);
+        pipeline.in_place_visible_since_ms = Some(1000);
+        pipeline.in_place_next = Some(new.clone());
+        pipeline.in_place_show_deadline = Some(1500);
+        pipeline.in_place.push(InPlaceState {
+            id: 1,
+            source: "New".to_owned(),
+            language: Language::En,
+            rect,
+            translation: Some("New".to_owned()),
+        });
+
+        let mut actions = Vec::new();
+        pipeline.on_tick(1500, &mut actions);
+
+        assert_eq!(
+            pipeline
+                .last_in_place
+                .as_ref()
+                .map(|c| c.blocks()[0].text()),
+            Some("New")
+        );
+        assert!(pipeline.in_place_next.is_none());
+        assert!(pipeline.in_place_show_deadline.is_none());
+    }
+
+    #[test]
+    fn linger_and_missing_text_hide_at_their_deadlines() {
+        let mut panel_config = config();
+        panel_config.linger_ms = 100;
+        let mut pipeline = Pipeline::new(panel_config);
+        pipeline.start();
+        let seq = display_one(&mut pipeline, "Hello there", 0);
+        pipeline.line_mut(seq).expect("line").state = LineState::Ready;
+        let mut actions = Vec::new();
+        pipeline.handle_no_text(0, &mut actions);
+        assert_eq!(pipeline.linger_deadline, Some(100));
+        pipeline.on_tick(100, &mut actions);
+        assert!(pipeline.lines.is_empty());
+
+        let mut in_place_config = config();
+        in_place_config.overlay_mode = OverlayMode::InPlace;
+        let mut pipeline = Pipeline::new(in_place_config);
+        pipeline.start();
+        let rect = PixelRect::new(0, 0, 20, 20).expect("rect");
+        pipeline.last_in_place = Some(InPlaceContent::new(vec![
+            InPlaceBlock::new("Still here".to_owned(), rect).expect("block"),
+        ]));
+        pipeline.in_place_visible_since_ms = Some(0);
+        pipeline.handle_no_text(0, &mut actions);
+        assert_eq!(pipeline.in_place_hide_deadline, Some(500));
+        pipeline.on_tick(500, &mut actions);
+        assert!(pipeline.last_in_place.is_none());
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver as EventReceiver, Sender as EventSender, SyncSender},
+        mpsc::{self, Receiver as EventReceiver, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -10,7 +10,7 @@ use std::{
 
 use overglot_core::{
     InPlaceContent, OverlayBackend, OverlayError, OverlayEvent, OverlayHandle, OverlayMode,
-    OverlayPlacement, OverlayRequest, OverlayStyle, PanelContent, PixelRect,
+    OverlayPlacement, OverlayRequest, OverlayStyle, PanelContent, PixelRect, Wake, WakingSender,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
@@ -54,11 +54,13 @@ use crate::placement::{PanelAnchor, anchor, anchored_rect};
 /// The production overlay backend: one `zwlr_layer_shell_v1` surface on a
 /// dedicated Wayland connection and event loop.
 #[derive(Default)]
-pub struct LayerShellOverlayBackend;
+pub struct LayerShellOverlayBackend {
+    wake: Wake,
+}
 
 impl LayerShellOverlayBackend {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -67,10 +69,15 @@ impl OverlayBackend for LayerShellOverlayBackend {
         "layer-shell"
     }
 
+    fn set_wake(&mut self, wake: Wake) {
+        self.wake = wake;
+    }
+
     fn create(&mut self, request: OverlayRequest) -> Result<Box<dyn OverlayHandle>, OverlayError> {
         request.style().validate()?;
         let (setup_tx, setup_rx) = mpsc::sync_channel(1);
         let (events, events_rx) = mpsc::channel();
+        let events = WakingSender::new(events, self.wake.clone());
         let thread_events = events.clone();
         let join = thread::Builder::new()
             .name("overglot-overlay".into())
@@ -208,7 +215,7 @@ struct LayerShellHandle {
     join: Option<JoinHandle<()>>,
     latest: Arc<Mutex<LatestShow>>,
     wake: Ping,
-    events: EventSender<OverlayEvent>,
+    events: WakingSender<OverlayEvent>,
     events_rx: EventReceiver<OverlayEvent>,
     epoch: Arc<AtomicU64>,
     capture_gate: Arc<CaptureGate>,
@@ -677,7 +684,7 @@ fn in_place_geometry_changed(current: Option<CurrentPanel>, next: CurrentPanel) 
     current.is_some_and(|current| current != next)
 }
 
-fn run_thread(request: OverlayRequest, setup_tx: SetupSender, events: EventSender<OverlayEvent>) {
+fn run_thread(request: OverlayRequest, setup_tx: SetupSender, events: WakingSender<OverlayEvent>) {
     match setup(request, events) {
         Ok((command_tx, latest, wake, epoch, capture_gate, mut event_loop, mut state)) => {
             if setup_tx
@@ -707,7 +714,7 @@ type SetupResult = Result<
     OverlayError,
 >;
 
-fn setup(request: OverlayRequest, events: EventSender<OverlayEvent>) -> SetupResult {
+fn setup(request: OverlayRequest, events: WakingSender<OverlayEvent>) -> SetupResult {
     let connection = Connection::connect_to_env()
         .map_err(|error| OverlayError::Unavailable(format!("Wayland connection: {error}")))?;
     let (globals, mut event_queue) = registry_queue_init(&connection)
@@ -850,7 +857,7 @@ struct State {
     closed: bool,
     capture_gate: Arc<CaptureGate>,
     latest: Arc<Mutex<LatestShow>>,
-    events: EventSender<OverlayEvent>,
+    events: WakingSender<OverlayEvent>,
     epoch: Arc<AtomicU64>,
     signal: LoopSignal,
 }
@@ -1887,6 +1894,7 @@ mod tests {
     fn show_accepts_updates_without_waiting_for_a_render() {
         let (wake, _wake_source) = make_ping().unwrap();
         let (events, events_rx) = mpsc::channel();
+        let events = WakingSender::new(events, Wake::default());
         let latest = Arc::new(Mutex::new(LatestShow::default()));
         let (commands, _commands_rx) = channel();
         let mut handle = LayerShellHandle {
@@ -1916,6 +1924,7 @@ mod tests {
     fn show_reports_unavailable_when_the_handle_is_closed() {
         let (wake, _wake_source) = make_ping().unwrap();
         let (events, events_rx) = mpsc::channel();
+        let events = WakingSender::new(events, Wake::default());
         let latest = Arc::new(Mutex::new(LatestShow::default()));
         let mut handle = LayerShellHandle {
             commands: None,
@@ -1940,6 +1949,7 @@ mod tests {
         }
         let (wake, _wake_source) = make_ping().unwrap();
         let (events, events_rx) = mpsc::channel();
+        let events = WakingSender::new(events, Wake::default());
         let latest = Arc::new(Mutex::new(LatestShow::default()));
         let (commands, _commands_rx) = channel();
         let mut handle = LayerShellHandle {
@@ -1980,6 +1990,7 @@ mod tests {
             });
             let (wake, wake_source) = make_ping().unwrap();
             let (events, events_rx) = mpsc::channel();
+            let events = WakingSender::new(events, Wake::default());
             let latest = Arc::new(Mutex::new(LatestShow::default()));
             let epoch = Arc::new(AtomicU64::new(0));
             let handle = LayerShellHandle {
@@ -2079,6 +2090,8 @@ mod tests {
     fn poll_event_drains_rendered_and_failed_events() {
         let (wake, _wake_source) = make_ping().unwrap();
         let (events, events_rx) = mpsc::channel();
+        let (runtime_wake, runtime_wake_rx) = Wake::channel();
+        let events = WakingSender::new(events, runtime_wake);
         let latest = Arc::new(Mutex::new(LatestShow::default()));
         let (commands, _commands_rx) = channel();
         events
@@ -2089,6 +2102,10 @@ mod tests {
                 "commit failed".into(),
             )))
             .unwrap();
+        assert!(
+            runtime_wake_rx.try_recv().is_ok(),
+            "an overlay event must wake the runtime"
+        );
         let mut handle = LayerShellHandle {
             commands: Some(commands),
             join: None,

@@ -88,6 +88,7 @@ impl Runtime {
             ..PpOcrV6Config::default()
         };
         let commands = self.commands.clone();
+        let wake = self.wake.clone();
         self.ocr_loading = true;
         info!("loading OCR models");
         thread::Builder::new()
@@ -96,7 +97,7 @@ impl Runtime {
                 ensure_lexicon();
                 let result = verify_ocr_models(&manager)
                     .and_then(|()| PpOcrV6Engine::new(&paths, engine_config))
-                    .map(|engine| OcrService::start(Box::new(engine)));
+                    .map(|engine| OcrService::start_with_wake(Box::new(engine), wake));
                 let _ = commands.send(RuntimeCommand::OcrLoaded(result));
             })
             .expect("spawn OCR loader");
@@ -150,17 +151,19 @@ impl Runtime {
         }
         let deadline = Duration::from_millis(translation.openai.timeout_ms);
         let commands = self.commands.clone();
+        let wake = self.wake.clone();
         self.translation_loading = true;
         info!("loading translation engines");
         thread::Builder::new()
             .name("overglot-translation-load".into())
             .spawn(move || {
                 let result = (|| {
-                    let service = TranslationService::new(
+                    let service = TranslationService::with_wake(
                         engines,
                         warmup_client,
                         deadline,
                         config.translation.max_in_flight,
+                        wake,
                     )
                     .map_err(|error| error.to_string())?;
                     service.warmup();

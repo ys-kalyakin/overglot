@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::{Frame, Region, SecretString};
+use crate::{Frame, Region, SecretString, Wake};
 
 /// A capture request for one monitor stream.
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +137,9 @@ pub trait FrameSource: Send {
 /// A capture backend selected by the capability probe.
 pub trait CaptureBackend: Send {
     fn name(&self) -> &'static str;
+
+    /// Installs the runtime wake used for new frames and stream end.
+    fn set_wake(&mut self, _wake: Wake) {}
 
     fn start(&mut self, request: CaptureRequest) -> Result<Box<dyn FrameSource>, CaptureError>;
 

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{PixelRect, Rgba};
+use crate::{PixelRect, Rgba, Wake};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -744,6 +744,9 @@ pub trait OverlayHandle: Send {
 /// An overlay backend selected by the capability probe.
 pub trait OverlayBackend: Send {
     fn name(&self) -> &'static str;
+
+    /// Installs the runtime wake used for render, failure, and superseded events.
+    fn set_wake(&mut self, _wake: Wake) {}
 
     fn create(&mut self, request: OverlayRequest) -> Result<Box<dyn OverlayHandle>, OverlayError>;
 }

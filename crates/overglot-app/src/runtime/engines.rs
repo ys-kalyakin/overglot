@@ -10,7 +10,7 @@ use std::{
 };
 
 use overglot_bergamot::BergamotModels;
-use overglot_core::EngineKind;
+use overglot_core::{EngineKind, Wake, WakingSender};
 
 /// How often the runtime refreshes the local-engine states.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(10);
@@ -143,6 +143,7 @@ pub struct OllamaProbe {
     receiver: Option<mpsc::Receiver<(String, EngineHealth)>>,
     in_flight: Option<String>,
     last_started: Option<Instant>,
+    wake: Wake,
 }
 
 impl Default for OllamaProbe {
@@ -153,6 +154,10 @@ impl Default for OllamaProbe {
 
 impl OllamaProbe {
     pub fn new() -> Self {
+        Self::with_wake(Wake::default())
+    }
+
+    pub fn with_wake(wake: Wake) -> Self {
         Self {
             interval: PROBE_INTERVAL,
             last_host: None,
@@ -160,6 +165,7 @@ impl OllamaProbe {
             receiver: None,
             in_flight: None,
             last_started: None,
+            wake,
         }
     }
 
@@ -220,6 +226,7 @@ impl OllamaProbe {
 
     fn start(&mut self, host: &str) {
         let (sender, receiver) = mpsc::channel();
+        let sender = WakingSender::new(sender, self.wake.clone());
         self.receiver = Some(receiver);
         self.in_flight = Some(host.to_owned());
         self.last_started = Some(Instant::now());
@@ -326,6 +333,26 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_completed_probe_wakes_the_runtime() {
+        let (wake, wake_rx) = Wake::channel();
+        let mut probe = OllamaProbe::with_interval(Duration::ZERO);
+        probe.wake = wake;
+
+        assert_eq!(
+            probe.state("http://127.0.0.1:1"),
+            EngineHealth::Unknown,
+            "the first call only schedules the probe"
+        );
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the probe did not wake the runtime");
+        assert!(matches!(
+            probe.state("http://127.0.0.1:1"),
+            EngineHealth::Unreachable(_)
+        ));
     }
 
     #[test]

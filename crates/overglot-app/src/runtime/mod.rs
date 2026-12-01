@@ -3,7 +3,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -12,7 +12,7 @@ use std::{
 use overglot_capture::{mapping::GeometryMapping, portal::CaptureCancel};
 use overglot_core::{
     CaptureBackend, CaptureInfo, FrameSource, InPlaceContent, OverlayBackend, OverlayHandle,
-    OverlayMode, PanelContent, RedactionRegistry,
+    OverlayMode, PanelContent, RedactionRegistry, Wake,
 };
 use overglot_i18n::{Language, resolve};
 use overglot_ocr::models::{ModelManager, ModelManifest, default_models_root};
@@ -45,22 +45,22 @@ mod services;
 #[cfg(test)]
 mod test_support;
 
-const ACTIVE_POLL_MS: u64 = 20;
-const TRANSLATION_POLL_MS: u64 = 50;
-const IDLE_POLL_MS: u64 = 250;
+const MAX_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 type HistoryStarter =
     Box<dyn Fn(HistoryRequest) -> Result<Box<dyn crate::history::ActiveHistoryReader>, String>>;
 
 use capture::capture_target_changed;
-use commands::RuntimeCommand;
+use commands::{CommandSender, RuntimeCommand};
 
 pub use commands::control_socket_path;
 
 pub struct Runtime {
-    commands: Sender<RuntimeCommand>,
+    commands: CommandSender,
     command_rx: Receiver<RuntimeCommand>,
+    wake: Wake,
+    wake_rx: Receiver<()>,
     controller: SettingsController,
     language: Language,
     redactions: RedactionRegistry,
@@ -147,7 +147,9 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(controller: SettingsController, redactions: RedactionRegistry) -> Self {
+        let (wake, wake_rx) = Wake::channel();
         let (commands, command_rx) = mpsc::channel();
+        let commands = CommandSender::new(commands, wake.clone());
         let manager = match ModelManifest::bundled() {
             Ok(manifest) => Some(ModelManager::new(default_models_root(), manifest)),
             Err(error) => {
@@ -173,6 +175,8 @@ impl Runtime {
         if let Some(token) = &controller.config().capture.restore_token {
             redactions.add_secret(token);
         }
+        let mut overlay_backend = LayerShellOverlayBackend::new();
+        overlay_backend.set_wake(wake.clone());
         let capture_exclusion_state = KwinCaptureExclusion::probe();
         if capture_exclusion_state.is_ready() {
             info!("KWin capture exclusion is available for overlapping overlay placement");
@@ -185,6 +189,8 @@ impl Runtime {
         Self {
             commands,
             command_rx,
+            wake: wake.clone(),
+            wake_rx,
             controller,
             language,
             redactions,
@@ -197,7 +203,7 @@ impl Runtime {
             settings_child: None,
             status_text: Arc::new(Mutex::new("idle".into())),
             tray: None,
-            overlay_backend: Box::new(LayerShellOverlayBackend::new()),
+            overlay_backend: Box::new(overlay_backend),
             overlay: None,
             overlay_overlap: false,
             overlay_capture_excluded: false,
@@ -252,7 +258,7 @@ impl Runtime {
             pipeline_active: false,
             models_ready,
             local_engines: engines::LocalEngineState::default(),
-            ollama_probe: engines::OllamaProbe::new(),
+            ollama_probe: engines::OllamaProbe::with_wake(wake.clone()),
             status: TrayStatus::Idle,
             last_tray_status: None,
             started_at: Instant::now(),
@@ -283,10 +289,13 @@ impl Runtime {
         info!("overglot runtime started");
 
         while !self.quit {
-            match self.command_rx.recv_timeout(self.poll_delay()) {
-                Ok(command) => self.handle_command(command),
+            match self.wake_rx.recv_timeout(self.wait_duration()) {
+                Ok(()) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+            while let Ok(command) = self.command_rx.try_recv() {
+                self.handle_command(command);
             }
             self.poll_services();
             self.poll_capture();
@@ -308,46 +317,36 @@ impl Runtime {
         self.started_at.elapsed().as_millis() as u64
     }
 
-    /// Poll fast while work is pending, otherwise wake for the next sample or
-    /// pipeline timer. The command channel still wakes the loop immediately.
-    fn poll_delay(&self) -> Duration {
-        if self.paused.load(Ordering::SeqCst) || !self.pipeline_active {
-            return Duration::from_millis(IDLE_POLL_MS);
-        }
-        if self
-            .pipeline
-            .as_ref()
-            .is_some_and(Pipeline::needs_local_poll)
-        {
-            return Duration::from_millis(ACTIVE_POLL_MS);
-        }
-        // A streaming reply wakes the loop often enough; polling it at the
-        // local-work cadence only burns wakeups while the provider thinks.
-        if self
-            .pipeline
-            .as_ref()
-            .is_some_and(Pipeline::needs_active_poll)
-            || self
-                .translation
-                .as_ref()
-                .is_some_and(|service| service.in_flight() > 0 || service.queued() > 0)
-        {
-            return Duration::from_millis(TRANSLATION_POLL_MS);
-        }
+    /// Sleep until the next timer or producer wake. Events wake the loop
+    /// directly, so no short fixed cadence is needed to discover work.
+    fn wait_duration(&self) -> Duration {
+        let now = Instant::now();
+        let mut wait = MAX_WAIT;
+        let mut consider = |deadline: Instant| {
+            wait = wait.min(deadline.saturating_duration_since(now));
+        };
 
-        let now = self.now_ms();
-        let mut delay = self
-            .next_sample_due_ms
-            .saturating_sub(now)
-            .clamp(ACTIVE_POLL_MS, IDLE_POLL_MS);
-        if let Some(deadline) = self.pipeline.as_ref().and_then(Pipeline::next_deadline_ms) {
-            delay = delay.min(
-                deadline
-                    .saturating_sub(now)
-                    .clamp(ACTIVE_POLL_MS, IDLE_POLL_MS),
-            );
+        if self.capture_forwarding() {
+            consider(self.started_at + Duration::from_millis(self.next_sample_due_ms));
         }
-        Duration::from_millis(delay)
+        if self.pipeline_active
+            && !self.paused.load(Ordering::SeqCst)
+            && let Some(deadline) = self.pipeline.as_ref().and_then(Pipeline::next_deadline_ms)
+        {
+            consider(self.started_at + Duration::from_millis(deadline));
+        }
+        if let Some(deadline) = self.capture_wait_deadline() {
+            consider(deadline);
+        }
+        if let Some((_, deadline)) = self.pending_capture_gate {
+            consider(deadline);
+        }
+        consider(self.last_setup_check + Duration::from_secs(2));
+        consider(self.last_local_refresh + engines::PROBE_INTERVAL);
+        if self.pipeline.is_some() {
+            consider(self.last_diagnostics_log + Duration::from_secs(2));
+        }
+        wait
     }
 
     fn handle_pipeline(&mut self, event: PipelineEvent) {
@@ -1034,9 +1033,53 @@ mod tests {
         CaptureReply, ControlCommand, ControlReply, DEFAULT_PROFILE_SLUG, SettingsController,
     };
 
+    use super::MAX_WAIT;
     use crate::pipeline::state::{Pipeline, PipelineConfig, PipelineEvent};
-    use crate::runtime::test_support::{frame, set_capture, test_runtime};
-    use crate::tray::TrayStatus;
+    use crate::runtime::Runtime;
+    use crate::runtime::RuntimeCommand;
+    use crate::runtime::engines;
+    use crate::runtime::test_support::{HideCount, ShownPanels, frame, set_capture, test_runtime};
+    use crate::tray::{TrayAction, TrayStatus};
+
+    #[test]
+    fn commands_publish_then_wake_the_runtime() {
+        let (runtime, _shown, _hides) = test_runtime();
+
+        runtime
+            .commands
+            .send(RuntimeCommand::Tray(TrayAction::Pause))
+            .unwrap();
+
+        assert!(matches!(
+            runtime.command_rx.try_recv(),
+            Ok(RuntimeCommand::Tray(TrayAction::Pause))
+        ));
+        runtime
+            .wake_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("a command must wake the runtime");
+    }
+
+    #[test]
+    fn a_service_signal_wakes_the_runtime_wait() {
+        let (runtime, _shown, _hides) = test_runtime();
+        let wake = runtime.wake.clone();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            wake.wake();
+        });
+
+        let started = std::time::Instant::now();
+        runtime
+            .wake_rx
+            .recv_timeout(MAX_WAIT)
+            .expect("a producer must wake the runtime");
+        producer.join().unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the runtime waited for the full timeout"
+        );
+    }
 
     #[test]
     fn history_survives_pause_and_settings_changes_and_clears_on_profile_switch() {
@@ -1604,47 +1647,113 @@ mod tests {
         );
     }
 
+    fn wait_runtime() -> (Runtime, ShownPanels, HideCount) {
+        let (mut runtime, shown, hides) = test_runtime();
+        let now = std::time::Instant::now();
+        runtime.last_setup_check = now;
+        runtime.last_local_refresh = now;
+        runtime.last_diagnostics_log = now;
+        (runtime, shown, hides)
+    }
+
+    fn assert_wait_between(runtime: &Runtime, min: u64, max: u64) {
+        let wait = runtime.wait_duration().as_millis() as u64;
+        assert!(
+            (min..=max).contains(&wait),
+            "wait {wait}ms is outside {min}..={max}ms"
+        );
+    }
+
     #[test]
-    fn poll_delay_uses_work_sample_and_deadline() {
-        let (mut runtime, _shown, _hides) = test_runtime();
-        runtime.pipeline = Some(Pipeline::new(PipelineConfig::default()));
-        runtime.pipeline_active = true;
-        runtime.next_sample_due_ms = runtime.now_ms().saturating_add(1_000);
-        assert_eq!(runtime.poll_delay(), std::time::Duration::from_millis(250));
+    fn wait_duration_sleeps_when_nothing_is_pending() {
+        let (runtime, _shown, _hides) = wait_runtime();
+        assert_wait_between(&runtime, 1_900, 2_000);
 
         runtime
             .paused
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(runtime.poll_delay(), std::time::Duration::from_millis(250));
-        runtime
-            .paused
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_wait_between(&runtime, 1_900, 2_000);
+    }
 
+    #[test]
+    fn wait_duration_uses_the_next_sample_and_pipeline_deadlines() {
+        let (mut runtime, _shown, _hides) = wait_runtime();
+        set_capture(&mut runtime, "HDMI-A-1");
+        runtime.pipeline_active = true;
         runtime.next_sample_due_ms = runtime.now_ms();
-        assert_eq!(runtime.poll_delay(), std::time::Duration::from_millis(20));
+        assert_wait_between(&runtime, 0, 5);
 
-        let mut pipeline = Pipeline::new(PipelineConfig::default());
+        runtime.next_sample_due_ms = runtime.now_ms().saturating_add(10_000);
+        let now = runtime.now_ms();
+        let mut pipeline = Pipeline::new(PipelineConfig {
+            settle_ms: 500,
+            ..Default::default()
+        });
         let _ = pipeline.start();
         let _ = pipeline.handle(PipelineEvent::Frame {
-            now_ms: 0,
+            now_ms: now,
             frame: frame(1),
         });
-        assert!(pipeline.needs_active_poll());
+        let _ = pipeline.handle(PipelineEvent::OcrResult {
+            now_ms: now,
+            generation: 1,
+            outcome: Ok(overglot_core::OcrOutcome::Text {
+                text: "Hello there, friend.".into(),
+                confidence: 0.9,
+                language: overglot_core::Language::En,
+                blocks: Vec::new(),
+            }),
+            duration_ms: 5,
+        });
         runtime.pipeline = Some(pipeline);
-        runtime.next_sample_due_ms = runtime.now_ms().saturating_add(1_000);
-        assert_eq!(runtime.poll_delay(), std::time::Duration::from_millis(20));
+        assert_wait_between(&runtime, 400, 600);
+    }
 
-        runtime.pipeline = Some(Pipeline::new(PipelineConfig::default()));
-        let context = overglot_core::TranslationContext::new(Vec::new(), "", "ru").unwrap();
-        let request = overglot_core::TranslationRequest::new("hello", context, 0).unwrap();
-        runtime.translation.as_mut().unwrap().start(
-            request,
-            crate::pipeline::state::TranslationTag {
-                generation: 0,
-                seq: 0,
-                revision: 0,
-            },
+    #[test]
+    fn wait_duration_covers_capture_and_housekeeping_deadlines() {
+        let (mut runtime, _shown, _hides) = wait_runtime();
+        set_capture(&mut runtime, "HDMI-A-1");
+        runtime.capture_last_frame_at = Some(
+            std::time::Instant::now() - std::time::Duration::from_secs(10)
+                + std::time::Duration::from_millis(500),
         );
-        assert_eq!(runtime.poll_delay(), std::time::Duration::from_millis(50));
+        assert_wait_between(&runtime, 400, 600);
+
+        runtime.capture_last_frame_at = None;
+        runtime.capture_connected_at = Some(
+            std::time::Instant::now() - std::time::Duration::from_secs(10)
+                + std::time::Duration::from_millis(500),
+        );
+        assert_wait_between(&runtime, 400, 600);
+
+        runtime.capture_starting = true;
+        runtime.capture_attempt_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(3_600));
+        runtime.capture_connected_at = None;
+        assert_wait_between(&runtime, 0, 5);
+
+        runtime.capture_starting = false;
+        runtime.capture_attempt_started_at = None;
+        runtime.pending_capture_gate = Some((
+            0,
+            std::time::Instant::now() + std::time::Duration::from_millis(500),
+        ));
+        assert_wait_between(&runtime, 400, 600);
+
+        runtime.pending_capture_gate = None;
+        runtime.last_setup_check =
+            std::time::Instant::now() - std::time::Duration::from_millis(1_500);
+        assert_wait_between(&runtime, 400, 600);
+
+        runtime.last_setup_check = std::time::Instant::now();
+        runtime.last_local_refresh = std::time::Instant::now() - engines::PROBE_INTERVAL
+            + std::time::Duration::from_millis(500);
+        assert_wait_between(&runtime, 400, 600);
+
+        runtime.last_local_refresh = std::time::Instant::now();
+        runtime.pipeline = Some(Pipeline::new(PipelineConfig::default()));
+        runtime.last_diagnostics_log =
+            std::time::Instant::now() - std::time::Duration::from_millis(1_500);
+        assert_wait_between(&runtime, 400, 600);
     }
 }

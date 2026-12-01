@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use overglot_core::{Cutout, CutoutError, GeometryError, OutputInfo, Region};
+use overglot_core::{Cutout, CutoutError, GeometryError, OutputInfo, Region, Wake, WakingSender};
 use overglot_i18n::{Key, Language};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -788,8 +788,13 @@ pub struct PickerSession {
 
 impl PickerSession {
     pub fn start(request: PickerRequest) -> Result<Self, PickerError> {
+        Self::start_with_wake(request, Wake::default())
+    }
+
+    pub fn start_with_wake(request: PickerRequest, wake: Wake) -> Result<Self, PickerError> {
         let (setup_tx, setup_rx) = mpsc::sync_channel(1);
         let (result_tx, result_rx) = mpsc::channel();
+        let result_tx = WakingSender::new(result_tx, wake);
         let join = thread::Builder::new()
             .name("overglot-region-picker".into())
             .spawn(move || run_session(request, setup_tx, result_tx))
@@ -869,7 +874,7 @@ impl Drop for PickerSession {
 fn run_session(
     request: PickerRequest,
     setup_tx: SyncSender<Result<Sender<Command>, PickerError>>,
-    result_tx: mpsc::Sender<Result<PickerOutcome, PickerError>>,
+    result_tx: WakingSender<Result<PickerOutcome, PickerError>>,
 ) {
     match setup(request, result_tx.clone()) {
         Ok((command_tx, mut event_loop, mut state)) => {
@@ -904,7 +909,7 @@ fn run_session(
 
 fn setup(
     request: PickerRequest,
-    result_tx: mpsc::Sender<Result<PickerOutcome, PickerError>>,
+    result_tx: WakingSender<Result<PickerOutcome, PickerError>>,
 ) -> Result<(Sender<Command>, EventLoop<'static, State>, State), PickerError> {
     let connection = Connection::connect_to_env()
         .map_err(|error| PickerError::Unavailable(format!("Wayland connection failed: {error}")))?;
@@ -1090,7 +1095,7 @@ struct State {
     scale: u32,
     configured: bool,
     finished: bool,
-    result_tx: mpsc::Sender<Result<PickerOutcome, PickerError>>,
+    result_tx: WakingSender<Result<PickerOutcome, PickerError>>,
     signal: LoopSignal,
     connection: Connection,
 }
@@ -1622,6 +1627,18 @@ smithay_client_toolkit::delegate_dispatch2!(State);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_result_wakes_the_runtime() {
+        let (result_tx, result_rx) = mpsc::channel::<Result<PickerOutcome, PickerError>>();
+        let (wake, wake_rx) = Wake::channel();
+        let result_tx = WakingSender::new(result_tx, wake);
+        result_tx
+            .send(Err(PickerError::Unavailable("closed".into())))
+            .expect("send");
+        assert!(wake_rx.try_recv().is_ok(), "a result must wake the runtime");
+        assert!(result_rx.try_recv().is_ok(), "the result must be published");
+    }
 
     fn render_no_banner(
         width: u32,

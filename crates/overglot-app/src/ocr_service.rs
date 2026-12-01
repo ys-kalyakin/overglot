@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use overglot_core::{Frame, OcrEngine, OcrError, OcrOutcome};
+use overglot_core::{Frame, OcrEngine, OcrError, OcrOutcome, Wake, WakingSender};
 
 pub enum OcrEvent {
     Warmup(Result<(), OcrError>),
@@ -31,8 +31,13 @@ pub struct OcrService {
 
 impl OcrService {
     pub fn start(engine: Box<dyn OcrEngine>) -> Self {
+        Self::start_with_wake(engine, Wake::default())
+    }
+
+    pub fn start_with_wake(engine: Box<dyn OcrEngine>, wake: Wake) -> Self {
         let (jobs, job_rx) = mpsc::sync_channel(4);
         let (event_tx, events) = mpsc::channel();
+        let event_tx = WakingSender::new(event_tx, wake);
         let worker = thread::Builder::new()
             .name("overglot-ocr".into())
             .spawn(move || {
@@ -125,6 +130,24 @@ mod tests {
 
     fn frame() -> Frame {
         Frame::new(1, 1, 8, 8, vec![0u8; 8 * 8 * 4]).unwrap()
+    }
+
+    #[test]
+    fn result_wakes_the_runtime() {
+        let (wake, wake_rx) = Wake::channel();
+        let service = OcrService::start_with_wake(
+            Box::new(FakeEngine {
+                recognitions: Arc::new(AtomicUsize::new(0)),
+                warmups: Arc::new(AtomicUsize::new(0)),
+            }),
+            wake,
+        );
+
+        assert!(service.submit(frame(), 7));
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("OCR result wake");
+        assert!(matches!(service.try_event(), Some(OcrEvent::Result { .. })));
     }
 
     #[test]
