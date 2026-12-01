@@ -20,7 +20,7 @@ rm -rf "$root/docs/book/site"
 mkdir -p "$root/docs/book/site/en" "$root/docs/book/site/ru"
 cp -a "$root/docs/book/en/book/." "$root/docs/book/site/en/"
 cp -a "$root/docs/book/ru/book/." "$root/docs/book/site/ru/"
-cp "$root/docs/book/landing/index.html" "$root/docs/book/site/index.html"
+cp -a "$root/docs/book/landing/." "$root/docs/book/site/"
 touch "$root/docs/book/site/.nojekyll"
 
 echo "Documentation site assembled at docs/book/site/"

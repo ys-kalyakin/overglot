@@ -99,3 +99,15 @@ MIT/Apache-2.0 license. They are included only as local OCR verification
 fixtures; no permission is granted to reuse them in marketing or to
 redistribute them separately. See `tests/fixtures/ocr/README.md` for
 provenance.
+
+## Landing page screenshots
+
+`docs/book/landing/assets/` contains screenshots from *Persona 3 Reload*
+(Atlus/SEGA) and *Grand Theft Auto IV* (Rockstar Games), used only as
+illustrative examples of the overlay. They are not covered by the project's
+MIT/Apache-2.0 license and remain the property of their respective owners.
+Overglot is not affiliated with or endorsed by the rights holders. The
+screenshots will be removed on request.
+
+- Persona 3 Reload: https://p3re.jp/en/
+- Grand Theft Auto IV: https://store.steampowered.com/app/12210/Grand_Theft_Auto_IV/
