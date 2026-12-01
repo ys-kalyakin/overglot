@@ -202,7 +202,144 @@
     .overlay-panel .current { color: #fff; }
     .overlay-panel .pending { color: rgba(255, 255, 255, .45); font-style: italic; }
 
+    .scene-fantasy {
+      background:
+        radial-gradient(80% 55% at 76% 8%, rgba(217, 233, 248, .22), transparent 50%),
+        radial-gradient(60% 45% at 14% 96%, rgba(255, 154, 76, .18), transparent 62%),
+        linear-gradient(180deg, #0a1a2a 0%, #122433 46%, #060c11 100%);
+    }
+    .scene-fantasy .moon {
+      right: 18%; top: 12%; width: 12%;
+      background: radial-gradient(circle at 38% 36%, #fff9e9 0%, #dbe7ee 48%, rgba(219, 231, 238, .08) 72%);
+      box-shadow: 0 0 55px rgba(219, 231, 238, .32);
+    }
+    .scene-fantasy .mtn { position: absolute; left: -10%; width: 120%; background: #0a141d; }
+    .scene-fantasy .mtn-back {
+      bottom: 19%; height: 43%; opacity: .72;
+      clip-path: polygon(0 100%, 0 64%, 9% 42%, 19% 56%, 29% 28%, 41% 52%, 53% 23%, 65% 49%, 77% 31%, 89% 55%, 100% 38%, 100% 100%);
+    }
+    .scene-fantasy .mtn-front {
+      bottom: 0; height: 45%; background: #050b10;
+      clip-path: polygon(0 100%, 0 62%, 12% 45%, 24% 59%, 36% 31%, 48% 56%, 60% 35%, 72% 59%, 84% 43%, 100% 61%, 100% 100%);
+    }
+    .scene-fantasy .castle {
+      position: absolute; left: 17%; bottom: 26%; width: 26%; height: 22%;
+      background: #04090d;
+      clip-path: polygon(0 100%, 0 64%, 6% 64%, 6% 50%, 12% 50%, 12% 64%, 19% 64%, 19% 24%, 23% 24%, 23% 10%, 29% 10%, 29% 24%, 35% 24%, 35% 64%, 43% 64%, 43% 40%, 49% 40%, 49% 64%, 57% 64%, 57% 31%, 63% 31%, 63% 18%, 69% 18%, 69% 31%, 77% 31%, 77% 64%, 85% 64%, 85% 52%, 91% 52%, 91% 64%, 100% 64%, 100% 100%);
+    }
+    .scene-fantasy .pine {
+      position: absolute; bottom: 0; background: #03080b;
+      clip-path: polygon(50% 0, 61% 31%, 55% 31%, 70% 61%, 61% 61%, 82% 100%, 18% 100%, 39% 61%, 30% 61%, 45% 31%, 39% 31%);
+    }
+    .scene-fantasy .p1 { left: 1%; width: 10%; height: 24%; }
+    .scene-fantasy .p2 { left: 8%; width: 7%; height: 17%; }
+    .scene-fantasy .p3 { right: 2%; width: 12%; height: 28%; }
+    .scene-fantasy .p4 { right: 12%; width: 7%; height: 18%; }
+    .scene-fantasy .fog {
+      position: absolute; left: -10%; right: -10%; bottom: 4%; height: 30%;
+      background: linear-gradient(180deg, transparent, rgba(180, 213, 235, .12), transparent);
+      filter: blur(7px);
+    }
+    .scene-fantasy .source-line { top: 45%; }
+    .source-line.en-line {
+      font-family: var(--sans); white-space: normal; text-align: center;
+    }
+
+    .scene-jrpg {
+      background:
+        radial-gradient(circle at 76% 26%, #d61f2c 0 13%, transparent 13.5%),
+        linear-gradient(150deg, #08080b 0%, #170d12 48%, #3a070d 100%);
+    }
+    .scene-jrpg::before {
+      content: ""; position: absolute; inset: -30%;
+      background: repeating-linear-gradient(116deg, rgba(230, 35, 50, .13) 0 10px, transparent 10px 30px);
+      transform: rotate(-4deg);
+    }
+    .scene-jrpg .slash { position: absolute; background: #e32332; opacity: .9; transform: rotate(-18deg); }
+    .scene-jrpg .slash-a { left: -12%; top: 44%; width: 60%; height: 7%; }
+    .scene-jrpg .slash-b { right: -18%; top: 10%; width: 55%; height: 4%; background: #fff; opacity: .8; }
+    .scene-jrpg .halftone {
+      position: absolute; left: 6%; top: 12%; width: 26%; height: 34%;
+      background-image: radial-gradient(rgba(255, 255, 255, .5) 1px, transparent 1.4px);
+      background-size: 7px 7px; opacity: .35;
+    }
+    .scene-jrpg .frame {
+      position: absolute; left: 7%; top: 9%; width: 43%; height: 36%;
+      border-left: 5px solid #fff; border-top: 5px solid #fff;
+      transform: skewX(-13deg); opacity: .82;
+    }
+    .scene-jrpg .city {
+      position: absolute; left: 0; right: 0; bottom: 0; height: 35%; background: #050508;
+      clip-path: polygon(0 100%, 0 58%, 6% 58%, 6% 40%, 12% 40%, 12% 62%, 18% 62%, 18% 30%, 24% 30%, 24% 55%, 31% 55%, 31% 20%, 37% 20%, 37% 48%, 44% 48%, 44% 36%, 50% 36%, 50% 60%, 57% 60%, 57% 26%, 63% 26%, 63% 50%, 70% 50%, 70% 38%, 77% 38%, 77% 62%, 84% 62%, 84% 32%, 90% 32%, 90% 52%, 100% 52%, 100% 100%);
+    }
+    .scene-jrpg .city::after {
+      content: ""; position: absolute; inset: 0;
+      background-image: radial-gradient(rgba(255, 214, 120, .75) 1px, transparent 1.5px);
+      background-size: 17px 23px; opacity: .35;
+    }
+    .scene-jrpg .source-line {
+      top: 49%; padding: .4rem .8rem;
+      border: 2px solid #111; border-radius: 2px;
+      background: #fff; color: #111;
+      box-shadow: 4px 4px 0 #d61f2c;
+      font-weight: 700; white-space: normal;
+    }
+    .scene-jrpg .overlay-panel {
+      border-color: rgba(230, 35, 50, .65); background: rgba(4, 4, 6, .86);
+      box-shadow: 0 12px 34px rgba(0, 0, 0, .5), 0 0 0 1px rgba(230, 35, 50, .18);
+    }
+    .scene-jrpg .pill { border-color: rgba(230, 35, 50, .55); color: #ffd9dc; background: rgba(10, 4, 6, .72); }
+
+    .scene-cyber {
+      background:
+        radial-gradient(55% 45% at 82% 18%, rgba(255, 42, 144, .22), transparent 62%),
+        radial-gradient(45% 38% at 17% 32%, rgba(0, 220, 255, .16), transparent 64%),
+        linear-gradient(180deg, #080512 0%, #120a24 54%, #04030a 100%);
+    }
+    .scene-cyber::before {
+      content: ""; position: absolute; inset: 0;
+      background: repeating-linear-gradient(105deg, rgba(180, 230, 255, .08) 0 1px, transparent 1px 13px);
+      opacity: .65;
+    }
+    .scene-cyber .tower {
+      position: absolute; bottom: 0; background-color: #070611;
+      background-image:
+        repeating-linear-gradient(180deg, rgba(0, 229, 255, .18) 0 2px, transparent 2px 11px),
+        repeating-linear-gradient(90deg, rgba(255, 42, 144, .11) 0 2px, transparent 2px 9px);
+      border-top: 2px solid rgba(0, 229, 255, .22);
+    }
+    .scene-cyber .t1 { left: 2%; width: 11%; height: 48%; }
+    .scene-cyber .t2 { left: 15%; width: 9%; height: 66%; }
+    .scene-cyber .t3 { left: 26%; width: 13%; height: 38%; }
+    .scene-cyber .t4 { right: 20%; width: 10%; height: 56%; border-top-color: rgba(255, 42, 144, .25); }
+    .scene-cyber .t5 { right: 7%; width: 12%; height: 72%; border-top-color: rgba(255, 42, 144, .25); }
+    .scene-cyber .t6 { right: 0; width: 6%; height: 44%; }
+    .scene-cyber .neon { position: absolute; width: 2px; border-radius: 99px; background: #ff2d95; box-shadow: 0 0 14px #ff2d95; }
+    .scene-cyber .n1 { left: 18%; top: 18%; height: 20%; }
+    .scene-cyber .n2 { right: 25%; top: 30%; height: 14%; background: #00e5ff; box-shadow: 0 0 14px #00e5ff; }
+    .scene-cyber .sign {
+      position: absolute; right: 9%; top: 22%; padding: .2rem .35rem;
+      border: 1px solid rgba(255, 42, 144, .6); color: #ffd6ea;
+      background: rgba(10, 3, 14, .66); font: 700 .5rem/1 var(--mono); letter-spacing: .12em;
+      transform: rotate(90deg); transform-origin: right top;
+      box-shadow: 0 0 16px rgba(255, 42, 144, .25);
+    }
+    .scene-cyber .road {
+      position: absolute; left: 0; right: 0; bottom: 0; height: 22%;
+      background: linear-gradient(180deg, rgba(4, 3, 10, .1), #030208 78%);
+    }
+    .scene-cyber .road::before {
+      content: ""; position: absolute; left: 10%; right: 10%; top: 40%; height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(0, 229, 255, .5), rgba(255, 42, 144, .5), transparent);
+      box-shadow: 0 0 12px rgba(0, 229, 255, .35);
+    }
+    .scene-cyber .pill { border-color: rgba(0, 229, 255, .5); color: #bff7ff; }
+    .scene-cyber .inplace-card { background: rgba(6, 5, 12, .86); border: 1px solid rgba(0, 229, 255, .25); }
+    .scene-cyber .inplace-card.dialogue { border-color: rgba(255, 42, 144, .45); }
+    .scene-cyber .inplace-card.name { color: #9df3ff; }
+
     .examples { border-top: 1px solid rgba(34, 48, 73, .6); }
+    .example-note { margin: 1rem 0 0; color: #7f91a9; font-size: .78rem; }
     .example-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1.4rem; }
     .example-card {
       padding: .8rem; border: 1px solid var(--border); border-radius: var(--radius);
@@ -309,6 +446,9 @@
       .command code { white-space: normal; }
       .command .copy { align-self: flex-start; }
       .example-grid, .feature-grid, .stats { grid-template-columns: 1fr; }
+      .scene-fantasy .source-line { top: 30%; }
+      .scene-jrpg .source-line { top: 42%; }
+      .inplace-board { width: 88%; }
       .stats { gap: .2rem; }
       .stat { display: flex; justify-content: space-between; align-items: baseline; text-align: left; padding: .45rem .6rem; border-bottom: 1px solid rgba(34, 48, 73, .5); }
       .stat:last-child { border-bottom: 0; }
@@ -392,68 +532,78 @@
     <section class="examples" id="examples">
       <p class="eyebrow"><span class="en" lang="en">See it in action</span><span class="ru" lang="ru">Как это выглядит</span></p>
       <h2><span class="en" lang="en">Subtitles that stay out of the way.</span><span class="ru" lang="ru">Субтитры, которые не мешают играть.</span></h2>
-      <p class="section-lede en" lang="en">Pick a fixed panel or cover the source cards in place. The overlay is click-through, and long lines grow inside the captured region.</p>
-      <p class="section-lede ru" lang="ru">Выберите фиксированную панель или закрывайте исходные карточки на месте. Оверлей не принимает ввод, а длинные строки растягиваются в пределах захваченной области.</p>
+      <p class="section-lede en" lang="en">Three illustrative scenes inspired by the games we play. No game assets are used — just the overlay doing its job.</p>
+      <p class="section-lede ru" lang="ru">Три иллюстративные сцены по мотивам игр, в которые мы играем. Без игровых ассетов — только оверлей за работой.</p>
 
       <div class="example-grid">
         <article class="example-card">
-          <div class="screen">
+          <div class="screen scene-fantasy">
             <span class="moon" aria-hidden="true"></span>
-            <span class="hill hill-a" aria-hidden="true"></span>
-            <span class="hill hill-b" aria-hidden="true"></span>
-            <span class="hud hud-a" aria-hidden="true"></span>
-            <span class="hud hud-b" aria-hidden="true"></span>
-            <span class="pill">JA → EN</span>
-            <div class="source-line" lang="ja">この村には誰もいない。</div>
-            <div class="overlay-panel">
-              <p class="past">We should leave before the storm.</p>
-              <p class="current">There is no one left in this village.</p>
+            <span class="mtn mtn-back" aria-hidden="true"></span>
+            <span class="mtn mtn-front" aria-hidden="true"></span>
+            <span class="castle" aria-hidden="true"></span>
+            <span class="pine p1" aria-hidden="true"></span>
+            <span class="pine p2" aria-hidden="true"></span>
+            <span class="pine p3" aria-hidden="true"></span>
+            <span class="pine p4" aria-hidden="true"></span>
+            <span class="fog" aria-hidden="true"></span>
+            <span class="pill">EN → RU</span>
+            <div class="source-line en-line" lang="en">The pass is watched. We take the caves.</div>
+            <div class="overlay-panel" lang="ru">
+              <p class="past">Перевал охраняют.</p>
+              <p class="current">До рассвета уйдём через пещеры.</p>
             </div>
           </div>
           <div class="example-caption">
-            <strong><span class="en" lang="en">Panel mode</span><span class="ru" lang="ru">Режим панели</span></strong>
-            <span><span class="en" lang="en">Japanese → English</span><span class="ru" lang="ru">японский → английский</span></span>
+            <strong><span class="en" lang="en">Fantasy RPG</span><span class="ru" lang="ru">Фэнтези-RPG</span></strong>
+            <span><span class="en" lang="en">English → Russian · inspired by The Witcher 3</span><span class="ru" lang="ru">английский → русский · по мотивам The Witcher 3</span></span>
           </div>
         </article>
 
         <article class="example-card">
-          <div class="screen">
-            <span class="moon" aria-hidden="true"></span>
-            <span class="hill hill-a" aria-hidden="true"></span>
-            <span class="hill hill-b" aria-hidden="true"></span>
-            <span class="hud hud-a" aria-hidden="true"></span>
-            <span class="hud hud-b" aria-hidden="true"></span>
+          <div class="screen scene-jrpg">
+            <span class="slash slash-a" aria-hidden="true"></span>
+            <span class="slash slash-b" aria-hidden="true"></span>
+            <span class="halftone" aria-hidden="true"></span>
+            <span class="frame" aria-hidden="true"></span>
+            <span class="city" aria-hidden="true"></span>
             <span class="pill">JA → RU</span>
-            <div class="source-line" lang="ja">北の洞窟で待っている。</div>
-            <div class="overlay-panel">
-              <p class="past">Нам нужно уходить, пока не началась буря.</p>
-              <p class="current">Я буду ждать у пещеры на севере.</p>
+            <div class="source-line" lang="ja">この街に来た理由、まだ覚えてる？</div>
+            <div class="overlay-panel" lang="ru">
+              <p class="past">Город не отпустит.</p>
+              <p class="current">Ты ещё помнишь, зачем сюда приехал?</p>
             </div>
           </div>
           <div class="example-caption">
-            <strong><span class="en" lang="en">Panel mode</span><span class="ru" lang="ru">Режим панели</span></strong>
-            <span><span class="en" lang="en">Japanese → Russian</span><span class="ru" lang="ru">японский → русский</span></span>
+            <strong><span class="en" lang="en">JRPG</span><span class="ru" lang="ru">JRPG</span></strong>
+            <span><span class="en" lang="en">Japanese → Russian · inspired by Persona 5</span><span class="ru" lang="ru">японский → русский · по мотивам Persona 5</span></span>
           </div>
         </article>
 
         <article class="example-card wide">
-          <div class="screen">
-            <span class="moon" aria-hidden="true"></span>
-            <span class="hill hill-a" aria-hidden="true"></span>
-            <span class="hill hill-b" aria-hidden="true"></span>
-            <span class="hud hud-a" aria-hidden="true"></span>
-            <span class="hud hud-b" aria-hidden="true"></span>
-            <span class="pill">IN PLACE</span>
-            <div class="inplace-board">
-              <span class="inplace-card name">Ария</span>
-              <span class="inplace-card name">Путник</span>
-              <span class="inplace-card dialogue">Будь осторожен. Дальше опасно.</span>
-              <span class="inplace-card">Понял.</span>
-              <span class="inplace-card">Кто ты?</span>
+          <div class="screen scene-cyber">
+            <span class="tower t1" aria-hidden="true"></span>
+            <span class="tower t2" aria-hidden="true"></span>
+            <span class="tower t3" aria-hidden="true"></span>
+            <span class="tower t4" aria-hidden="true"></span>
+            <span class="tower t5" aria-hidden="true"></span>
+            <span class="tower t6" aria-hidden="true"></span>
+            <span class="neon n1" aria-hidden="true"></span>
+            <span class="neon n2" aria-hidden="true"></span>
+            <span class="sign" aria-hidden="true">24H</span>
+            <span class="road" aria-hidden="true"></span>
+            <span class="pill">EN → RU</span>
+            <div class="inplace-board" lang="ru">
+              <span class="inplace-card name">Рэй</span>
+              <span class="inplace-card name">Кира</span>
+              <span class="inplace-card dialogue">Доступ к сети есть. Только не шуми.</span>
+              <span class="inplace-card">Подключиться.</span>
+              <span class="inplace-card">Сначала проверить охрану.</span>
             </div>
           </div>
           <div class="example-caption">
             <strong><span class="en" lang="en">In-place mode</span><span class="ru" lang="ru">Режим «Поверх текста»</span></strong>
+            <span><span class="en" lang="en">English → Russian · inspired by Cyberpunk 2077</span><span class="ru" lang="ru">английский → русский · по мотивам Cyberpunk 2077</span></span>
             <ul class="example-points">
               <li><span class="en" lang="en">Names and answer choices stay separate cards.</span><span class="ru" lang="ru">Имена и варианты ответа остаются отдельными карточками.</span></li>
               <li><span class="en" lang="en">Long lines grow inside the captured region.</span><span class="ru" lang="ru">Длинные строки растягиваются в пределах захваченной области.</span></li>
@@ -462,6 +612,10 @@
           </div>
         </article>
       </div>
+      <p class="example-note">
+        <span class="en" lang="en">Illustrative mockups with original dialogue, inspired by genre classics. Not affiliated with or endorsed by the games mentioned.</span>
+        <span class="ru" lang="ru">Иллюстративные макеты с оригинальными репликами по мотивам жанровой классики. Не связаны с упомянутыми играми и не одобрены их правообладателями.</span>
+      </p>
     </section>
 
     <section class="features" id="features">
