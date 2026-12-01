@@ -450,6 +450,22 @@ The Overlay page SHALL show a live preview of the dialogue panel that matches th
 - **WHEN** the preview's current sample needs more lines than `slot_lines`
 - **THEN** the preview wraps it fully and grows the mock panel, while previous samples remain capped and ellipsized
 
+### Requirement: Readable preview when pending content is hidden
+
+When the preview content would render no visible text because its only entry is a pending placeholder and the pending placeholder mode is `none`, the preview SHALL show a current translation sample instead of an empty panel. The fallback SHALL keep the preview usable for inspecting text, color, size, and layout while pending content is hidden.
+
+#### Scenario: Empty pending preview falls back to a current sample
+- **WHEN** the overlay has zero history slots, the preview Pending control is enabled, and the pending placeholder mode is `none`
+- **THEN** the preview displays the current translation sample instead of an empty panel
+
+#### Scenario: Fallback reflects text settings
+- **WHEN** the fallback sample is visible and the user changes font size, font family, or text color
+- **THEN** the preview updates immediately with the new appearance
+
+#### Scenario: Visible pending sample is preserved
+- **WHEN** the pending placeholder mode is `source` or `dots`
+- **THEN** the preview shows the pending sample as before
+
 ### Requirement: Overlay presets and section reset
 The Overlay page SHALL offer the presets `Default`, `Cinema`, `Compact`, and `High contrast`, each setting a coherent group of overlay appearance values within supported ranges. It SHALL offer a reset for each overlay control group and for the whole Overlay section. Presets and resets SHALL NOT change capture, translation, OCR, or credential settings.
 

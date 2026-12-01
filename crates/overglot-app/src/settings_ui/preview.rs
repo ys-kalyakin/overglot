@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 use overglot_core::{
     OutputInfo, OverlayError, OverlayPosition, OverlayStyle, PanelContent, PanelEntry,
-    PanelEntryKind, PixelRect, TextAlign,
+    PanelEntryKind, PixelRect, PlaceholderMode, TextAlign,
 };
 use overglot_i18n::{Key, Language};
 use overglot_overlay::layout::{RenderedOverlay, TextRenderer};
@@ -402,11 +402,14 @@ fn caption(output: &OutputInfo, scale: f32, language: Language) -> String {
 pub(crate) fn build_preview_content(style: &OverlayStyle, state: PreviewState) -> PanelContent {
     let max_slots = style.history_slots.saturating_add(1) as usize;
     if state.show_pending && max_slots == 1 {
-        return PanelContent::new(vec![PanelEntry::new(
-            SAMPLE_PENDING,
-            PanelEntryKind::Pending,
-            true,
-        )]);
+        return visible_preview_content(
+            style,
+            vec![PanelEntry::new(
+                SAMPLE_PENDING,
+                PanelEntryKind::Pending,
+                true,
+            )],
+        );
     }
     let mut entries: Vec<PanelEntry> = Vec::new();
     if state.show_history {
@@ -431,7 +434,29 @@ pub(crate) fn build_preview_content(style: &OverlayStyle, state: PreviewState) -
         let excess = entries.len() - max_slots;
         entries.drain(0..excess);
     }
+    visible_preview_content(style, entries)
+}
+
+fn visible_preview_content(style: &OverlayStyle, mut entries: Vec<PanelEntry>) -> PanelContent {
+    if !entries
+        .iter()
+        .any(|entry| entry_has_visible_text(entry, style))
+    {
+        entries = vec![PanelEntry::current(SAMPLE_CURRENT)];
+    }
     PanelContent::new(entries)
+}
+
+fn entry_has_visible_text(entry: &PanelEntry, style: &OverlayStyle) -> bool {
+    if entry.is_placeholder() {
+        match style.placeholder {
+            PlaceholderMode::Source => !entry.text().trim().is_empty(),
+            PlaceholderMode::Dots => true,
+            PlaceholderMode::None => false,
+        }
+    } else {
+        !entry.text().trim().is_empty()
+    }
 }
 
 pub(crate) fn render_preview(
@@ -566,6 +591,50 @@ mod tests {
         );
         assert_eq!(content.len(), 1);
         assert_eq!(content.entries()[0].kind(), PanelEntryKind::Pending);
+    }
+
+    #[test]
+    fn pending_only_with_hidden_placeholder_falls_back_to_current() {
+        let style = OverlayStyle {
+            history_slots: 0,
+            placeholder: PlaceholderMode::None,
+            ..OverlayStyle::default()
+        };
+        let content = build_preview_content(&style, PreviewState::default());
+        assert_eq!(content.len(), 1);
+        assert_eq!(content.entries()[0].kind(), PanelEntryKind::Current);
+    }
+
+    #[test]
+    fn pending_only_with_visible_source_placeholder_stays_pending() {
+        let style = OverlayStyle {
+            history_slots: 0,
+            placeholder: PlaceholderMode::Source,
+            ..OverlayStyle::default()
+        };
+        let content = build_preview_content(&style, PreviewState::default());
+        assert_eq!(content.len(), 1);
+        assert_eq!(content.entries()[0].kind(), PanelEntryKind::Pending);
+    }
+
+    #[test]
+    fn fallback_preview_renders_text_color_pixels() {
+        let style = OverlayStyle {
+            history_slots: 0,
+            placeholder: PlaceholderMode::None,
+            text_color: overglot_core::Rgba([0xFF, 0x00, 0xFF, 0xFF]),
+            ..OverlayStyle::default()
+        };
+        let mut renderer = TextRenderer::new();
+        let rendered =
+            render_preview(&mut renderer, &style, 1920, PreviewState::default()).unwrap();
+        let expected = style.text_color.0;
+        let count = rendered
+            .pixels
+            .chunks_exact(4)
+            .filter(|pixel| *pixel == expected)
+            .count();
+        assert!(count > 0, "fallback preview contains no text pixels");
     }
 
     #[test]

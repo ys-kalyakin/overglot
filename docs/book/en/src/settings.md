@@ -128,6 +128,10 @@ A live preview shows the result. Moving the panel on screen uses a fullscreen
 session: drag the panel, press **Enter** or double-click to save, or **Esc** or
 right-click to cancel.
 
+When the pending placeholder is **none** and no other entry is visible, the
+preview shows a sample translation so you can still inspect the text settings.
+The live panel stays blank until the translation arrives.
+
 In-place mode has no placement, gap, history, or pending slots. It draws opaque
 cards over the recognized subtitle blocks and requires KWin capture exclusion.
 If exclusion is unavailable, Overglot shows no in-place content and reports the
