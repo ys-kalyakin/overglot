@@ -1,8 +1,9 @@
 # Installation
 
-Overglot ships as a prebuilt archive for Linux x86_64 and can also be built from
-source. In both cases the application installs into a user prefix, normally
-`~/.local`, and keeps its data under the XDG directories.
+Overglot ships as a prebuilt archive and a standalone executable for Linux
+x86_64 and can also be built from source. The archive installs into a user
+prefix, normally `~/.local`; the executable runs in place. Both keep their data
+under the XDG directories.
 
 ## Requirements
 
@@ -55,6 +56,24 @@ overglot
 
 If the desktop icon is missing right after installation, log out and back in
 once, or restart Plasma. KDE caches application icons.
+
+### Portable executable
+
+To run Overglot without installing it, download
+`overglot-<version>-x86_64-unknown-linux-gnu` and `SHA256SUMS`, verify the
+checksum, make the file executable, and run it:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+chmod +x overglot-<version>-x86_64-unknown-linux-gnu
+./overglot-<version>-x86_64-unknown-linux-gnu
+```
+
+The executable is built on Ubuntu 24.04, so it needs glibc 2.39 or newer
+(Ubuntu 24.04+, Debian 13+, Fedora 40+) and the runtime packages listed above.
+It does not install a desktop entry, icon, or menu item; use the archive for
+desktop integration. Configuration, downloaded models, and the translation cache
+still live in the XDG directories, shared with an installed copy.
 
 ## Build from source
 

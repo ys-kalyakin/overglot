@@ -68,6 +68,22 @@ README, third-party notices, and license files. Make sure `~/.local/bin` is on
 overglot
 ```
 
+### Portable executable
+
+To run Overglot without installing it, download
+`overglot-<version>-x86_64-unknown-linux-gnu` and `SHA256SUMS`, verify the
+checksum, make the file executable, and run it:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+chmod +x overglot-<version>-x86_64-unknown-linux-gnu
+./overglot-<version>-x86_64-unknown-linux-gnu
+```
+
+It needs the same runtime packages listed below and glibc 2.39 or newer
+(Ubuntu 24.04+, Debian 13+, Fedora 40+). It does not install a desktop entry,
+icon, or menu item; use the archive when you want desktop integration.
+
 Runtime packages:
 
 | Distribution | Packages |

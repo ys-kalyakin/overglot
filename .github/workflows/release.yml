@@ -35,7 +35,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked -p overglot-app
 
-      - name: Package release archive
+      - name: Package release assets
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           if [ -z "$VERSION" ]; then
@@ -47,20 +47,30 @@ jobs:
             exit 1
           fi
 
-          STAGE="dist/overglot-${VERSION}-x86_64-unknown-linux-gnu"
+          NAME="overglot-${VERSION}-x86_64-unknown-linux-gnu"
+          STAGE="stage/$NAME"
+          ASSET="dist/$NAME"
           PREFIX="$PWD/$STAGE" packaging/install.sh
           rm -f "$STAGE/share/icons/hicolor/icon-theme.cache" \
             "$STAGE/share/applications/mimeinfo.cache"
-          tar -C "$STAGE" -czf "${STAGE}.tar.gz" .
-          (cd dist && sha256sum "overglot-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS)
+          strip "$STAGE/bin/overglot"
+          install -Dm755 "$STAGE/bin/overglot" "$ASSET"
+          PRINTED=$("$ASSET" --version)
+          if [ "$PRINTED" != "overglot ${VERSION}" ]; then
+            echo "error: standalone executable reports '$PRINTED', expected 'overglot ${VERSION}'" >&2
+            exit 1
+          fi
+          tar -C "$STAGE" -czf "${ASSET}.tar.gz" .
+          (cd dist && sha256sum "$NAME.tar.gz" "$NAME" > SHA256SUMS)
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
-      - name: Upload the release archive
+      - name: Upload the release assets
         uses: actions/upload-artifact@v4
         with:
           name: overglot-linux-x86_64
           path: |
             dist/*.tar.gz
+            dist/overglot-*-x86_64-unknown-linux-gnu
             dist/SHA256SUMS
 
       - name: Publish the GitHub release
@@ -70,4 +80,5 @@ jobs:
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
             gh release create "$GITHUB_REF_NAME" --generate-notes --title "Overglot $VERSION"
-          gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --clobber
+          gh release upload "$GITHUB_REF_NAME" \
+            dist/*.tar.gz dist/*-x86_64-unknown-linux-gnu dist/SHA256SUMS --clobber

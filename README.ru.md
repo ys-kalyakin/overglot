@@ -70,6 +70,22 @@ tar -C ~/.local -xf overglot-<version>-x86_64-unknown-linux-gnu.tar.gz
 overglot
 ```
 
+### Переносимый исполняемый файл
+
+Чтобы запустить Overglot без установки, скачайте
+`overglot-<version>-x86_64-unknown-linux-gnu` и `SHA256SUMS`, проверьте
+контрольную сумму, сделайте файл исполняемым и запустите его:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+chmod +x overglot-<version>-x86_64-unknown-linux-gnu
+./overglot-<version>-x86_64-unknown-linux-gnu
+```
+
+Ему нужны те же пакеты для работы, что перечислены ниже, и glibc 2.39 или
+новее (Ubuntu 24.04+, Debian 13+, Fedora 40+). Он не устанавливает ярлык,
+иконку или пункт меню — для интеграции с рабочим столом используйте архив.
+
 Пакеты для работы:
 
 | Дистрибутив | Пакеты |

@@ -14,6 +14,17 @@ The install layout follows the XDG base directory specification:
 | `$XDG_DATA_HOME/overglot/lexicon` | Downloaded English Hunspell dictionary |
 | `$XDG_RUNTIME_DIR/overglot/control.sock` | Single-instance control socket |
 
+## Release assets
+
+A tagged release publishes two downloadable files from the same build:
+
+- `overglot-<version>-x86_64-unknown-linux-gnu.tar.gz` — the staged prefix
+  above. Extracting it into `~/.local` installs the binary, desktop entry, icon,
+  and documentation.
+- `overglot-<version>-x86_64-unknown-linux-gnu` — the stripped binary as a
+  standalone executable. It runs in place and installs no desktop entry, icon,
+  or menu item.
+
 Build and install into the user prefix:
 
 ```sh
