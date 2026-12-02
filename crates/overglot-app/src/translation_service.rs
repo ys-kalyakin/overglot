@@ -10,6 +10,7 @@ use overglot_core::{
 };
 use overglot_translation::client::OpenAiClient;
 use overglot_translation::engine::{ChainFailure, translate_chain};
+use overglot_translation::gigachat::GigaChatClient;
 use overglot_translation::hygiene::clean_output;
 
 use crate::pipeline::state::TranslationTag;
@@ -62,12 +63,32 @@ impl TranslationEvent {
 /// and keeps the rest in a FIFO queue. Cancelling one tag aborts only that
 /// request; cancel-all aborts the whole pool. Each request walks the ordered
 /// engine chain inside one slot, falling through on any engine failure.
+#[derive(Clone)]
+pub enum WarmupClient {
+    OpenAi(OpenAiClient),
+    GigaChat(GigaChatClient),
+}
+
+impl WarmupClient {
+    async fn warmup(&self) {
+        match self {
+            Self::OpenAi(client) => {
+                let _ = client.warmup().await;
+            }
+            Self::GigaChat(client) => {
+                let _ = client.warmup().await;
+            }
+        }
+    }
+}
+
 pub struct TranslationService {
     runtime: Option<tokio::runtime::Runtime>,
     engines: Vec<Arc<dyn Translator>>,
-    /// The openai engine's client for connection warmup, when the chain has
-    /// one. Kept outside the trait objects because warmup is engine-specific.
-    warmup_client: Option<OpenAiClient>,
+    /// The primary network engine's client for connection warmup, when the
+    /// chain has one. Kept outside the trait objects because warmup is
+    /// engine-specific.
+    warmup_client: Option<WarmupClient>,
     deadline: Duration,
     results: mpsc::Receiver<TranslationEvent>,
     result_tx: WakingSender<TranslationEvent>,
@@ -79,7 +100,7 @@ pub struct TranslationService {
 impl TranslationService {
     pub fn new(
         engines: Vec<Arc<dyn Translator>>,
-        warmup_client: Option<OpenAiClient>,
+        warmup_client: Option<WarmupClient>,
         deadline: Duration,
         max_in_flight: usize,
     ) -> Result<Self, TranslationError> {
@@ -94,7 +115,7 @@ impl TranslationService {
 
     pub fn with_wake(
         engines: Vec<Arc<dyn Translator>>,
-        warmup_client: Option<OpenAiClient>,
+        warmup_client: Option<WarmupClient>,
         deadline: Duration,
         max_in_flight: usize,
         wake: Wake,
@@ -127,7 +148,7 @@ impl TranslationService {
     /// one. Failures are ignored by design.
     pub fn warmup(&self) {
         if let (Some(runtime), Some(client)) = (&self.runtime, &self.warmup_client) {
-            let _ = runtime.block_on(client.warmup());
+            runtime.block_on(client.warmup());
         }
     }
 

@@ -344,7 +344,7 @@ impl OpenAiClient {
     }
 }
 
-fn handle_sse_line(
+pub(crate) fn handle_sse_line(
     line: &str,
     content: &mut String,
     sink: &dyn TranslationDeltaSink,

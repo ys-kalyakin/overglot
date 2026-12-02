@@ -10,16 +10,17 @@ retried on the next engine within one overall deadline.
 | Engine | Type | Key | Streaming |
 |---|---|---|---|
 | **OpenAI-compatible** | Any `/chat/completions` endpoint | Optional | Yes |
+| **GigaChat** | Sber GigaChat API | Authorization key | Yes |
 | **Ollama** | Local `/api/chat` server | No | Yes |
 | **DeepL** | DeepL API | Yes | No |
 | **Google Translate** | Public web endpoint | No | No |
 | **Bergamot** | Offline local NMT | No | No |
 
-OpenAI-compatible and Ollama engines are **instruction-capable**: they receive
-game notes, previous context, the translation style, and the untrusted-text
-framing. DeepL, Google, and Bergamot are **plain-text** engines: they receive
-only the recognized text and the language pair. Notes, context, and style have no
-effect on them.
+OpenAI-compatible, GigaChat, and Ollama engines are **instruction-capable**: they
+receive game notes, previous context, the translation style, and the
+untrusted-text framing. DeepL, Google, and Bergamot are **plain-text** engines:
+they receive only the recognized text and the language pair. Notes, context, and
+style have no effect on them.
 
 ## Setting up a provider
 
@@ -41,6 +42,25 @@ OpenAI-compatible chat endpoint:
 
 The DeepSeek preset disables the model's thinking mode. A generic endpoint gets
 standard fields unless **Extra body** adds something.
+
+### GigaChat
+
+GigaChat is a separate engine with a fixed `https://api.giga.chat/v1` endpoint.
+Paste the **authorization key** from the Sber console and choose a model:
+
+- **GigaChat-2-Max** — the default; the best speed/quality balance in the
+  reference tests.
+- **GigaChat-3-Lightning** — the fastest, but it makes more semantic mistakes.
+- **GigaChat-3-Pro**, **GigaChat-2-Pro**, **GigaChat-2**, **GigaChat-3-Ultra** —
+  other available models; you can also enter a custom model name.
+
+The key is exchanged for a short-lived OAuth token in memory and refreshed
+automatically. The Russian Trusted Root CA is trusted only by the GigaChat
+client; other providers keep the system trust store. GigaChat can stay in the
+fallback chain together with an OpenAI-compatible engine. Without a key, only
+the GigaChat attempt fails; capture, OCR, and other engines keep working. Free
+tokens can occasionally answer much more slowly; the normal timeout and
+fallback apply.
 
 ### Ollama
 
@@ -100,8 +120,11 @@ For the OpenAI-compatible engine, the key resolution order is:
 3. `[translation.openai].api_key`.
 
 The environment wins, and a blank environment value is ignored. DeepL uses
-`[translation.deepl].api_key`. Keys are stored with owner-only permissions,
-masked in the UI, and redacted from logs and errors.
+`[translation.deepl].api_key`. GigaChat uses its own key order:
+`GIGACHAT_AUTH_KEY`, then `GIGACHAT_CREDENTIALS`, then
+`[translation.gigachat].auth_key`. The generic and DeepSeek variables are never
+sent to GigaChat. Keys are stored with owner-only permissions, masked in the UI,
+and redacted from logs and errors.
 
 If `api_key_required = true` and no key resolves, translation is disabled with an
 actionable error while capture and OCR keep running. Set it to `false` for a

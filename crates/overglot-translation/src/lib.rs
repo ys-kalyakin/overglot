@@ -11,6 +11,7 @@ pub mod client;
 pub mod credentials;
 pub mod deepl;
 pub mod engine;
+pub mod gigachat;
 pub mod google;
 pub mod hygiene;
 pub mod ollama;

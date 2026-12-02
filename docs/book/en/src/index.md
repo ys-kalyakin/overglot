@@ -14,7 +14,7 @@ captured image never leaves your machine.
 2. The subtitle region you selected is cropped and passed to PP-OCRv6, a local
    OCR engine that supports Japanese and English.
 3. Recognized lines are filtered, grouped, and translated through an
-   OpenAI-compatible API, a local Ollama server, DeepL, Google Translate, or an
+   OpenAI-compatible API, GigaChat, a local Ollama server, DeepL, Google Translate, or an
    offline Bergamot engine.
 4. The translation appears in a passive overlay panel, or directly over the
    recognized text in **In place** mode.

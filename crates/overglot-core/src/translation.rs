@@ -117,16 +117,19 @@ pub enum EngineKind {
     Ollama,
     /// The DeepL API.
     Deepl,
+    /// GigaChat, with its own OAuth credentials and model catalog.
+    GigaChat,
 }
 
 impl EngineKind {
     /// Every kind in a stable order for the settings UI.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::OpenAi,
         Self::Ollama,
         Self::Deepl,
         Self::Google,
         Self::Bergamot,
+        Self::GigaChat,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -136,6 +139,7 @@ impl EngineKind {
             Self::Google => "google",
             Self::Ollama => "ollama",
             Self::Deepl => "deepl",
+            Self::GigaChat => "gigachat",
         }
     }
 
@@ -147,6 +151,7 @@ impl EngineKind {
             Self::Google => "Google Translate",
             Self::Ollama => "Ollama",
             Self::Deepl => "DeepL",
+            Self::GigaChat => "GigaChat",
         }
     }
 
@@ -154,7 +159,7 @@ impl EngineKind {
     /// engines never stream; instruction-capable engines stream when their
     /// own settings enable it.
     pub fn streams(self) -> bool {
-        matches!(self, Self::OpenAi | Self::Ollama)
+        matches!(self, Self::OpenAi | Self::Ollama | Self::GigaChat)
     }
 }
 
@@ -178,6 +183,7 @@ impl FromStr for EngineKind {
             "google" => Ok(Self::Google),
             "ollama" => Ok(Self::Ollama),
             "deepl" => Ok(Self::Deepl),
+            "gigachat" => Ok(Self::GigaChat),
             other => Err(EngineKindError(other.to_owned())),
         }
     }
@@ -430,6 +436,7 @@ mod tests {
     fn only_instruction_capable_engines_stream() {
         assert!(EngineKind::OpenAi.streams());
         assert!(EngineKind::Ollama.streams());
+        assert!(EngineKind::GigaChat.streams());
         assert!(!EngineKind::Deepl.streams());
         assert!(!EngineKind::Google.streams());
         assert!(!EngineKind::Bergamot.streams());

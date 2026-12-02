@@ -6,8 +6,8 @@ Real-time subtitle translation overlay for games on **KDE Plasma Wayland**.
 
 Overglot captures one monitor through the XDG Desktop Portal, recognizes
 Japanese or English subtitles locally with PP-OCRv6, translates them through an
-OpenAI-compatible API, a local Ollama server, DeepL, Google, or offline
-Bergamot, and draws a click-through overlay above the game. It supports panel
+OpenAI-compatible API, GigaChat, a local Ollama server, DeepL, Google, or
+offline Bergamot, and draws a click-through overlay above the game. It supports panel
 and in-place modes, per-game profiles, and an English/Russian interface.
 
 **Documentation:** <https://ys-kalyakin.github.io/overglot/> (English and
@@ -31,8 +31,8 @@ endorsed by Atlus/SEGA; the screenshot will be removed on request.*
 - XDG Desktop Portal with the KDE ScreenCast backend, PipeWire 1.x, and
   GStreamer 1.24+ with `pipewiresrc`, `videorate`, `videoconvert`, and `fdsink`.
 - A Japanese font such as Noto Sans CJK JP and a Cyrillic-capable UI font.
-- A translation provider: an API key, a local OpenAI-compatible endpoint, or
-  offline Bergamot.
+- A translation provider: an API key, a GigaChat authorization key, a local
+  OpenAI-compatible endpoint, or offline Bergamot.
 
 GNOME, wlroots compositors, X11, HDR, Gamescope/Steam Deck, and multiple
 translation regions are **not** supported.

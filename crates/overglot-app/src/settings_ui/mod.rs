@@ -632,6 +632,7 @@ struct SettingsApp {
     runtime_picker: bool,
     runtime_status: Arc<Mutex<String>>,
     api_key_input: String,
+    gigachat_key_input: String,
     deepl_key_input: String,
     /// Whether the target-language picker shows the custom-code field.
     target_language_custom: bool,
@@ -717,6 +718,7 @@ impl SettingsApp {
             runtime_picker: handles.runtime_picker,
             runtime_status: handles.runtime_status,
             api_key_input: String::new(),
+            gigachat_key_input: String::new(),
             deepl_key_input: String::new(),
             target_language_custom: false,
             translation_panel: EngineKind::OpenAi,
@@ -855,6 +857,7 @@ impl SettingsApp {
             languages_confirmed: config.setup.languages_confirmed,
             credential_present: config.primary_engine_ready()
                 || !self.api_key_input.trim().is_empty()
+                || !self.gigachat_key_input.trim().is_empty()
                 || !self.deepl_key_input.trim().is_empty(),
             models_ready: self.models_ready,
         }

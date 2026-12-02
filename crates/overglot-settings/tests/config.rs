@@ -1,11 +1,12 @@
 use std::fs;
 
 use overglot_core::{
-    AdvanceMode, Cutout, OverlayPlacement, PlaceholderMode, Region, SourceLanguage, TextAlign,
-    TextRevealMode, TranslationStyle,
+    AdvanceMode, Cutout, EngineKind, OverlayPlacement, PlaceholderMode, Region, SourceLanguage,
+    TextAlign, TextRevealMode, TranslationStyle,
 };
 use overglot_settings::{
-    CaptureBackendKind, Config, OcrEngineKind, OverlayBackendKind, ProviderPreset, UiLanguage,
+    CaptureBackendKind, Config, GIGACHAT_DEFAULT_MODEL, GIGACHAT_MODELS, OcrEngineKind,
+    OverlayBackendKind, ProviderPreset, UiLanguage,
 };
 
 #[test]
@@ -64,7 +65,77 @@ fn defaults_match_the_design() {
     assert!(config.translation.openai.api_key_required);
     assert_eq!(config.translation.openai.extra_body, None);
     assert_eq!(config.translation.openai.api_key, None);
+    assert_eq!(config.translation.gigachat.model, "GigaChat-2-Max");
+    assert_eq!(config.translation.gigachat.auth_key, None);
     assert_eq!(config.ui.language, UiLanguage::System);
+}
+
+#[test]
+fn gigachat_settings_persist_and_keep_the_model_in_the_cache_identity() {
+    let (mut config, warnings) = Config::parse_str(
+        "[translation]\nengines = [\"gigachat\"]\n\n[translation.gigachat]\nmodel = \"GigaChat-3-Lightning\"\nauth_key = \"test-key\"\n",
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.translation.gigachat.model, "GigaChat-3-Lightning");
+    assert!(config.primary_engine_ready());
+    assert_eq!(
+        config
+            .translation
+            .engine_identity(EngineKind::GigaChat, "ja", "ru", None),
+        "gigachat"
+    );
+    assert_eq!(
+        config.translation.engine_model(EngineKind::GigaChat, None),
+        "GigaChat-3-Lightning"
+    );
+
+    config.translation.gigachat.model = "GigaChat-2-Max".into();
+    assert_eq!(
+        config.translation.engine_model(EngineKind::GigaChat, None),
+        "GigaChat-2-Max"
+    );
+    config.translation.gigachat.auth_key = None;
+    assert!(!config.primary_engine_ready());
+}
+
+#[test]
+fn gigachat_and_openai_coexist_without_overwriting_each_other() {
+    let (config, warnings) = Config::parse_str(
+        "[translation]\nengines = [\"openai\", \"gigachat\"]\n\n[translation.gigachat]\nmodel = \"GigaChat-2-Pro\"\nauth_key = \"giga-key\"\n",
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        config.translation.engines,
+        vec![EngineKind::OpenAi, EngineKind::GigaChat]
+    );
+    assert_eq!(
+        config.translation.openai.base_url,
+        "https://api.deepseek.com"
+    );
+    assert_eq!(config.translation.openai.model, "deepseek-flash");
+    assert_eq!(config.translation.gigachat.model, "GigaChat-2-Pro");
+    assert_eq!(
+        config
+            .translation
+            .engine_identity(EngineKind::OpenAi, "ja", "ru", None),
+        "deepseek"
+    );
+    assert_eq!(
+        config
+            .translation
+            .engine_identity(EngineKind::GigaChat, "ja", "ru", None),
+        "gigachat"
+    );
+}
+
+#[test]
+fn gigachat_model_catalog_keeps_the_default_and_six_known_models() {
+    assert_eq!(GIGACHAT_DEFAULT_MODEL, "GigaChat-2-Max");
+    assert_eq!(GIGACHAT_MODELS.len(), 6);
+    assert!(GIGACHAT_MODELS.contains(&GIGACHAT_DEFAULT_MODEL));
+    assert!(GIGACHAT_MODELS.contains(&"GigaChat-3-Lightning"));
 }
 
 #[test]

@@ -13,6 +13,7 @@ use overglot_i18n::{Key, Language, UiLanguage};
 use overglot_settings::{
     CaptureBackendKind, CredentialSource, DEFAULT_PROFILE_SLUG, OcrEngineKind, OverlayBackendKind,
     ProviderPreset, SettingsDraft, SetupItem, mask_secret, resolve_credential,
+    resolve_gigachat_credential,
 };
 
 use super::{
@@ -295,6 +296,7 @@ impl SettingsApp {
         };
         let style = style_label(config.general.translation_style, self.language);
         let credential = credential_summary(&config, self.language);
+        let gigachat_credential = gigachat_credential_summary(&config, self.language);
         let mut open = false;
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -320,6 +322,13 @@ impl SettingsApp {
             theme::value_row(ui, Key::OverviewStyle.text(self.language), style);
             if chain.contains(&EngineKind::OpenAi) {
                 theme::value_row(ui, Key::ApiKeyTitle.text(self.language), credential);
+            }
+            if chain.contains(&EngineKind::GigaChat) {
+                theme::value_row(
+                    ui,
+                    Key::GigaChatAuthKey.text(self.language),
+                    gigachat_credential,
+                );
             }
         });
         if open {
@@ -420,6 +429,7 @@ impl SettingsApp {
         ui.add_space(12.0);
         match self.translation_panel {
             EngineKind::OpenAi => self.openai_engine_panel(ui),
+            EngineKind::GigaChat => self.gigachat_engine_panel(ui),
             EngineKind::Ollama => self.ollama_engine_panel(ui),
             EngineKind::Deepl => self.deepl_engine_panel(ui),
             EngineKind::Google => self.google_engine_panel(ui),
@@ -644,7 +654,7 @@ impl SettingsApp {
             for (index, kind) in chain.iter().enumerate() {
                 let selected = self.translation_panel == *kind;
                 let row_width = ui.available_width();
-                let row = Frame::new()
+                Frame::new()
                     .fill(if selected {
                         theme::ACCENT_SOFT
                     } else {
@@ -667,11 +677,18 @@ impl SettingsApp {
                             ui.add_space(2.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new(kind.display_name())
-                                        .strong()
-                                        .color(theme::TEXT),
+                                // A row-wide hit area would sit above the move/menu buttons.
+                                let name = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(kind.display_name())
+                                            .strong()
+                                            .color(theme::TEXT),
+                                    )
+                                    .sense(Sense::click()),
                                 );
+                                if name.clicked() {
+                                    configure = Some(*kind);
+                                }
                                 let role = if index == 0 {
                                     Key::EnginePrimary.text(self.language).to_owned()
                                 } else {
@@ -733,14 +750,6 @@ impl SettingsApp {
                             });
                         });
                     });
-                let response = ui.interact(
-                    row.response.rect,
-                    ui.scope_id().with(("engine_row", kind.as_str())),
-                    Sense::click(),
-                );
-                if response.clicked() {
-                    configure = Some(*kind);
-                }
                 ui.add_space(8.0);
             }
             let available: Vec<EngineKind> = EngineKind::ALL
@@ -770,30 +779,42 @@ impl SettingsApp {
             theme::help_text(ui, Key::EngineChainHelp.text(self.language));
         });
 
+        let mut chain_changed = false;
         if let Some(kind) = enable {
-            let chain = overglot_settings::chain_enable(&chain, kind);
-            self.draft.edit(|config| config.translation.engines = chain);
+            let current = self.draft.config().translation.engines.clone();
+            let next = overglot_settings::chain_enable(&current, kind);
+            self.draft.edit(|config| config.translation.engines = next);
             self.translation_panel = kind;
             self.sync_bergamot_pair();
+            chain_changed = true;
         }
         if let Some(kind) = disable {
-            let chain = overglot_settings::chain_disable(&chain, kind);
+            let current = self.draft.config().translation.engines.clone();
+            let next = overglot_settings::chain_disable(&current, kind);
             self.draft
-                .edit(|config| config.translation.engines = chain.clone());
+                .edit(|config| config.translation.engines = next.clone());
             if self.translation_panel == kind
-                && let Some(first) = chain.first()
+                && let Some(first) = next.first()
             {
                 self.translation_panel = *first;
             }
+            chain_changed = true;
         }
         if let Some(kind) = make_primary {
-            let chain = overglot_settings::chain_make_primary(&chain, kind);
-            self.draft.edit(|config| config.translation.engines = chain);
+            let current = self.draft.config().translation.engines.clone();
+            let next = overglot_settings::chain_make_primary(&current, kind);
+            self.draft.edit(|config| config.translation.engines = next);
             self.translation_panel = kind;
+            chain_changed = true;
         }
         for (kind, up) in moves {
-            let chain = overglot_settings::chain_move(&chain, kind, up);
-            self.draft.edit(|config| config.translation.engines = chain);
+            let current = self.draft.config().translation.engines.clone();
+            let next = overglot_settings::chain_move(&current, kind, up);
+            self.draft.edit(|config| config.translation.engines = next);
+            chain_changed = true;
+        }
+        if chain_changed && self.draft.save(&mut self.controller) {
+            let _ = self.send(super::UiCommand::SettingsChanged);
         }
         if let Some(kind) = configure {
             self.translation_panel = kind;
@@ -1029,6 +1050,120 @@ impl SettingsApp {
                 }
             });
             theme::help_text(ui, Key::ApiKeyFooter.text(self.language));
+        });
+    }
+
+    fn gigachat_engine_panel(&mut self, ui: &mut egui::Ui) {
+        let provider = self.draft.config().translation.gigachat.clone();
+        let mut model = provider.model.clone();
+        let model_error = if self.draft.last_error_field() == Some("translation.gigachat.model") {
+            self.draft.last_error_message()
+        } else {
+            None
+        };
+        let resolved = resolve_gigachat_credential(provider.auth_key.as_ref());
+        let stored = resolved.as_ref().map(|resolved| {
+            Key::CredentialStored.format(
+                self.language,
+                &[
+                    ("key", &resolved.masked()),
+                    (
+                        "source",
+                        credential_source_label(resolved.source(), self.language),
+                    ),
+                ],
+            )
+        });
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                Key::GigaChatTitle.text(self.language),
+                Some(Key::GigaChatHelp.text(self.language)),
+            );
+            ui.add_space(8.0);
+            ui.label(RichText::new(Key::BaseUrl.text(self.language)).color(theme::MUTED));
+            ui.label(
+                RichText::new(overglot_settings::GIGACHAT_BASE_URL)
+                    .monospace()
+                    .color(theme::TEXT),
+            );
+            theme::help_text(ui, Key::GigaChatEndpointHelp.text(self.language));
+            ui.add_space(8.0);
+            ui.label(RichText::new(Key::Model.text(self.language)).color(theme::MUTED));
+            let mut model_changed = false;
+            egui::ComboBox::from_id_salt("gigachat_model")
+                .selected_text(model.clone())
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for known in overglot_settings::GIGACHAT_MODELS {
+                        model_changed |= ui
+                            .selectable_value(&mut model, known.to_owned(), known)
+                            .changed();
+                    }
+                });
+            model_changed |= ui
+                .add(
+                    TextEdit::singleline(&mut model)
+                        .desired_width(260.0)
+                        .hint_text(overglot_settings::GIGACHAT_DEFAULT_MODEL),
+                )
+                .changed();
+            if model_changed {
+                let value = model.trim().to_owned();
+                self.draft.edit(move |config| {
+                    config.translation.gigachat.model = value;
+                });
+            }
+            if let Some(error) = &model_error {
+                ui.label(RichText::new(error).small().color(theme::ERROR));
+            }
+            theme::help_text(ui, Key::GigaChatModelHelp.text(self.language));
+            ui.add_space(12.0);
+            theme::section_title(
+                ui,
+                Key::GigaChatAuthKey.text(self.language),
+                Some(Key::GigaChatAuthKeyHelp.text(self.language)),
+            );
+            if let Some(stored) = &stored {
+                ui.label(RichText::new(stored).small().color(theme::SUCCESS));
+            } else {
+                ui.label(
+                    RichText::new(Key::CredentialMissing.text(self.language))
+                        .small()
+                        .color(theme::WARNING),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.gigachat_key_input)
+                        .password(true)
+                        .hint_text("GIGACHAT_AUTH_KEY")
+                        .desired_width(300.0),
+                );
+                let can_save = !self.gigachat_key_input.trim().is_empty();
+                if ui
+                    .add_enabled(can_save, Button::new(Key::SaveKey.text(self.language)))
+                    .clicked()
+                {
+                    let key = self.gigachat_key_input.trim().to_owned();
+                    self.draft
+                        .edit(|config| config.translation.gigachat.auth_key = Some(key.into()));
+                    if self.draft.save(&mut self.controller) {
+                        self.gigachat_key_input.clear();
+                        let _ = self.send(super::UiCommand::SettingsChanged);
+                        self.status = Some(Key::KeySaved.text(self.language).to_owned());
+                    }
+                }
+                if ui.button(Key::RemoveSavedKey.text(self.language)).clicked() {
+                    self.draft
+                        .edit(|config| config.translation.gigachat.auth_key = None);
+                    if self.draft.save(&mut self.controller) {
+                        self.gigachat_key_input.clear();
+                        let _ = self.send(super::UiCommand::SettingsChanged);
+                        self.status = Some(Key::KeyRemoved.text(self.language).to_owned());
+                    }
+                }
+            });
         });
     }
 
@@ -2840,6 +2975,22 @@ fn credential_summary(config: &overglot_settings::Config, language: Language) ->
         None if !config.translation.openai.api_key_required => {
             Key::CredentialNotRequiredShort.text(language).to_owned()
         }
+        None => Key::CredentialNotSetShort.text(language).to_owned(),
+    }
+}
+
+fn gigachat_credential_summary(config: &overglot_settings::Config, language: Language) -> String {
+    match resolve_gigachat_credential(config.translation.gigachat.auth_key.as_ref()) {
+        Some(credential) => Key::CredentialStored.format(
+            language,
+            &[
+                ("key", &credential.masked()),
+                (
+                    "source",
+                    credential_source_label(credential.source(), language),
+                ),
+            ],
+        ),
         None => Key::CredentialNotSetShort.text(language).to_owned(),
     }
 }

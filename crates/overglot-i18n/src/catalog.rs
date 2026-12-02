@@ -467,6 +467,12 @@ catalog! {
     TranslationAdvancedNote => "Таймаут и число одновременных запросов — в разделе «Дополнительно».", "Timeout and concurrency live in Advanced.";
     OpenAIEngineTitle => "OpenAI-совместимый движок", "OpenAI-compatible engine";
     OpenAIEngineHelp => "Любой сервер с OpenAI-совместимым /chat/completions.", "Any server with an OpenAI-compatible /chat/completions.";
+    GigaChatTitle => "GigaChat", "GigaChat";
+    GigaChatHelp => "Перевод через API GigaChat. Нужен ключ авторизации из кабинета Сбера; модель выбирается отдельно.", "Translation through the GigaChat API. Requires an authorization key from Sber; the model is selected separately.";
+    GigaChatAuthKey => "Ключ авторизации", "Authorization key";
+    GigaChatAuthKeyHelp => "Ключ авторизации GigaChat хранится только в конфиге с правами владельца и никогда не показывается целиком.", "The GigaChat authorization key is stored only in an owner-only config and is never shown in full.";
+    GigaChatModelHelp => "Модель GigaChat, которая выполняет перевод. Смена модели меняет ключ кэша.", "The GigaChat model that performs translation. Changing it changes the cache key.";
+    GigaChatEndpointHelp => "Адрес API GigaChat фиксирован; изменить можно только модель.", "The GigaChat API endpoint is fixed; only the model can be changed.";
     OpenAiPresetDeepSeek => "DeepSeek preset", "DeepSeek preset";
     OpenAiPresetGeneric => "Generic endpoint", "Generic endpoint";
     OpenAiPresetGenericButton => "Универсальный", "Generic";

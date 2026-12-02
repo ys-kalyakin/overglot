@@ -203,6 +203,7 @@ pub struct TranslationConfig {
     /// primary engine; kinds are unique.
     pub engines: Vec<EngineKind>,
     pub openai: OpenAiConfig,
+    pub gigachat: GigaChatConfig,
     pub ollama: OllamaConfig,
     pub deepl: DeeplConfig,
     pub google: GoogleConfig,
@@ -215,6 +216,7 @@ impl Default for TranslationConfig {
             max_in_flight: 3,
             engines: vec![EngineKind::OpenAi],
             openai: OpenAiConfig::default(),
+            gigachat: GigaChatConfig::default(),
             ollama: OllamaConfig::default(),
             deepl: DeeplConfig::default(),
             google: GoogleConfig::default(),
@@ -241,6 +243,7 @@ impl TranslationConfig {
     ) -> String {
         match kind {
             EngineKind::OpenAi => self.openai.provider_id(),
+            EngineKind::GigaChat => "gigachat".to_owned(),
             EngineKind::Ollama => {
                 format!(
                     "ollama:{}:{}",
@@ -262,6 +265,7 @@ impl TranslationConfig {
     pub fn engine_model(&self, kind: EngineKind, bergamot_package: Option<&str>) -> String {
         match kind {
             EngineKind::OpenAi => self.openai.model.clone(),
+            EngineKind::GigaChat => self.gigachat.model.clone(),
             EngineKind::Ollama => self.ollama.model.clone(),
             EngineKind::Bergamot => bergamot_package.unwrap_or("missing").to_owned(),
             EngineKind::Deepl | EngineKind::Google => String::new(),
@@ -409,6 +413,35 @@ impl OpenAiConfig {
     }
 }
 
+/// GigaChat's endpoint is fixed; only the model and the authorization key are
+/// user choices.
+pub const GIGACHAT_BASE_URL: &str = "https://api.giga.chat/v1";
+pub const GIGACHAT_DEFAULT_MODEL: &str = "GigaChat-2-Max";
+pub const GIGACHAT_MODELS: [&str; 6] = [
+    "GigaChat-2",
+    "GigaChat-2-Max",
+    "GigaChat-2-Pro",
+    "GigaChat-3-Lightning",
+    "GigaChat-3-Pro",
+    "GigaChat-3-Ultra",
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GigaChatConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_key: Option<SecretString>,
+    pub model: String,
+}
+
+impl Default for GigaChatConfig {
+    fn default() -> Self {
+        Self {
+            auth_key: None,
+            model: GIGACHAT_DEFAULT_MODEL.to_owned(),
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -503,6 +536,13 @@ impl Config {
                 !self.translation.openai.api_key_required
                     || overglot_core::resolve_key(self.translation.openai.api_key.as_ref())
                         .is_some()
+            }
+            EngineKind::GigaChat => {
+                crate::credentials::resolve_gigachat_credential(
+                    self.translation.gigachat.auth_key.as_ref(),
+                )
+                .is_some()
+                    && !self.translation.gigachat.model.trim().is_empty()
             }
             EngineKind::Deepl => self
                 .translation
@@ -1086,6 +1126,20 @@ impl Config {
             .and_then(|raw| raw.api_key.as_deref())
             .and_then(non_empty)
             .map(SecretString::new);
+        let gigachat_model = raw
+            .translation
+            .gigachat
+            .as_ref()
+            .map(|raw| raw.model.trim().to_owned())
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| default.translation.gigachat.model.clone());
+        let gigachat_auth_key = raw
+            .translation
+            .gigachat
+            .as_ref()
+            .and_then(|raw| raw.auth_key.as_deref())
+            .and_then(non_empty)
+            .map(SecretString::new);
         let (provider, provider_prefix) = match raw.translation.openai {
             Some(openai) => (openai, "translation.openai"),
             None => match raw.translation.deepseek {
@@ -1247,6 +1301,10 @@ impl Config {
                     api_key_required,
                     extra_body,
                     api_key,
+                },
+                gigachat: GigaChatConfig {
+                    auth_key: gigachat_auth_key,
+                    model: gigachat_model,
                 },
                 ollama: OllamaConfig {
                     host: ollama_host,
@@ -1473,6 +1531,14 @@ impl Config {
             return Err(invalid(
                 "translation.ollama.model",
                 "must not be empty while the ollama engine is enabled",
+            ));
+        }
+        if self.translation.engines.contains(&EngineKind::GigaChat)
+            && self.translation.gigachat.model.trim().is_empty()
+        {
+            return Err(invalid(
+                "translation.gigachat.model",
+                "must not be empty while the gigachat engine is enabled",
             ));
         }
         Ok(())
@@ -1982,6 +2048,7 @@ struct RawTranslation {
     openai: Option<RawOpenAi>,
     ollama: Option<RawOllama>,
     deepl: Option<RawDeepl>,
+    gigachat: Option<RawGigaChat>,
     /// Reserved; parsed so an unknown-key future stays forward-compatible.
     google: Option<toml::Table>,
     /// Reserved; parsed so an unknown-key future stays forward-compatible.
@@ -1998,6 +2065,7 @@ impl Default for RawTranslation {
             openai: None,
             ollama: None,
             deepl: None,
+            gigachat: None,
             google: None,
             bergamot: None,
             deepseek: None,
@@ -2028,6 +2096,23 @@ impl Default for RawOllama {
 #[serde(default)]
 struct RawDeepl {
     api_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawGigaChat {
+    auth_key: Option<String>,
+    model: String,
+}
+
+impl Default for RawGigaChat {
+    fn default() -> Self {
+        let config = GigaChatConfig::default();
+        Self {
+            auth_key: config.auth_key.map(|key| key.expose().to_owned()),
+            model: config.model,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

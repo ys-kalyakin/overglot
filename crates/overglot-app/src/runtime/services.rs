@@ -16,10 +16,11 @@ use overglot_ocr::engine::PpOcrV6Engine;
 use overglot_ocr::lexicon;
 use overglot_ocr::lexicon_install::{LexiconInstaller, LexiconManifest, default_lexicon_root};
 use overglot_ocr::models::ModelManager;
-use overglot_settings::{ProviderPreset, resolve_credential};
+use overglot_settings::{ProviderPreset, resolve_credential, resolve_gigachat_credential};
 use overglot_translation::{
     client::{OpenAiClient, OpenAiClientConfig, OpenAiPreset},
     deepl::{DeeplClient, DeeplTranslator},
+    gigachat::{GigaChatClient, GigaChatClientConfig, GigaChatTranslator},
     google::{GoogleClient, GoogleTranslator},
     ollama::{OllamaClient, OllamaClientConfig, OllamaTranslator},
     prompt::PromptBuilder,
@@ -32,7 +33,7 @@ use super::commands::RuntimeCommand;
 use crate::kwin::KwinCaptureExclusion;
 use crate::ocr_service::{OcrEvent, OcrService};
 use crate::pipeline::state::{HistoryEvent, PipelineAction, PipelineEvent};
-use crate::translation_service::{TranslationEvent, TranslationService};
+use crate::translation_service::{TranslationEvent, TranslationService, WarmupClient};
 
 pub(super) enum LatestOverlay {
     Panel(PanelContent),
@@ -133,7 +134,7 @@ impl Runtime {
         for kind in translation.engines.clone() {
             match build_engine(&config, kind, &mut self.redactions) {
                 Ok(built) => {
-                    if kind == EngineKind::OpenAi {
+                    if matches!(kind, EngineKind::OpenAi | EngineKind::GigaChat) {
                         warmup_client = built.client.clone();
                     }
                     engines.push(built.engine);
@@ -641,7 +642,7 @@ impl Runtime {
 /// trait object: the openai client for connection warmup.
 struct BuiltEngine {
     engine: Arc<dyn Translator>,
-    client: Option<OpenAiClient>,
+    client: Option<WarmupClient>,
 }
 
 /// Builds one engine of the configured chain. `Err` carries an actionable
@@ -697,7 +698,39 @@ fn build_engine(
             ));
             Ok(BuiltEngine {
                 engine,
-                client: Some(client),
+                client: Some(WarmupClient::OpenAi(client)),
+            })
+        }
+        EngineKind::GigaChat => {
+            let provider = &config.translation.gigachat;
+            let credential = resolve_gigachat_credential(provider.auth_key.as_ref());
+            let Some(credential) = credential else {
+                return Err(
+                    "the GigaChat engine needs an authorization key; set it in the translation settings"
+                        .into(),
+                );
+            };
+            redactions.add_secret(credential.secret());
+            let client = GigaChatClient::new(
+                GigaChatClientConfig {
+                    model: provider.model.clone(),
+                    timeout: Duration::from_millis(config.translation.openai.timeout_ms),
+                    ..GigaChatClientConfig::default()
+                },
+                credential.secret().clone(),
+            )
+            .map_err(|error| error.to_string())?;
+            let engine = Arc::new(GigaChatTranslator::new(
+                client.clone(),
+                PromptBuilder::new(
+                    config.translation.openai.context_lines,
+                    config.translation.openai.min_context_chars,
+                    config.general.translation_style,
+                ),
+            ));
+            Ok(BuiltEngine {
+                engine,
+                client: Some(WarmupClient::GigaChat(client)),
             })
         }
         EngineKind::Ollama => {
@@ -828,18 +861,36 @@ mod tests {
         HistoryEvent, Pipeline, PipelineAction, PipelineConfig, PipelineEvent, PipelineState,
     };
     use overglot_core::{
-        HistoryEntry, InPlaceBlock, InPlaceContent, Language, OcrOutcome, OverlayError,
+        EngineKind, HistoryEntry, InPlaceBlock, InPlaceContent, Language, OcrOutcome, OverlayError,
         OverlayEvent, OverlayMode, PanelContent, PanelEntry, PixelRect,
     };
     use overglot_i18n::Language as UiLanguage;
     use overglot_ocr::lexicon_install::{LexiconInstaller, LexiconManifest};
     use std::time::Duration;
 
-    use super::{ensure_lexicon_with, verify_ocr_models};
+    use super::{build_engine, ensure_lexicon_with, verify_ocr_models};
     use crate::runtime::test_support::{
         fake_history_reader, frame, test_mapping, test_runtime, test_runtime_with_in_place_overlay,
         test_runtime_with_overlay,
     };
+
+    #[test]
+    fn gigachat_builds_with_its_own_credential_and_reports_the_kind() {
+        let mut config = overglot_settings::Config::default();
+        config.translation.gigachat.auth_key = Some(overglot_core::SecretString::new("test-key"));
+        config.translation.gigachat.model = "GigaChat-3-Lightning".to_owned();
+        let mut redactions = overglot_core::RedactionRegistry::default();
+        let built = build_engine(&config, EngineKind::GigaChat, &mut redactions)
+            .expect("the GigaChat engine builds");
+        assert_eq!(built.engine.kind(), EngineKind::GigaChat);
+
+        config.translation.gigachat.auth_key = None;
+        let error = match build_engine(&config, EngineKind::GigaChat, &mut redactions) {
+            Ok(_) => panic!("a missing GigaChat key must not build"),
+            Err(error) => error,
+        };
+        assert!(error.contains("authorization key"), "{error}");
+    }
 
     #[test]
     fn a_same_size_model_change_fails_load_verification() {

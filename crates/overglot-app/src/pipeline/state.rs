@@ -2242,7 +2242,7 @@ impl Pipeline {
         language: Language,
     ) -> CacheKey {
         match slot.kind {
-            EngineKind::OpenAi | EngineKind::Ollama => cache_key(
+            EngineKind::OpenAi | EngineKind::Ollama | EngineKind::GigaChat => cache_key(
                 request,
                 language,
                 slot.kind,

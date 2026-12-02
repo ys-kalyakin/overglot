@@ -1,6 +1,8 @@
 use overglot_core::{CredentialOrigin, SecretString};
 
-pub use overglot_core::{DEEPSEEK_API_KEY_ENV, TRANSLATION_API_KEY_ENV};
+pub use overglot_core::{
+    DEEPSEEK_API_KEY_ENV, GIGACHAT_AUTH_KEY_ENV, GIGACHAT_CREDENTIALS_ENV, TRANSLATION_API_KEY_ENV,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialSource {
@@ -70,6 +72,35 @@ pub fn resolve_credential_with(
     })
 }
 
+/// GigaChat uses its own authorization key; generic and DeepSeek keys must
+/// never be sent to Sber's OAuth endpoint.
+pub fn resolve_gigachat_credential(
+    configured: Option<&SecretString>,
+) -> Option<ResolvedCredential> {
+    resolve_gigachat_credential_with(configured, |name| std::env::var(name).ok())
+}
+
+pub fn resolve_gigachat_credential_with(
+    configured: Option<&SecretString>,
+    environment: impl Fn(&str) -> Option<String>,
+) -> Option<ResolvedCredential> {
+    let from_env = [GIGACHAT_AUTH_KEY_ENV, GIGACHAT_CREDENTIALS_ENV]
+        .into_iter()
+        .find_map(|name| environment(name).filter(|value| !value.trim().is_empty()));
+    if let Some(value) = from_env {
+        return Some(ResolvedCredential {
+            secret: SecretString::new(value.trim().to_owned()),
+            source: CredentialSource::Environment,
+        });
+    }
+    let configured = configured?;
+    let trimmed = configured.expose().trim();
+    (!trimmed.is_empty()).then(|| ResolvedCredential {
+        secret: SecretString::new(trimmed.to_owned()),
+        source: CredentialSource::Config,
+    })
+}
+
 /// Masks all but a short prefix and suffix. Short values are fully hidden.
 pub fn mask_secret(secret: &str) -> String {
     let chars: Vec<char> = secret.chars().collect();
@@ -134,6 +165,37 @@ mod tests {
         assert!(resolve_credential_with(None, |_| None).is_none());
         let empty = SecretString::new(" ");
         assert!(resolve_credential_with(Some(&empty), |_| None).is_none());
+    }
+
+    #[test]
+    fn gigachat_uses_only_its_own_environment_variables() {
+        let configured = SecretString::new("giga-config-key");
+        let resolved = resolve_gigachat_credential_with(Some(&configured), |name| {
+            (name == GIGACHAT_CREDENTIALS_ENV).then(|| "giga-env-key".to_owned())
+        })
+        .expect("gigachat credential");
+        assert_eq!(resolved.source(), CredentialSource::Environment);
+        assert_eq!(resolved.secret().expose(), "giga-env-key");
+
+        assert!(
+            resolve_gigachat_credential_with(None, |name| {
+                (name == TRANSLATION_API_KEY_ENV || name == DEEPSEEK_API_KEY_ENV)
+                    .then(|| "wrong-key".to_owned())
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn gigachat_auth_key_wins_over_credentials_and_config() {
+        let configured = SecretString::new("giga-config-key");
+        let resolved = resolve_gigachat_credential_with(Some(&configured), |name| match name {
+            GIGACHAT_AUTH_KEY_ENV => Some("giga-auth-key".to_owned()),
+            GIGACHAT_CREDENTIALS_ENV => Some("giga-credentials-key".to_owned()),
+            _ => None,
+        })
+        .expect("gigachat credential");
+        assert_eq!(resolved.secret().expose(), "giga-auth-key");
     }
 
     #[test]

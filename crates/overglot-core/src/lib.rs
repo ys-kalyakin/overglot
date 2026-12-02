@@ -23,8 +23,8 @@ mod wake;
 pub use capture::{CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, FrameSource};
 pub use color::{ColorError, Rgba};
 pub use credentials::{
-    CredentialOrigin, DEEPSEEK_API_KEY_ENV, TRANSLATION_API_KEY_ENV, environment_key,
-    environment_key_with, resolve_key, resolve_key_with,
+    CredentialOrigin, DEEPSEEK_API_KEY_ENV, GIGACHAT_AUTH_KEY_ENV, GIGACHAT_CREDENTIALS_ENV,
+    TRANSLATION_API_KEY_ENV, environment_key, environment_key_with, resolve_key, resolve_key_with,
 };
 pub use frame::{Frame, FrameError};
 pub use geometry::{
