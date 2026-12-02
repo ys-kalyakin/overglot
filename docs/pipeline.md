@@ -42,7 +42,9 @@ Actions:
 
 The runtime runs OCR on a blocking worker, submits translation requests to the
 concurrent pool, cancels a single line or the whole pool, and forwards results
-with their tag.
+with their tag. A request older than six seconds is abandoned by the watchdog:
+its slot is freed, the affected line fails, and queued lines continue. Late
+results for an abandoned tag are ignored.
 
 ## Line table
 
@@ -349,7 +351,10 @@ not block others.
 
 - `frames_seen`, `frames_skipped_unchanged`, `frames_skipped_paused`,
   `frames_skipped_idle`;
-- `ocr_runs`, `ocr_errors`, `last_ocr_ms`;
+- `ocr_runs`, `ocr_dispatched`, `ocr_errors`, `last_ocr_ms`,
+  `ocr_skipped_stable`, `ocr_skipped_no_text`, `ocr_deferred_busy`,
+  `ocr_mode`, `ocr_intervals_ms`, `average_ocr_interval_ms`,
+  `ocr_interval_p95_ms`;
 - `translation_requests`, `translation_errors`, `last_translation_ms`;
 - `cache_hits`, `disk_cache_hits`, `fuzzy_cache_hits`, `fuzzy_cache_misses`,
   `last_fuzzy_similarity`, `late_results`, `no_text`,
@@ -362,43 +367,52 @@ not block others.
   `line_fragments_unmatched`;
 - `display_queue_depth`, `display_wait_ms`, `display_drops`;
 - `translation_in_flight`, `translation_queued`, `requests_cancelled`;
-- `last_skip_reason` (`paused`, `unchanged`, `ocr-busy`, `provisional`,
-  `duplicate`, `short`, `truncated`, `phrase`, `filtered`, `idle-lock`);
+- `last_skip_reason` (`paused`, `unchanged`, `ocr-busy`, `no-text-backoff`,
+  `provisional`, `duplicate`, `short`, `truncated`, `phrase`, `filtered`,
+  `idle-lock`);
 - `idle_lock_enters`, `idle_lock_exits`, `idle_time_ms`, `idle_lock_active`,
   `cadence_transitions`, `fast_bursts`.
 
-## Static-content idle mode
+## Adaptive OCR
 
-Enabled per game profile (off by default). Entry is text-driven: when
-recognized text stays similar across `idle_passes` consecutive OCR passes
-(similarity ≥ `idle_text_similarity`), the pipeline enters an idle lock. OCR
-dispatch stops, queued frames are dropped, and no new translation requests are
-made, while the tick machinery keeps running: settling, display, linger, and
-in-flight translations complete normally. The overlay keeps its last state —
-the lock is not a pause.
+Adaptive OCR is enabled per game profile and on by default; an explicit
+`static_content_idle = false` keeps the old fixed-cadence behavior and is the
+high-CPU choice. Entry is text-driven: when recognized text stays similar
+across `idle_passes` consecutive OCR passes (similarity ≥
+`idle_text_similarity`), the pipeline enters a stable-text lock. OCR dispatch
+stops and no new translation requests are made, while the tick machinery keeps
+running: settling, display, linger, and in-flight translations complete normally.
+The overlay keeps its last state — the lock is not a pause.
 
-Release is change-driven with hysteresis. A frame whose change score (the
-graded fraction of differing samples behind the frame gate) exceeds
-`idle_unlock_threshold` latches a pending release; the lock opens at the first
-frame or tick where the minimum idle time (`idle_min_ms`) has also passed, the
-gate is reset so the changed content is OCR'd immediately, and the last overlay
-state stays visible until new translations arrive. Scores between
-`idle_enter_threshold` and `idle_unlock_threshold` hold the current state, so
-borderline noise cannot cycle the lock.
+Change detection is focused on the subtitle band. The band is the union of the
+last recognized block rectangles plus one line-height of margin (at least
+24 px), clamped to the frame. The whole region is compared when there are no
+blocks or the region is at most four line heights tall. Motion outside the band
+does not dispatch OCR.
 
-While the idle mode is enabled the sampling cadence adapts through the same
-score. Quiet samples (score ≤ `idle_enter_threshold`) stretch the interval
-through an active/idle/deep-idle ladder (`idle_sample_ms`,
-`idle_deep_sample_ms`); a real change after deep stillness starts a
-fast-detection burst of `idle_burst_samples` samples at the active interval so
-the start of a new dialogue is not missed. The capture session and fps are
-untouched; only `poll_capture` paces its frame forwarding. With the mode
-disabled the interval stays at the active fps period.
+A changed frame dispatches immediately. At most one OCR run is in flight, and a
+completion never starts a back-to-back pass. If OCR was busy when a change
+arrived, the next captured frame supplies fresh pixels; the old frame is not
+queued. After a no-text result, changed frames may probe at most once per
+second, and a static scene probes nothing. The last band is kept for one
+immediate retry when a new line appears in it. A text result clears the
+backoff.
+
+Release requires a band change, a quiet band, and the minimum idle time
+(`idle_min_ms`) before the lock opens and the current frame is dispatched. This
+prevents a partially revealed line from unlocking on every intermediate frame.
+Scores between `idle_enter_threshold` and `idle_unlock_threshold` hold the
+current state, so borderline noise cannot cycle the lock.
+
+The idle/deep intervals (`idle_sample_ms`, `idle_deep_sample_ms`) are OCR probe
+intervals, not capture intervals. Capture forwarding keeps the configured fps
+and observes every frame; a real change after deep stillness starts a
+fast-detection burst of `idle_burst_samples` probes at the active interval.
 
 Manual pause overrides the lock: pause hides the overlay as usual, and both
 pause and resume, region changes, settings changes, source end, and shutdown
-clear the lock and the pass streak. Pause/resume, profile switches, and
-settings changes also reset the ladder.
+clear the lock, the band, and the pass streak. Pause/resume, profile switches,
+and settings changes also reset the ladder.
 
 ## Tests
 

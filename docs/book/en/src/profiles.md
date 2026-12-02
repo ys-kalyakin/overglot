@@ -14,7 +14,7 @@ profiles, or duplicate an existing one.
 | Source and target language | Translation provider, endpoint, and key |
 | Game notes and translation style | OCR models and engine paths |
 | Advance mode and text reveal | Capture FPS |
-| Static-content idle switch | Pipeline timings |
+| Adaptive OCR switch | Pipeline timings |
 | Custom OCR filter patterns | Font, colors, panel width, and other appearance |
 | Overlay mode, placement, gap, manual coordinates | Interface language |
 | Setup confirmations for region and languages | Tray and single-instance behavior |
@@ -48,7 +48,7 @@ On the **Profiles** page:
 - **Rename** changes the display name; the on-disk slug may change.
 - **Delete** removes the selected profile. The **default** profile cannot be
   deleted; at least one profile remains.
-- The **Static-content idle** switch is stored per profile.
+- The **Adaptive OCR** switch is stored per profile and is on when unset.
 
 A new profile does not repeat the global setup steps. Capture permission,
 credentials, models, and global settings are shared. It does ask for the region

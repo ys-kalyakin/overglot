@@ -127,3 +127,38 @@ fn identical_frames_score_zero() {
     assert!(!quiet.changed);
     assert_eq!(quiet.score, 0.0);
 }
+
+#[test]
+fn background_motion_outside_the_focus_band_is_ignored() {
+    let mut gate = FrameGate::new(0.005);
+    let a = frame(100, 100, [0, 0, 0, 255]);
+    assert!(gate.observe_in_band(&a, Some((40, 60))).changed);
+
+    let mut bytes = a.rgba().to_vec();
+    for y in 10..20 {
+        for x in 10..90 {
+            set_pixel(&mut bytes, 100, x, y, [255, 255, 255, 255]);
+        }
+    }
+    let outside = Frame::new(1, 2, 100, 100, bytes).unwrap();
+    let observation = gate.observe_in_band(&outside, Some((40, 60)));
+    assert!(!observation.changed);
+    assert_eq!(observation.score, 0.0);
+    assert!(observation.whole_score > 0.0);
+}
+
+#[test]
+fn a_new_line_inside_the_focus_band_is_detected() {
+    let mut gate = FrameGate::new(0.005);
+    let a = frame(100, 100, [0, 0, 0, 255]);
+    gate.observe_in_band(&a, Some((40, 60)));
+
+    let mut bytes = a.rgba().to_vec();
+    for y in 44..52 {
+        for x in 10..90 {
+            set_pixel(&mut bytes, 100, x, y, [255, 255, 255, 255]);
+        }
+    }
+    let inside = Frame::new(1, 2, 100, 100, bytes).unwrap();
+    assert!(gate.observe_in_band(&inside, Some((40, 60))).changed);
+}

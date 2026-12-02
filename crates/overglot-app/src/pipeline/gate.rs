@@ -6,6 +6,8 @@ use overglot_core::Frame;
 pub struct FrameSignature {
     width: u32,
     height: u32,
+    step: u32,
+    samples_per_row: u32,
     samples: Vec<u8>,
 }
 
@@ -50,6 +52,36 @@ impl FrameSignature {
             .count();
         changed as f32 / self.samples.len() as f32
     }
+
+    /// The graded change fraction inside a horizontal band. Falls back to the
+    /// whole-region score when the band covers no sampled rows.
+    pub fn change_fraction_in_band(&self, other: &Self, top: u32, bottom: u32) -> f32 {
+        if self.width != other.width
+            || self.height != other.height
+            || self.samples.len() != other.samples.len()
+            || self.step != other.step
+            || self.samples_per_row != other.samples_per_row
+        {
+            return 1.0;
+        }
+        if self.samples.is_empty() {
+            return 0.0;
+        }
+        let rows = self.height.div_ceil(self.step.max(1));
+        let first_row = top.div_ceil(self.step.max(1)).min(rows);
+        let last_row = bottom.div_ceil(self.step.max(1)).min(rows);
+        if last_row <= first_row {
+            return self.change_fraction(other);
+        }
+        let start = first_row as usize * self.samples_per_row as usize;
+        let end = last_row as usize * self.samples_per_row as usize;
+        let changed = self.samples[start..end]
+            .iter()
+            .zip(&other.samples[start..end])
+            .filter(|(left, right)| left.abs_diff(**right) > 16)
+            .count();
+        changed as f32 / (end - start) as f32
+    }
 }
 
 pub fn signature(frame: &Frame) -> FrameSignature {
@@ -57,8 +89,9 @@ pub fn signature(frame: &Frame) -> FrameSignature {
     let height = frame.height();
     let pixels = width as usize * height as usize;
     let step = ((pixels as f64 / 8192.0).sqrt().ceil() as usize).max(1);
+    let samples_per_row = (width as usize).div_ceil(step) as u32;
     let mut samples =
-        Vec::with_capacity((width as usize).div_ceil(step) * (height as usize).div_ceil(step));
+        Vec::with_capacity(samples_per_row as usize * (height as usize).div_ceil(step));
     let rgba = frame.rgba();
     for y in (0..height as usize).step_by(step) {
         for x in (0..width as usize).step_by(step) {
@@ -72,6 +105,8 @@ pub fn signature(frame: &Frame) -> FrameSignature {
     FrameSignature {
         width,
         height,
+        step: step as u32,
+        samples_per_row,
         samples,
     }
 }
@@ -81,9 +116,12 @@ pub fn signature(frame: &Frame) -> FrameSignature {
 pub struct GateObservation {
     /// The gate verdict: submit the frame to OCR.
     pub changed: bool,
-    /// The graded fraction of samples that changed. 1.0 for the first frame
+    /// The graded fraction of samples that changed inside the focus band, or
+    /// the whole region when no band was supplied. 1.0 for the first frame
     /// after construction or reset and for dimension changes.
     pub score: f32,
+    /// The whole-region change fraction when a focus band was supplied.
+    pub whole_score: f32,
 }
 
 /// Latest-frame change detector used to skip OCR on static subtitles.
@@ -113,21 +151,96 @@ impl FrameGate {
     /// Observes a frame and returns the changed verdict together with the
     /// graded change score used by the static-content idle mode.
     pub fn observe(&mut self, frame: &Frame) -> GateObservation {
+        self.observe_in_band(frame, None)
+    }
+
+    /// Observes a frame using only the sampled rows inside `band` for the
+    /// changed verdict. The whole-region score is still reported so callers
+    /// can tell background motion from subtitle motion.
+    pub fn observe_in_band(&mut self, frame: &Frame, band: Option<(u32, u32)>) -> GateObservation {
         let current = signature(frame);
         let observation = match &self.last {
             None => GateObservation {
                 changed: true,
                 score: 1.0,
+                whole_score: 1.0,
             },
             Some(previous) => {
-                let score = previous.change_fraction(&current);
+                let whole_score = previous.change_fraction(&current);
+                let score = band
+                    .map(|(top, bottom)| previous.change_fraction_in_band(&current, top, bottom))
+                    .unwrap_or(whole_score);
                 GateObservation {
                     changed: score >= 1.0 || score > self.tolerance,
                     score,
+                    whole_score,
                 }
             }
         };
         self.last = Some(current);
         observation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(width: u32, height: u32, fill: [u8; 4]) -> Frame {
+        let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..width * height {
+            bytes.extend_from_slice(&fill);
+        }
+        Frame::new(1, 1, width, height, bytes).unwrap()
+    }
+
+    fn with_block(mut frame: Frame, x0: u32, y0: u32, x1: u32, y1: u32) -> Frame {
+        let width = frame.width();
+        let mut bytes = frame.rgba().to_vec();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let index = ((y * width + x) * 4) as usize;
+                bytes[index..index + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        frame = Frame::new(
+            frame.seq(),
+            frame.generation(),
+            width,
+            frame.height(),
+            bytes,
+        )
+        .unwrap();
+        frame
+    }
+
+    #[test]
+    fn band_score_ignores_changes_outside_the_band() {
+        let a = frame(100, 100, [0, 0, 0, 255]);
+        let b = with_block(a.clone(), 20, 40, 60, 50);
+        let band = signature(&a).change_fraction_in_band(&signature(&b), 40, 50);
+        let whole = signature(&a).change_fraction(&signature(&b));
+        assert!(band > whole);
+        assert!(band > 0.3);
+    }
+
+    #[test]
+    fn empty_band_falls_back_to_the_whole_region() {
+        let a = frame(100, 100, [0, 0, 0, 255]);
+        let b = with_block(a.clone(), 20, 40, 60, 50);
+        assert_eq!(
+            signature(&a).change_fraction_in_band(&signature(&b), 50, 50),
+            signature(&a).change_fraction(&signature(&b))
+        );
+    }
+
+    #[test]
+    fn band_scores_a_dimension_change_as_full() {
+        let a = frame(100, 100, [0, 0, 0, 255]);
+        let b = frame(101, 100, [0, 0, 0, 255]);
+        assert_eq!(
+            signature(&a).change_fraction_in_band(&signature(&b), 40, 50),
+            1.0
+        );
     }
 }

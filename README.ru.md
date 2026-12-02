@@ -52,7 +52,7 @@ wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh
 
 ```sh
 wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | PREFIX=$HOME/.local sh
-wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | VERSION=0.1.0 sh
+wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | VERSION=0.2.0 sh
 ```
 
 Ручной архив и переносимый бинарник описаны на странице

@@ -26,22 +26,23 @@ fn defaults_match_the_design() {
     assert_eq!(config.ocr.confidence, 0.5);
     assert_eq!(config.ocr.min_chars, 2);
     assert_eq!(config.ocr.threads, 2);
+    assert_eq!(config.ocr.det_limit_side_len, 960);
     assert_eq!(config.pipeline.settle_ms, 500);
     assert_eq!(config.pipeline.growth_settle_ms, 1000);
     assert_eq!(config.pipeline.similarity, 0.85);
     assert_eq!(config.pipeline.linger_ms, 2500);
     assert_eq!(config.pipeline.min_text_chars, 15);
-    assert_eq!(config.pipeline.idle_enter_threshold, 0.02);
-    assert_eq!(config.pipeline.idle_unlock_threshold, 0.10);
+    assert_eq!(config.pipeline.idle_enter_threshold, 0.01);
+    assert_eq!(config.pipeline.idle_unlock_threshold, 0.02);
     assert_eq!(config.pipeline.idle_text_similarity, 0.95);
     assert_eq!(config.pipeline.idle_passes, 3);
-    assert_eq!(config.pipeline.idle_min_ms, 2000);
+    assert_eq!(config.pipeline.idle_min_ms, 250);
     assert_eq!(config.pipeline.idle_sample_ms, 1500);
-    assert_eq!(config.pipeline.idle_deep_sample_ms, 4000);
+    assert_eq!(config.pipeline.idle_deep_sample_ms, 6000);
     assert_eq!(config.pipeline.idle_burst_samples, 8);
     assert_eq!(config.dialogue.advance_mode, AdvanceMode::Auto);
     assert_eq!(config.dialogue.text_reveal, TextRevealMode::Typewriter);
-    assert!(!config.dialogue.static_content_idle);
+    assert!(config.dialogue.static_content_idle);
     assert_eq!(config.dialogue.min_visible_ms, 1000);
     assert_eq!(config.dialogue.max_pending_lines, 12);
     assert_eq!(config.overlay.backend, OverlayBackendKind::Auto);
@@ -68,6 +69,18 @@ fn defaults_match_the_design() {
     assert_eq!(config.translation.gigachat.model, "GigaChat-2-Max");
     assert_eq!(config.translation.gigachat.auth_key, None);
     assert_eq!(config.ui.language, UiLanguage::System);
+}
+
+#[test]
+fn invalid_detector_limit_falls_back_with_a_warning() {
+    let (config, warnings) = Config::parse_str("[ocr]\ndet_limit_side_len = 200\n").unwrap();
+    assert_eq!(config.ocr.det_limit_side_len, 960);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("ocr.det_limit_side_len")),
+        "{warnings:?}"
+    );
 }
 
 #[test]
@@ -294,13 +307,13 @@ timeout_ms = 1
     assert_eq!(config.pipeline.similarity, 0.85);
     assert_eq!(config.pipeline.linger_ms, 2500);
     assert_eq!(config.pipeline.min_text_chars, 15);
-    assert_eq!(config.pipeline.idle_enter_threshold, 0.02);
-    assert_eq!(config.pipeline.idle_unlock_threshold, 0.10);
+    assert_eq!(config.pipeline.idle_enter_threshold, 0.01);
+    assert_eq!(config.pipeline.idle_unlock_threshold, 0.02);
     assert_eq!(config.pipeline.idle_text_similarity, 0.95);
     assert_eq!(config.pipeline.idle_passes, 3);
-    assert_eq!(config.pipeline.idle_min_ms, 2000);
+    assert_eq!(config.pipeline.idle_min_ms, 250);
     assert_eq!(config.pipeline.idle_sample_ms, 1500);
-    assert_eq!(config.pipeline.idle_deep_sample_ms, 4000);
+    assert_eq!(config.pipeline.idle_deep_sample_ms, 6000);
     assert_eq!(config.pipeline.idle_burst_samples, 8);
     assert_eq!(config.dialogue.advance_mode, AdvanceMode::Auto);
     assert_eq!(config.dialogue.min_visible_ms, 1000);
@@ -392,10 +405,10 @@ idle_deep_sample_ms = 600
 "#,
     )
     .unwrap();
-    assert_eq!(config.pipeline.idle_enter_threshold, 0.02);
-    assert_eq!(config.pipeline.idle_unlock_threshold, 0.10);
+    assert_eq!(config.pipeline.idle_enter_threshold, 0.01);
+    assert_eq!(config.pipeline.idle_unlock_threshold, 0.02);
     assert_eq!(config.pipeline.idle_sample_ms, 1500);
-    assert_eq!(config.pipeline.idle_deep_sample_ms, 4000);
+    assert_eq!(config.pipeline.idle_deep_sample_ms, 6000);
     for field in [
         "pipeline.idle_unlock_threshold",
         "pipeline.idle_deep_sample_ms",

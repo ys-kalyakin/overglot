@@ -737,7 +737,8 @@ impl Runtime {
         let ocr_changed = old.general.source_language != new.general.source_language
             || old.ocr.confidence != new.ocr.confidence
             || old.ocr.min_chars != new.ocr.min_chars
-            || old.ocr.threads != new.ocr.threads;
+            || old.ocr.threads != new.ocr.threads
+            || old.ocr.det_limit_side_len != new.ocr.det_limit_side_len;
         let translation_changed = old.general.translation_style != new.general.translation_style
             || old.translation.engines != new.translation.engines
             || old.translation.openai.base_url != new.translation.openai.base_url
@@ -757,8 +758,19 @@ impl Runtime {
         {
             translation.set_max_in_flight(new.translation.max_in_flight);
         }
+        let region_changed = old.region != new.region;
         let capture_changed =
             old.capture.fps != new.capture.fps || old.capture.backend != new.capture.backend;
+        if (capture_changed || region_changed) && (self.capture.is_some() || self.capture_starting)
+        {
+            self.stop_capture_session();
+            self.capture_failed = false;
+            if region_changed {
+                // The portal crop is fixed when the stream starts. Reuse the
+                // stored grant so the picker does not ask for permission again.
+                self.start_capture();
+            }
+        }
 
         if ocr_changed || translation_changed {
             self.stop_idle_pipeline();
@@ -783,10 +795,6 @@ impl Runtime {
             && new.primary_engine_ready()
         {
             self.translation_failed = false;
-        }
-        if capture_changed && (self.capture.is_some() || self.capture_starting) {
-            self.stop_capture_session();
-            self.capture_failed = false;
         }
         if self.pipeline_active {
             let config = self.pipeline_config();
@@ -904,8 +912,16 @@ impl Runtime {
                 ocr_total_ms = diagnostics.ocr_total_ms,
                 ocr_runs = diagnostics.ocr_runs,
                 ocr_avg_ms = diagnostics.average_ocr_ms(),
+                ocr_dispatched = diagnostics.ocr_dispatched,
+                ocr_skipped_stable = diagnostics.ocr_skipped_stable,
+                ocr_skipped_no_text = diagnostics.ocr_skipped_no_text,
+                ocr_deferred_busy = diagnostics.ocr_deferred_busy,
+                ocr_mode = diagnostics.ocr_mode.as_str(),
+                ocr_interval_avg_ms = diagnostics.average_ocr_interval_ms(),
+                ocr_interval_p95_ms = diagnostics.ocr_interval_p95_ms(),
                 translation_total_ms = diagnostics.translation_total_ms,
                 translation_requests = diagnostics.translation_requests,
+                translation_timeouts = diagnostics.translation_timeouts,
                 translation_avg_ms = diagnostics.average_translation_ms(),
                 translation_ttft_total_ms = diagnostics.translation_ttft_total_ms,
                 translation_ttft_samples = diagnostics.translation_ttft_samples,
@@ -913,7 +929,7 @@ impl Runtime {
                 overlay_total_ms = diagnostics.overlay_total_ms,
                 overlay_renders = diagnostics.overlay_renders,
                 overlay_avg_ms = diagnostics.average_overlay_ms(),
-                sample_interval_ms = pipeline.sampling_interval_ms(),
+                sample_interval_ms = pipeline.ocr_probe_interval_ms(),
                 "pipeline diagnostics"
             );
         }
@@ -1410,14 +1426,14 @@ mod tests {
     fn pipeline_config_maps_the_idle_settings() {
         let (mut runtime, _shown, _hides) = test_runtime();
         let idle = runtime.pipeline_config().idle;
-        assert!(!idle.enabled);
-        assert_eq!(idle.enter_threshold, 0.02);
-        assert_eq!(idle.unlock_threshold, 0.10);
+        assert!(idle.enabled);
+        assert_eq!(idle.enter_threshold, 0.01);
+        assert_eq!(idle.unlock_threshold, 0.02);
         assert_eq!(idle.text_similarity, 0.95);
         assert_eq!(idle.passes, 3);
-        assert_eq!(idle.min_idle_ms, 2000);
+        assert_eq!(idle.min_idle_ms, 250);
         assert_eq!(idle.idle_sample_ms, 1500);
-        assert_eq!(idle.deep_sample_ms, 4000);
+        assert_eq!(idle.deep_sample_ms, 6000);
         assert_eq!(idle.burst_samples, 8);
         // The active interval derives from the capture fps.
         runtime
@@ -1431,32 +1447,33 @@ mod tests {
             .update(|config| {
                 config.dialogue.static_content_idle = true;
                 config.pipeline.idle_passes = 5;
-                config.pipeline.idle_enter_threshold = 0.03;
+                config.pipeline.idle_enter_threshold = 0.01;
+                config.pipeline.idle_unlock_threshold = 0.03;
             })
             .unwrap();
         let idle = runtime.pipeline_config().idle;
         assert!(idle.enabled);
         assert_eq!(idle.passes, 5);
-        assert_eq!(idle.enter_threshold, 0.03);
+        assert_eq!(idle.enter_threshold, 0.01);
     }
 
     #[test]
     fn switching_profiles_applies_the_idle_mode_toggle() {
         let (mut runtime, _shown, _hides) = test_runtime();
-        assert!(!runtime.pipeline_config().idle.enabled);
+        assert!(runtime.pipeline_config().idle.enabled);
 
         let slug = runtime.controller.create_profile("Idle game").unwrap();
         runtime
             .controller
-            .update(|config| config.dialogue.static_content_idle = true)
+            .update(|config| config.dialogue.static_content_idle = false)
             .unwrap();
-        assert!(runtime.pipeline_config().idle.enabled);
-
-        runtime.apply_profile("default").unwrap();
         assert!(!runtime.pipeline_config().idle.enabled);
 
-        runtime.apply_profile(&slug).unwrap();
+        runtime.apply_profile("default").unwrap();
         assert!(runtime.pipeline_config().idle.enabled);
+
+        runtime.apply_profile(&slug).unwrap();
+        assert!(!runtime.pipeline_config().idle.enabled);
     }
 
     #[test]

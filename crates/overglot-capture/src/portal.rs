@@ -17,12 +17,13 @@ use ashpd::desktop::{
     },
 };
 use overglot_core::{
-    CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, Frame, FrameSource, SecretString,
-    Wake,
+    CaptureBackend, CaptureError, CaptureInfo, CaptureRequest, Frame, FrameSource, PixelRect,
+    SecretString, Wake,
 };
 use tokio::sync::{Notify, oneshot};
 
 use crate::{
+    crop::region_pixel_rect,
     gst::{FrameProcess, RawFrameProcess, inherit_fd},
     latest::LatestFrame,
 };
@@ -224,6 +225,8 @@ impl PortalBackend {
             serial,
             mut control,
         } = self.opener.open(&request, cancel)?;
+        let crop = region_pixel_rect(&request.region(), info.stream_width(), info.stream_height())?;
+        let info = info.with_frame_crop(crop);
         let latest = LatestFrame::with_wake(self.wake.clone());
         let process =
             match self
@@ -638,11 +641,12 @@ impl FrameSpawner for GstSpawner {
             fps,
             info.stream_width(),
             info.stream_height(),
+            info.frame_crop(),
         ));
         let process = RawFrameProcess::spawn(
             command,
-            info.stream_width(),
-            info.stream_height(),
+            info.frame_width(),
+            info.frame_height(),
             generation,
             latest,
         )
@@ -655,17 +659,39 @@ impl FrameSpawner for GstSpawner {
     }
 }
 
-fn gst_pipeline(fd: i32, serial: u64, fps: u8, width: u32, height: u32) -> Vec<String> {
-    [
+fn gst_pipeline(
+    fd: i32,
+    serial: u64,
+    fps: u8,
+    stream_width: u32,
+    stream_height: u32,
+    crop: Option<PixelRect>,
+) -> Vec<String> {
+    let mut pipeline = vec![
         "pipewiresrc".to_owned(),
         format!("fd={fd}"),
         format!("target-object={serial}"),
         "on-disconnect=eos".to_owned(),
         "!".to_owned(),
+    ];
+    pipeline.extend([
         "videorate".to_owned(),
         "!".to_owned(),
         format!("video/x-raw,framerate={fps}/1"),
         "!".to_owned(),
+    ]);
+    let (width, height) = crop.map_or((stream_width, stream_height), |crop| {
+        pipeline.extend([
+            "videocrop".to_owned(),
+            format!("left={}", crop.x()),
+            format!("right={}", stream_width.saturating_sub(crop.right())),
+            format!("top={}", crop.y()),
+            format!("bottom={}", stream_height.saturating_sub(crop.bottom())),
+            "!".to_owned(),
+        ]);
+        (crop.width(), crop.height())
+    });
+    pipeline.extend([
         "videoconvert".to_owned(),
         "!".to_owned(),
         format!("video/x-raw,format=RGBA,width={width},height={height}"),
@@ -673,8 +699,8 @@ fn gst_pipeline(fd: i32, serial: u64, fps: u8, width: u32, height: u32) -> Vec<S
         "fdsink".to_owned(),
         "fd=1".to_owned(),
         "sync=false".to_owned(),
-    ]
-    .to_vec()
+    ]);
+    pipeline
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1029,7 +1055,7 @@ mod tests {
 
     #[test]
     fn gst_pipeline_uses_separate_tokens_and_the_portal_serial() {
-        let pipeline = gst_pipeline(7, 42, 4, 2560, 1440);
+        let pipeline = gst_pipeline(7, 42, 4, 2560, 1440, None);
         assert!(pipeline.contains(&"fd=7".to_owned()));
         assert!(pipeline.contains(&"target-object=42".to_owned()));
         assert!(pipeline.contains(&"videorate".to_owned()));
@@ -1037,5 +1063,25 @@ mod tests {
         assert!(pipeline.contains(&"video/x-raw,format=RGBA,width=2560,height=1440".to_owned()));
         assert!(pipeline.contains(&"fdsink".to_owned()));
         assert_eq!(pipeline.last().map(String::as_str), Some("sync=false"));
+    }
+
+    #[test]
+    fn gst_pipeline_crops_after_rate_and_before_conversion() {
+        let crop = PixelRect::new(100, 200, 800, 300).unwrap();
+        let pipeline = gst_pipeline(7, 42, 4, 2560, 1440, Some(crop));
+        assert!(pipeline.contains(&"videocrop".to_owned()));
+        assert!(pipeline.contains(&"left=100".to_owned()));
+        assert!(pipeline.contains(&"right=1660".to_owned()));
+        assert!(pipeline.contains(&"top=200".to_owned()));
+        assert!(pipeline.contains(&"bottom=940".to_owned()));
+        assert!(pipeline.contains(&"video/x-raw,format=RGBA,width=800,height=300".to_owned()));
+        let rate_at = pipeline.iter().position(|arg| arg == "videorate").unwrap();
+        let crop_at = pipeline.iter().position(|arg| arg == "videocrop").unwrap();
+        let convert_at = pipeline
+            .iter()
+            .position(|arg| arg == "videoconvert")
+            .unwrap();
+        assert!(rate_at < crop_at);
+        assert!(crop_at < convert_at);
     }
 }

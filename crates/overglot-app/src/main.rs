@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use eframe::egui;
 use overglot_app::{
     logging,
     region_picker::{new_picker_state, picker_request},
@@ -478,11 +479,13 @@ fn open_settings_command(client: bool, config_path: Option<PathBuf>) -> Result<(
         controller.config().capture.restore_token.is_some(),
     ));
     let runtime_status = Arc::new(Mutex::new("idle".into()));
+    let repaint = Arc::new(Mutex::new(None));
     if client {
         spawn_status_poller(
             socket.clone(),
             Arc::clone(&paused),
             Arc::clone(&runtime_status),
+            Arc::clone(&repaint),
         );
     }
     run_settings(
@@ -495,6 +498,7 @@ fn open_settings_command(client: bool, config_path: Option<PathBuf>) -> Result<(
             controls_enabled: client,
             runtime_picker: false,
             runtime_status,
+            repaint,
         },
     )?;
     Ok(())
@@ -504,10 +508,12 @@ fn spawn_status_poller(
     socket: PathBuf,
     paused: Arc<AtomicBool>,
     runtime_status: Arc<Mutex<String>>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
 ) {
     let _ = thread::Builder::new()
         .name("overglot-settings-status".into())
         .spawn(move || {
+            let mut previous: Option<(bool, String)> = None;
             loop {
                 let (is_paused, status) = match ControlClient::send(&socket, ControlCommand::Status)
                 {
@@ -519,7 +525,17 @@ fn spawn_status_poller(
                 paused.store(is_paused, Ordering::SeqCst);
                 *runtime_status
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = status;
+                    .unwrap_or_else(|error| error.into_inner()) = status.clone();
+                if previous.as_ref() != Some(&(is_paused, status.clone())) {
+                    previous = Some((is_paused, status));
+                    if let Some(ctx) = repaint
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .as_ref()
+                    {
+                        ctx.request_repaint();
+                    }
+                }
                 thread::sleep(Duration::from_millis(500));
             }
         });

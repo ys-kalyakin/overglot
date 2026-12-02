@@ -5,7 +5,7 @@ use std::{
 };
 
 use overglot_capture::{
-    crop::crop_region,
+    crop::{crop_region, mask_cutouts_in_crop},
     mapping::{GeometryMapping, calibrate, validate_configured_output},
     portal::{CaptureCancel, PortalBackend, start_deadline},
 };
@@ -633,10 +633,9 @@ impl Runtime {
     pub(super) fn poll_capture(&mut self) {
         let forwarding = self.capture_forwarding();
         let now = self.now_ms();
-        // The static-content idle mode stretches the sampling interval through
-        // its ladder. When a pull is not due, the newest frame stays in the
-        // latest-frame slot and intermediate frames are missed, which is the
-        // slot's designed behavior. The capture session itself stays up.
+        // Capture forwarding keeps the configured fps. The adaptive OCR
+        // scheduler only decides whether a forwarded frame runs OCR; it does
+        // not stretch capture or the overlay refresh cadence.
         let sampling_due = now >= self.next_sample_due_ms;
         let mut latest = None;
         let mut ended = None;
@@ -679,15 +678,29 @@ impl Runtime {
                         ));
                     }
                 }
-                let interval = self
-                    .pipeline
-                    .as_ref()
-                    .map(|pipeline| pipeline.sampling_interval_ms())
-                    .unwrap_or(0);
+                let interval = 1000 / u64::from(self.controller.config().capture.fps.max(1));
                 self.next_sample_due_ms = now.saturating_add(interval);
                 // OCR and translation work on the confirmed subtitle region,
-                // never on the whole monitor.
-                match crop_region(&frame, self.controller.config().region.clone()) {
+                // never on the whole monitor. The portal usually crops at the
+                // source; full-monitor frames stay supported as a fallback.
+                let region = self.controller.config().region.clone();
+                let pre_cropped = self.capture_info.as_ref().and_then(|info| {
+                    let crop = info.frame_crop()?;
+                    (frame.width() == crop.width() && frame.height() == crop.height())
+                        .then_some((info, crop))
+                });
+                let cropped = if let Some((info, crop)) = pre_cropped {
+                    Ok(mask_cutouts_in_crop(
+                        &frame,
+                        &region,
+                        crop,
+                        info.stream_width(),
+                        info.stream_height(),
+                    ))
+                } else {
+                    crop_region(&frame, region)
+                };
+                match cropped {
                     Ok(cropped) => {
                         #[cfg(test)]
                         {
@@ -1277,25 +1290,30 @@ mod tests {
     }
 
     #[test]
-    fn capture_polling_stretches_with_the_idle_ladder() {
+    fn capture_polling_keeps_the_configured_fps_during_idle() {
         let mut runtime = queued_runtime(true, 300);
         runtime.capture = Some(Box::new(queued_capture(8)));
-        // Walk the ladder to the idle level: the first sample counts as a
-        // change, four identical samples stretch the interval to 300 ms.
+        // Walk the ladder to the idle level: four identical samples stretch
+        // the OCR probe interval, but capture keeps forwarding at 10 fps.
         for expected in 1..=5u64 {
             runtime.poll_capture();
             assert_eq!(forwarded_frames(&runtime), expected);
             std::thread::sleep(Duration::from_millis(110));
         }
-        // Inside the stretched interval no frame is forwarded.
-        runtime.poll_capture();
+        let probe = runtime
+            .pipeline
+            .as_ref()
+            .expect("pipeline")
+            .ocr_probe_interval_ms();
+        assert_eq!(probe, 300);
         let seen = forwarded_frames(&runtime);
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(110));
         runtime.poll_capture();
-        assert_eq!(forwarded_frames(&runtime), seen, "still inside 300 ms");
-        std::thread::sleep(Duration::from_millis(200));
-        runtime.poll_capture();
-        assert_eq!(forwarded_frames(&runtime), seen + 1);
+        assert_eq!(
+            forwarded_frames(&runtime),
+            seen + 1,
+            "capture keeps the active 100 ms cadence"
+        );
     }
 
     #[test]

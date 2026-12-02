@@ -127,18 +127,18 @@ fn interface_language_is_global_and_never_written_to_a_profile() {
 fn update_splits_the_idle_mode_toggle_into_the_active_profile() {
     let (_dir, mut controller) = controller();
     controller
-        .update(|config| config.dialogue.static_content_idle = true)
+        .update(|config| config.dialogue.static_content_idle = false)
         .unwrap();
 
     let profile_text = fs::read_to_string(controller.profiles_dir().join("default.toml")).unwrap();
     let global_text = fs::read_to_string(controller.path()).unwrap();
     assert!(
-        profile_text.contains("static_content_idle = true"),
+        profile_text.contains("static_content_idle = false"),
         "{profile_text}"
     );
     // The global document keeps its own value as the default for new profiles.
     assert!(
-        global_text.contains("static_content_idle = false"),
+        global_text.contains("static_content_idle = true"),
         "{global_text}"
     );
 }
@@ -147,16 +147,16 @@ fn update_splits_the_idle_mode_toggle_into_the_active_profile() {
 fn selecting_a_profile_applies_its_idle_mode() {
     let (_dir, mut controller) = controller();
     controller
-        .update(|config| config.dialogue.static_content_idle = true)
+        .update(|config| config.dialogue.static_content_idle = false)
         .unwrap();
-    let slug = controller.create_profile("Idle off game").unwrap();
-    // A new profile starts from the global default (off)...
-    assert!(!controller.config().dialogue.static_content_idle);
+    let slug = controller.create_profile("Idle on game").unwrap();
+    // A new profile starts from the global default (on)...
+    assert!(controller.config().dialogue.static_content_idle);
     // ...and switching back restores the saved toggle without a restart.
     controller.select_profile(DEFAULT_PROFILE_SLUG).unwrap();
-    assert!(controller.config().dialogue.static_content_idle);
-    controller.select_profile(&slug).unwrap();
     assert!(!controller.config().dialogue.static_content_idle);
+    controller.select_profile(&slug).unwrap();
+    assert!(controller.config().dialogue.static_content_idle);
 }
 
 #[test]

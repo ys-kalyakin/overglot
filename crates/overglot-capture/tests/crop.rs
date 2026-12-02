@@ -1,4 +1,4 @@
-use overglot_capture::crop::crop_region;
+use overglot_capture::crop::{crop_region, mask_cutouts_in_crop, region_pixel_rect};
 use overglot_core::{CaptureError, Cutout, Frame, Region};
 
 fn frame(width: u32, height: u32) -> Frame {
@@ -81,4 +81,35 @@ fn tiny_region_is_rejected() {
     let source = frame(100, 100);
     let error = crop_region(&source, Region::new(0.0, 0.0, 0.001, 0.001).unwrap()).unwrap_err();
     assert!(matches!(error, CaptureError::InvalidRegion(_)), "{error:?}");
+}
+
+#[test]
+fn pixel_crop_matches_the_full_frame_crop_for_fractional_and_clamped_regions() {
+    let source = frame(100, 100);
+    for region in [
+        Region::new(0.1, 0.2, 0.5, 0.4).unwrap(),
+        Region::new(0.95, 0.95, 0.05, 0.05).unwrap(),
+    ] {
+        let cropped = crop_region(&source, region.clone()).unwrap();
+        let rect = region_pixel_rect(&region, 100, 100).unwrap();
+        assert_eq!(rect.width(), cropped.width());
+        assert_eq!(rect.height(), cropped.height());
+    }
+    assert!(region_pixel_rect(&Region::new(0.0, 0.0, 0.001, 0.001).unwrap(), 100, 100).is_err());
+}
+
+#[test]
+fn masking_a_precropped_frame_matches_the_full_frame_path() {
+    let source = frame(100, 100);
+    let region = Region::new(0.1, 0.2, 0.5, 0.4)
+        .unwrap()
+        .with_cutouts(vec![Cutout::new(0.1, 0.2, 0.1, 0.1).unwrap()])
+        .unwrap();
+    let full = crop_region(&source, region.clone()).unwrap();
+    let rect = region_pixel_rect(&region, 100, 100).unwrap();
+    let plain = crop_region(&source, Region::new(0.1, 0.2, 0.5, 0.4).unwrap()).unwrap();
+    let masked = mask_cutouts_in_crop(&plain, &region, rect, 100, 100);
+    assert_eq!(masked.width(), full.width());
+    assert_eq!(masked.height(), full.height());
+    assert_eq!(masked.rgba(), full.rgba());
 }

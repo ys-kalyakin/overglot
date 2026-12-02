@@ -715,19 +715,19 @@ mod tests {
     fn idle_mode_is_saved_in_the_active_profile_not_the_global_default() {
         let (_dir, mut controller) = controller();
         controller
-            .update(|config| config.dialogue.static_content_idle = true)
+            .update(|config| config.dialogue.static_content_idle = false)
             .unwrap();
 
         let store = ProfileStore::new(controller.profiles_dir());
         let (profile, warnings) = store.load(DEFAULT_PROFILE_SLUG).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(profile.static_content_idle);
+        assert!(!profile.static_content_idle);
 
         let global = Config::load(controller.path()).config;
-        assert!(!global.dialogue.static_content_idle);
+        assert!(global.dialogue.static_content_idle);
 
         let reloaded = SettingsController::load(controller.path());
-        assert!(reloaded.config().dialogue.static_content_idle);
+        assert!(!reloaded.config().dialogue.static_content_idle);
     }
 
     #[test]

@@ -95,20 +95,20 @@ linger_ms = 2500               # 0..=60000
 min_text_chars = 15            # 0..=100
 filter_patterns = []           # up to 64 regexes, 512 chars each
 
-# static-content idle ladder
-idle_enter_threshold = 0.02
-idle_unlock_threshold = 0.10
+# adaptive OCR focus band
+idle_enter_threshold = 0.01
+idle_unlock_threshold = 0.02
 idle_text_similarity = 0.95
 idle_passes = 3                # 1..=10
-idle_min_ms = 2000
-idle_sample_ms = 1500          # 200..=10000
-idle_deep_sample_ms = 4000     # 500..=30000, >= idle_sample_ms
+idle_min_ms = 250
+idle_sample_ms = 1500          # 200..=10000, OCR probe interval
+idle_deep_sample_ms = 6000     # 500..=30000, >= idle_sample_ms
 idle_burst_samples = 8         # 1..=64
 
 [dialogue]
 advance_mode = "auto"          # auto or manual
 text_reveal = "typewriter"     # typewriter or instant
-static_content_idle = false
+static_content_idle = true     # false = high CPU
 min_visible_ms = 1000          # 0..=10000
 max_pending_lines = 12         # 1..=64
 
@@ -229,6 +229,7 @@ that profile.
 | `confidence` | `0.5` | `0..=1` |
 | `min_chars` | `2` | `1..=100` |
 | `threads` | `2` | `1..=16` |
+| `det_limit_side_len` | `960` | `480..=1280`; lower values cut CPU but may lose small text |
 
 Use 4 threads when the game leaves CPU headroom; the total CPU cost is similar,
 but Japanese wall time drops by roughly 20%. See [OCR](ocr.md).
@@ -244,18 +245,18 @@ but Japanese wall time drops by roughly 20%. See [OCR](ocr.md).
 | `min_text_chars` | `15` | `0..=100` | Minimum panel source length; 0 disables; in-place mode ignores it |
 | `filter_patterns` | `[]` | up to 64 × 512 chars | Custom OCR regexes |
 
-Static-content idle ladder:
+Static-content idle ladder (adaptive OCR):
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
-| `idle_enter_threshold` | `0.02` | `0..=1` | Quiet threshold for entering idle |
-| `idle_unlock_threshold` | `0.10` | `0..=1` | Change needed to leave idle; must exceed enter |
+| `idle_enter_threshold` | `0.01` | `0..=1` | Quiet threshold for the subtitle band |
+| `idle_unlock_threshold` | `0.02` | `0..=1` | Band change needed to leave idle; must exceed enter |
 | `idle_text_similarity` | `0.95` | `0..=1` | OCR text similarity to enter idle |
 | `idle_passes` | `3` | `1..=10` | Consecutive similar passes before idle |
-| `idle_min_ms` | `2000` | duration | Minimum idle time before unlocking |
-| `idle_sample_ms` | `1500` | `200..=10000` | Sampling interval in idle |
-| `idle_deep_sample_ms` | `4000` | `500..=30000` | Sampling interval in deep idle; at least `idle_sample_ms` |
-| `idle_burst_samples` | `8` | `1..=64` | Fast samples after idle ends |
+| `idle_min_ms` | `250` | duration | Minimum idle time before a quiet band unlocks |
+| `idle_sample_ms` | `1500` | `200..=10000` | OCR probe interval in idle; capture fps is unchanged |
+| `idle_deep_sample_ms` | `6000` | `500..=30000` | OCR probe interval in deep idle; at least `idle_sample_ms` |
+| `idle_burst_samples` | `8` | `1..=64` | Fast probes after idle ends |
 
 `filter_patterns` is profile-owned; the global list is the default for new
 profiles. Patterns are regular expressions applied to OCR lines and in-place
@@ -269,7 +270,7 @@ regexes are reported and ignored.
 |---|---|---|
 | `advance_mode` | `auto` | `auto`, `manual` |
 | `text_reveal` | `typewriter` | `typewriter`, `instant` |
-| `static_content_idle` | `false` | boolean |
+| `static_content_idle` | `true` | boolean; `false` disables adaptive OCR and is the high-CPU choice |
 | `min_visible_ms` | `1000` | `0..=10000` |
 | `max_pending_lines` | `12` | `1..=64` |
 

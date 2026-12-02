@@ -116,6 +116,9 @@ pub struct OcrConfig {
     pub confidence: f32,
     pub min_chars: usize,
     pub threads: usize,
+    /// Long-side limit for the detector input. Lower values cut OCR CPU but
+    /// can lose small text.
+    pub det_limit_side_len: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -177,7 +180,7 @@ impl Default for DialogueConfig {
         Self {
             advance_mode: AdvanceMode::Auto,
             text_reveal: TextRevealMode::Typewriter,
-            static_content_idle: false,
+            static_content_idle: true,
             min_visible_ms: 1000,
             max_pending_lines: 12,
         }
@@ -490,6 +493,7 @@ impl Default for OcrConfig {
             confidence: 0.5,
             min_chars: 2,
             threads: 2,
+            det_limit_side_len: 960,
         }
     }
 }
@@ -503,13 +507,13 @@ impl Default for PipelineConfig {
             linger_ms: 2500,
             min_text_chars: 15,
             filter_patterns: Vec::new(),
-            idle_enter_threshold: 0.02,
-            idle_unlock_threshold: 0.10,
+            idle_enter_threshold: 0.01,
+            idle_unlock_threshold: 0.02,
             idle_text_similarity: 0.95,
             idle_passes: 3,
-            idle_min_ms: 2000,
+            idle_min_ms: 250,
             idle_sample_ms: 1500,
-            idle_deep_sample_ms: 4000,
+            idle_deep_sample_ms: 6000,
             idle_burst_samples: 8,
         }
     }
@@ -669,6 +673,16 @@ impl Config {
         } else {
             warn(&mut warnings, "ocr.threads", raw.ocr.threads);
             default.ocr.threads
+        };
+        let det_limit_side_len = if (480..=1280).contains(&raw.ocr.det_limit_side_len) {
+            raw.ocr.det_limit_side_len
+        } else {
+            warn(
+                &mut warnings,
+                "ocr.det_limit_side_len",
+                raw.ocr.det_limit_side_len,
+            );
+            default.ocr.det_limit_side_len
         };
 
         let settle_ms = if raw.pipeline.settle_ms <= 10_000 {
@@ -1256,6 +1270,7 @@ impl Config {
                 confidence,
                 min_chars,
                 threads,
+                det_limit_side_len,
             },
             pipeline: PipelineConfig {
                 settle_ms,
@@ -1276,7 +1291,7 @@ impl Config {
             dialogue: DialogueConfig {
                 advance_mode,
                 text_reveal,
-                static_content_idle: raw.dialogue.static_content_idle,
+                static_content_idle: raw.dialogue.static_content_idle.unwrap_or(true),
                 min_visible_ms,
                 max_pending_lines,
             },
@@ -1357,6 +1372,12 @@ impl Config {
             return Err(invalid(
                 "ocr.threads",
                 format!("{} is outside 1..=16", self.ocr.threads),
+            ));
+        }
+        if !(480..=1280).contains(&self.ocr.det_limit_side_len) {
+            return Err(invalid(
+                "ocr.det_limit_side_len",
+                format!("{} is outside 480..=1280", self.ocr.det_limit_side_len),
             ));
         }
         if self.pipeline.settle_ms > 10_000 {
@@ -1906,6 +1927,7 @@ struct RawOcr {
     confidence: f32,
     min_chars: usize,
     threads: usize,
+    det_limit_side_len: u32,
 }
 
 impl Default for RawOcr {
@@ -1915,6 +1937,7 @@ impl Default for RawOcr {
             confidence: 0.5,
             min_chars: 2,
             threads: 2,
+            det_limit_side_len: 960,
         }
     }
 }
@@ -1965,7 +1988,9 @@ impl Default for RawPipeline {
 struct RawDialogue {
     advance_mode: String,
     text_reveal: String,
-    static_content_idle: bool,
+    /// `None` means the key was absent. New and unset profiles default to on;
+    /// an explicit `false` stays off.
+    static_content_idle: Option<bool>,
     min_visible_ms: u64,
     max_pending_lines: usize,
 }
@@ -1976,7 +2001,7 @@ impl Default for RawDialogue {
         Self {
             advance_mode: dialogue.advance_mode.as_str().into(),
             text_reveal: dialogue.text_reveal.as_str().into(),
-            static_content_idle: dialogue.static_content_idle,
+            static_content_idle: None,
             min_visible_ms: dialogue.min_visible_ms,
             max_pending_lines: dialogue.max_pending_lines,
         }

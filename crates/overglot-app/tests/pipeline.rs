@@ -95,6 +95,16 @@ fn text_outcome(text: &str) -> OcrOutcome {
     OcrOutcome::from_text(text, 0.9, Language::Ja).unwrap()
 }
 
+fn band_text_outcome(text: &str) -> OcrOutcome {
+    text_outcome(text).with_blocks(vec![
+        OcrBlock::new(text, 0.9, PixelRect::new(10, 80, 180, 40).unwrap()).unwrap(),
+    ])
+}
+
+fn band_frame(seed: u8) -> Frame {
+    plate_frame(200, 200, [seed; 3], &[])
+}
+
 struct Harness {
     pipeline: Pipeline,
     now: u64,
@@ -1951,8 +1961,11 @@ fn idle_mode_disabled_keeps_running_ocr() {
     let mut h = Harness::new();
     h.frame(0);
     h.text("こんにちは世界です");
+    // A changed frame dispatches immediately.
+    h.frame(30);
     h.frame(30);
     h.text("こんにちは世界です");
+    h.frame(60);
     h.frame(60);
     h.text("こんにちは世界です");
     let diagnostics = h.pipeline.diagnostics();
@@ -1960,6 +1973,147 @@ fn idle_mode_disabled_keeps_running_ocr() {
     assert!(!diagnostics.idle_lock_active);
     assert_eq!(diagnostics.frames_skipped_idle, 0);
     assert_eq!(diagnostics.ocr_runs, 3);
+}
+
+#[test]
+fn changed_frame_dispatches_without_waiting_for_a_quiet_frame() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    let actions = h.frame(30);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    assert_eq!(h.pipeline.diagnostics().ocr_runs, 2);
+}
+
+#[test]
+fn ocr_completion_does_not_start_a_back_to_back_pass() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    let actions = h.frame(30);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    // A changed frame while OCR is busy only latches a dispatch, it does not
+    // queue the old pixels.
+    let actions = h.frame(60);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    let actions = h.text("こんにちは世界です");
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    // The next captured frame supplies fresh pixels.
+    let actions = h.frame(60);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+}
+
+#[test]
+fn a_text_result_clears_the_no_text_backoff() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.ocr(Ok(OcrOutcome::NoText));
+    h.tick(1_100);
+    let actions = h.frame(30);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    h.text("こんにちは世界です");
+    let actions = h.frame(60);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    assert_eq!(h.pipeline.diagnostics().ocr_runs, 3);
+}
+
+#[test]
+fn a_newer_change_dispatches_after_the_in_flight_pass() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.text("こんにちは世界です");
+    let actions = h.frame(30);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    h.frame(60);
+    h.text("こんにちは世界です");
+    let actions = h.frame(60);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    assert_eq!(h.pipeline.diagnostics().ocr_runs, 3);
+}
+
+#[test]
+fn no_text_backoff_limits_changed_frame_probes_to_one_per_second() {
+    let mut h = Harness::new();
+    h.frame(0);
+    h.ocr(Ok(OcrOutcome::NoText));
+    // Inside the backoff a changed frame dispatches nothing.
+    let actions = h.frame(30);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    h.tick(1_100);
+    let actions = h.frame(60);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    assert_eq!(h.pipeline.diagnostics().ocr_runs, 2);
+}
+
+#[test]
+fn no_text_retry_dispatches_a_new_line_in_the_same_band() {
+    let mut h = Harness::new();
+    h.frame_rgba(band_frame(0));
+    h.ocr(Ok(band_text_outcome("こんにちは世界です")));
+    h.frame_rgba(band_frame(30));
+    h.ocr(Ok(OcrOutcome::NoText));
+    // The retained band lets one new line bypass the remaining backoff.
+    h.tick(100);
+    let actions = h.frame_rgba(band_frame(60));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
+    // The retry is one-shot: the band is cleared, so a further no-text result
+    // restores the normal backoff.
+    h.ocr(Ok(OcrOutcome::NoText));
+    h.tick(100);
+    let actions = h.frame_rgba(band_frame(90));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    );
 }
 
 #[test]
@@ -1983,23 +2137,23 @@ fn idle_lock_releases_on_real_change_after_min_idle() {
     );
     assert!(h.pipeline.diagnostics().idle_lock_active);
 
-    // Once the minimum idle time has passed, the latched change releases and
-    // the next frame is forced through OCR.
+    // Once the minimum idle time has passed, a quiet band releases the latch
+    // and the current frame is forced through OCR.
     h.tick(2100);
-    assert!(!h.pipeline.diagnostics().idle_lock_active);
-    let diagnostics = h.pipeline.diagnostics();
-    assert_eq!(diagnostics.idle_lock_exits, 1);
-    assert!(diagnostics.idle_time_ms >= 2000);
     let actions = h.frame(90);
     assert!(
         actions
             .iter()
             .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
     );
+    let diagnostics = h.pipeline.diagnostics();
+    assert_eq!(diagnostics.idle_lock_exits, 1);
+    assert!(diagnostics.idle_time_ms >= 250);
+    assert!(!diagnostics.idle_lock_active);
 }
 
 #[test]
-fn idle_lock_releases_on_the_changing_frame_after_min_idle() {
+fn idle_lock_releases_after_the_changing_band_settles() {
     let mut h = Harness::with_config(idle_config());
     h.frame(0);
     h.text("こんにちは世界です");
@@ -2009,9 +2163,18 @@ fn idle_lock_releases_on_the_changing_frame_after_min_idle() {
     h.tick(600);
     h.frame(60);
     h.text("こんにちは世界です");
-    // Past the minimum idle time, the real-change frame itself releases the
-    // lock and is dispatched to OCR.
+    // Past the minimum idle time, the changing frame latches the release. A
+    // probe may also run if the idle interval elapsed; the lock itself stays
+    // until the band is quiet again.
     h.tick(2100);
+    let actions = h.frame(90);
+    if actions
+        .iter()
+        .any(|a| matches!(a, PipelineAction::RunOcr { .. }))
+    {
+        h.text("こんにちは世界です");
+    }
+    assert!(h.pipeline.diagnostics().idle_lock_active);
     let actions = h.frame(90);
     assert!(
         actions
@@ -2107,15 +2270,17 @@ fn adaptive_cadence_stretches_and_bursts_after_stillness() {
     for _ in 0..4 {
         h.frame(0);
     }
-    assert_eq!(h.pipeline.sampling_interval_ms(), 1500);
+    assert_eq!(h.pipeline.ocr_probe_interval_ms(), 1500);
     for _ in 0..8 {
         h.frame(0);
     }
-    assert_eq!(h.pipeline.sampling_interval_ms(), 4000);
+    assert_eq!(h.pipeline.ocr_probe_interval_ms(), 6000);
     let diagnostics = h.pipeline.diagnostics();
     assert_eq!(diagnostics.ocr_runs, 1, "still frames do not rerun OCR");
 
-    // A real change after deep stillness starts a fast-detection burst.
+    // A real change after deep stillness starts a fast-detection burst once
+    // the no-text probe backoff has elapsed, and dispatches immediately.
+    h.tick(1100);
     let actions = h.frame(30);
     assert!(
         actions
@@ -2124,7 +2289,7 @@ fn adaptive_cadence_stretches_and_bursts_after_stillness() {
     );
     let diagnostics = h.pipeline.diagnostics();
     assert_eq!(diagnostics.fast_bursts, 1);
-    assert_eq!(h.pipeline.sampling_interval_ms(), 250);
+    assert_eq!(h.pipeline.ocr_probe_interval_ms(), 250);
     assert!(diagnostics.cadence_transitions >= 3);
 }
 
@@ -3656,6 +3821,40 @@ fn in_place_ignores_a_late_result_for_a_rejected_pending_block() {
         "a late result for a rejected block is not rendered"
     );
     assert_eq!(h.pipeline.diagnostics().late_results, 1);
+}
+
+#[test]
+fn stalled_in_place_translation_times_out_and_unblocks_the_queue() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        max_in_flight: 1,
+        ..config()
+    });
+    h.frame(0);
+    let outcome = OcrOutcome::from_text("最初の台詞\n二番目の台詞", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("最初の台詞", 0.9, PixelRect::new(10, 100, 220, 40).unwrap()).unwrap(),
+            OcrBlock::new(
+                "二番目の台詞",
+                0.9,
+                PixelRect::new(10, 220, 220, 40).unwrap(),
+            )
+            .unwrap(),
+        ]);
+    h.ocr(Ok(outcome));
+    assert_eq!(h.tags.len(), 1, "only one request fits in flight");
+    let first = h.tags[0];
+
+    let actions = h.tick(6_000);
+
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        PipelineAction::CancelTranslation { seq, revision: 0 } if *seq == first.seq
+    )));
+    assert_eq!(h.tags.len(), 2, "the queued line starts after the timeout");
+    assert_eq!(h.pipeline.diagnostics().translation_timeouts, 1);
 }
 
 #[test]

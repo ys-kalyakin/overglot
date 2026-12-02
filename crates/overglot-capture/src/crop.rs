@@ -1,4 +1,69 @@
-use overglot_core::{CaptureError, Frame, Region};
+use overglot_core::{CaptureError, Frame, PixelRect, Region};
+
+/// The pixel rectangle a normalized region rounds to, using the same rounding
+/// as `crop_region`. The rectangle is clamped to the frame and must be non-empty.
+pub fn region_pixel_rect(
+    region: &Region,
+    frame_width: u32,
+    frame_height: u32,
+) -> Result<PixelRect, CaptureError> {
+    let left = (region.x() * f64::from(frame_width)).round() as u32;
+    let top = (region.y() * f64::from(frame_height)).round() as u32;
+    let right = ((region.x() + region.width()) * f64::from(frame_width)).round() as u32;
+    let bottom = ((region.y() + region.height()) * f64::from(frame_height)).round() as u32;
+    let left = left.min(frame_width);
+    let top = top.min(frame_height);
+    let right = right.clamp(left, frame_width);
+    let bottom = bottom.clamp(top, frame_height);
+    if right == left || bottom == top {
+        return Err(CaptureError::InvalidRegion(
+            "region rounds to an empty pixel rectangle".into(),
+        ));
+    }
+    PixelRect::new(left, top, right - left, bottom - top)
+        .map_err(|error| CaptureError::InvalidRegion(error.to_string()))
+}
+
+/// Masks the region cutouts on a frame that the source already cropped to
+/// `crop`. Returns a cheap clone when there are no cutouts.
+pub fn mask_cutouts_in_crop(
+    source: &Frame,
+    region: &Region,
+    crop: PixelRect,
+    stream_width: u32,
+    stream_height: u32,
+) -> Frame {
+    if region.cutouts().is_empty() {
+        return source.clone();
+    }
+    let frame_width = crop.width();
+    let crop_stride = frame_width as usize * 4;
+    let mut rgba = source.rgba().to_vec();
+    for cutout in region.cutouts() {
+        let cut_left = (cutout.x() * f64::from(stream_width)).round() as u32;
+        let cut_top = (cutout.y() * f64::from(stream_height)).round() as u32;
+        let cut_right = (cutout.right() * f64::from(stream_width)).round() as u32;
+        let cut_bottom = (cutout.bottom() * f64::from(stream_height)).round() as u32;
+        let mask_left = cut_left.max(crop.x()).min(crop.right());
+        let mask_top = cut_top.max(crop.y()).min(crop.bottom());
+        let mask_right = cut_right.min(crop.right()).max(mask_left);
+        let mask_bottom = cut_bottom.min(crop.bottom()).max(mask_top);
+        for row in mask_top..mask_bottom {
+            let start =
+                ((row - crop.y()) as usize * crop_stride) + (mask_left - crop.x()) as usize * 4;
+            let end = start + (mask_right - mask_left) as usize * 4;
+            rgba[start..end].fill(0);
+        }
+    }
+    Frame::new(
+        source.generation(),
+        source.seq(),
+        frame_width,
+        crop.height(),
+        rgba,
+    )
+    .expect("masking preserves the source frame dimensions")
+}
 
 /// Crops `region` (normalized monitor coordinates) out of `source`, preserving
 /// the source generation and sequence number.
@@ -10,21 +75,11 @@ use overglot_core::{CaptureError, Frame, Region};
 pub fn crop_region(source: &Frame, region: Region) -> Result<Frame, CaptureError> {
     let frame_width = source.width();
     let frame_height = source.height();
-    let left = (region.x() * f64::from(frame_width)).round() as u32;
-    let top = (region.y() * f64::from(frame_height)).round() as u32;
-    let right = ((region.x() + region.width()) * f64::from(frame_width)).round() as u32;
-    let bottom = ((region.y() + region.height()) * f64::from(frame_height)).round() as u32;
-    let left = left.min(frame_width);
-    let top = top.min(frame_height);
-    let right = right.clamp(left, frame_width);
-    let bottom = bottom.clamp(top, frame_height);
-    let width = right - left;
-    let height = bottom - top;
-    if width == 0 || height == 0 {
-        return Err(CaptureError::InvalidRegion(
-            "region rounds to an empty pixel rectangle".into(),
-        ));
-    }
+    let crop = region_pixel_rect(&region, frame_width, frame_height)?;
+    let left = crop.x();
+    let top = crop.y();
+    let width = crop.width();
+    let height = crop.height();
 
     let source_stride = frame_width as usize * 4;
     let crop_stride = width as usize * 4;
@@ -41,10 +96,10 @@ pub fn crop_region(source: &Frame, region: Region) -> Result<Frame, CaptureError
         let cut_top = (cutout.y() * f64::from(frame_height)).round() as u32;
         let cut_right = (cutout.right() * f64::from(frame_width)).round() as u32;
         let cut_bottom = (cutout.bottom() * f64::from(frame_height)).round() as u32;
-        let mask_left = cut_left.max(left).min(right);
-        let mask_top = cut_top.max(top).min(bottom);
-        let mask_right = cut_right.min(right).max(mask_left);
-        let mask_bottom = cut_bottom.min(bottom).max(mask_top);
+        let mask_left = cut_left.max(left).min(crop.right());
+        let mask_top = cut_top.max(top).min(crop.bottom());
+        let mask_right = cut_right.min(crop.right()).max(mask_left);
+        let mask_bottom = cut_bottom.min(crop.bottom()).max(mask_top);
         for row in mask_top..mask_bottom {
             let start = ((row - top) as usize * crop_stride) + (mask_left - left) as usize * 4;
             let end = start + (mask_right - mask_left) as usize * 4;

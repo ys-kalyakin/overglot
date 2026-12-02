@@ -60,7 +60,8 @@ in English.
 
 The Profiles page creates and manages game profiles. It shows the active profile
 and lets you create, duplicate, rename, delete, and switch profiles. The
-**Static-content idle** switch is stored per profile.
+**Adaptive OCR** switch is stored per profile. It is on by default; turning it
+off restores fixed-cadence OCR and is the high-CPU choice.
 
 See [Profiles](profiles.md) for the per-profile/global split and the switching
 behavior.

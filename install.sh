@@ -5,7 +5,7 @@
 #
 # Optional environment variables:
 #   PREFIX   installation prefix (default: ~/.local)
-#   VERSION  release to install, for example 0.1.0 (default: latest)
+#   VERSION  release to install, for example 0.2.0 (default: latest)
 set -eu
 
 REPO=ys-kalyakin/overglot

@@ -33,7 +33,8 @@ pub struct Profile {
     pub advance_mode: AdvanceMode,
     pub text_reveal: TextRevealMode,
     /// Whether the pipeline may enter the static-content idle lock for this
-    /// game. Off when a profile file does not set it.
+    /// game. On when a profile file does not set it; an explicit `false`
+    /// stays off.
     pub static_content_idle: bool,
     /// Regular expressions whose matching fragments are removed from
     /// recognized text before translation.
@@ -56,7 +57,7 @@ impl Default for Profile {
             setup: SetupConfig::default(),
             advance_mode: AdvanceMode::Auto,
             text_reveal: TextRevealMode::Typewriter,
-            static_content_idle: false,
+            static_content_idle: true,
             filter_patterns: Vec::new(),
             position: None,
             overlay_mode: OverlayMode::Panel,
@@ -328,7 +329,7 @@ impl Profile {
                 },
                 advance_mode,
                 text_reveal,
-                static_content_idle: raw.dialogue.static_content_idle,
+                static_content_idle: raw.dialogue.static_content_idle.unwrap_or(true),
                 filter_patterns,
                 position,
                 overlay_mode,
@@ -860,7 +861,9 @@ impl Default for RawProfileRegion {
 struct RawProfileDialogue {
     advance_mode: String,
     text_reveal: String,
-    static_content_idle: bool,
+    /// `None` means the key was absent. Unset profiles default to on; an
+    /// explicit `false` stays off.
+    static_content_idle: Option<bool>,
 }
 
 impl Default for RawProfileDialogue {
@@ -868,7 +871,7 @@ impl Default for RawProfileDialogue {
         Self {
             advance_mode: "auto".to_owned(),
             text_reveal: "typewriter".to_owned(),
-            static_content_idle: false,
+            static_content_idle: None,
         }
     }
 }
@@ -979,8 +982,21 @@ languages_confirmed = true
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(profile.advance_mode, AdvanceMode::Manual);
         assert_eq!(profile.text_reveal, TextRevealMode::Typewriter);
-        assert!(!profile.static_content_idle);
+        assert!(profile.static_content_idle);
         assert_eq!(profile.position, None);
+    }
+
+    #[test]
+    fn explicit_static_content_idle_false_stays_off() {
+        let text = r#"
+version = 1
+name = "Legacy"
+[dialogue]
+static_content_idle = false
+"#;
+        let (profile, warnings) = Profile::parse_str(text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!profile.static_content_idle);
     }
 
     #[test]

@@ -46,7 +46,7 @@ wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh
 Set `PREFIX` to install elsewhere or `VERSION` to pin a release:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | VERSION=0.1.0 sh
+wget -qO- https://raw.githubusercontent.com/ys-kalyakin/overglot/main/install.sh | VERSION=0.2.0 sh
 ```
 
 Or install manually: download

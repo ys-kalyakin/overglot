@@ -2144,6 +2144,14 @@ impl SettingsApp {
                     1..=16,
                     "",
                 );
+                changed |= theme::slider_row(
+                    ui,
+                    Key::OcrDetLimit.text(self.language),
+                    &mut config.ocr.det_limit_side_len,
+                    480..=1280,
+                    "",
+                );
+                theme::help_text(ui, Key::OcrDetLimitHelp.text(self.language));
                 changed
             })
         });

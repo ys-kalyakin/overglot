@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-02
+goal: Bring release CPU below 10% during active dialogue and to about 2% when
+  subtitles are static or absent, without adding subtitle latency or regressing
+  OCR accuracy.

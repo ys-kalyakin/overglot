@@ -37,16 +37,18 @@ app. Synthetic baseline at 4 fps, 12 seconds wall clock:
 | Share of one core | about 1.3% |
 | GStreamer peak RSS | about 40 MB |
 
-The app keeps one RGBA copy per frame in a latest-value slot, about 14 MB at
-1440p. A static screen still flows through `videorate`, so idle capture has a
-small constant cost rather than zero. The live portal session adds compositor
-capture and PipeWire decode; the measured live baseline is below.
+The app keeps one RGBA copy per frame in a latest-value slot. With region-only
+capture the slot holds the cropped subtitle strip (about 2.4 MB for the default
+region at 1440p) instead of the full 14 MB monitor frame. A static screen still
+flows through `videorate`, so idle capture has a small constant cost rather than
+zero. The live portal session adds compositor capture and PipeWire decode; the
+measured live baseline is below.
 
 ## Live runtime baseline
 
 Measured on the reference machine with the profiling build, portal capture at
-4 fps, PP-OCRv6 with 2 threads, and the `default` profile with static-content
-idle enabled. Each scenario ran for 30 seconds after a 10-second warmup and was
+4 fps, PP-OCRv6 with 2 threads, and the `default` profile with adaptive OCR
+enabled. Each scenario ran for 30 seconds after a 10-second warmup and was
 sampled with `scripts/perf-snapshot.sh`:
 
 | Scenario | App CPU, before → after | Capture CPU, before → after | Total CPU, before → after | Context switches/s, before → after | App RSS, before → after |
@@ -133,6 +135,46 @@ The control round trip stayed at about 49 ms. The control accept loop sleeps
 
 Memory and thread counts were not stable between the two runs, so they are not
 used as evidence here.
+
+## Adaptive OCR scheduling
+
+Full PP-OCR detect+recognize is expensive: on the reference machine a Japanese
+strip costs about 160 ms wall time and 300 ms CPU per pass. The older gate
+dispatched OCR on nearly every changed frame, so animated gameplay could keep
+both OCR threads busy even when the subtitle text was unchanged. The adaptive
+scheduler changes that in four ways:
+
+- Change detection compares the subtitle band (the last recognized blocks plus
+  one line-height of margin) rather than the whole region. Background animation
+  outside the band no longer triggers OCR.
+- A changed band dispatches one OCR pass immediately, so subtitle onset does
+  not wait for a settle window. A completion never starts a back-to-back pass;
+  at most one pass is in flight.
+- After a no-text result, changed frames probe at most once per second; a static
+  scene probes nothing. One immediate retry is allowed for a new line in the
+  band that just held text. Text results clear the backoff.
+- The idle/deep intervals control only OCR probes. Capture keeps the configured
+  fps, so subtitle onset is still observed on every forwarded frame.
+
+The source-side `videocrop` before `videoconvert` reduces the capture pipe from
+a full 2560×1440 RGBA frame (about 14.7 MB) to the subtitle strip (about 2.4 MB
+for the reporting profile). Cutouts are still masked before OCR, and overlay
+mapping stays in monitor coordinates.
+
+The reference budgets for the release build, default profile, documented capture
+rate and 2 OCR threads are:
+
+| Scenario | Total CPU | App CPU |
+|---|---:|---:|
+| Paused or static, no text | ≤ 2% | ≤ 1.5% |
+| Animated gameplay, no subtitles | ≤ 10% | ≤ 8% |
+| Active dialogue | ≤ 10% | ≤ 8% |
+| Settings open | settings process ≤ 1% | runtime ≤ 2% |
+
+Subtitle onset p95 should stay at or below 1.2 s. The offline OCR fixture corpus
+is the quality gate for the detector side limit (`det_limit_side_len`, default
+960). Lower values cut CPU but are adopted only if Japanese and English
+accepted text and block coverage stay unchanged.
 
 ## OCR
 
@@ -225,7 +267,10 @@ possible and falls back to a full panel copy otherwise.
 
 - Lower **Frames per second** from 4 to 2 or 1.
 - Keep OCR threads at 2 for gaming; raise to 4 only with CPU headroom.
-- Enable **Static-content idle** for dialogue-heavy games.
+- Keep **Adaptive OCR** on for dialogue-heavy games. Turning it off restores
+  fixed-cadence OCR and is the high-CPU choice.
+- Lower the **Detector side limit** from 960 toward 640 only if small text still
+  reads correctly.
 - Use a smaller OCR region, excluding HUD elements with cutouts.
 - Use a smaller/faster translation model or a local Ollama model.
 - Disable streaming if the provider's stream adds overhead; final-only can be

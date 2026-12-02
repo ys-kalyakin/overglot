@@ -1,4 +1,4 @@
-use image::{DynamicImage, RgbaImage, imageops::FilterType};
+use image::{DynamicImage, imageops::FilterType};
 use overglot_core::{Frame, OcrEngine, OcrError, OcrOutcome, SourceLanguage};
 use pure_onnx_ocr::OcrEngineBuilder;
 use tracing::debug;
@@ -14,6 +14,9 @@ pub struct PpOcrV6Config {
     pub min_chars: usize,
     pub source_language: SourceLanguage,
     pub upscale: f32,
+    /// Long-side limit for the detector input. Lower values cut OCR CPU but
+    /// can lose small text.
+    pub det_limit_side_len: u32,
     /// Detection probability-map threshold. `None` keeps the model config.
     pub det_threshold: Option<f32>,
     /// Detection box-score threshold. `None` keeps the model config.
@@ -28,6 +31,7 @@ impl Default for PpOcrV6Config {
             min_chars: 2,
             source_language: SourceLanguage::Auto,
             upscale: 1.0,
+            det_limit_side_len: 960,
             det_threshold: None,
             det_box_threshold: Some(0.7),
         }
@@ -50,6 +54,11 @@ impl PpOcrV6Config {
         }
         if !self.upscale.is_finite() || !(1.0..=4.0).contains(&self.upscale) {
             return Err(OcrError::Config("upscale must be in 1..=4".into()));
+        }
+        if !(480..=1280).contains(&self.det_limit_side_len) {
+            return Err(OcrError::Config(
+                "detector input limit must be in 480..=1280".into(),
+            ));
         }
         for (name, value) in [
             ("detection threshold", self.det_threshold),
@@ -77,7 +86,8 @@ impl PpOcrV6Engine {
         let mut builder = OcrEngineBuilder::new()
             .det_model_dir(&paths.det_dir)
             .rec_model_dir(&paths.rec_dir)
-            .inference_threads(config.inference_threads.max(1));
+            .inference_threads(config.inference_threads.max(1))
+            .det_limit_side_len(config.det_limit_side_len);
         if let Some(threshold) = config.det_threshold {
             builder = builder.det_threshold(threshold);
         }
@@ -180,14 +190,21 @@ fn normalize_detection_box(
 
 /// Converts an RGBA frame to RGB and optionally upscales it for small crops.
 pub fn preprocess(frame: &Frame, upscale: f32) -> Result<DynamicImage, OcrError> {
-    let image = RgbaImage::from_raw(frame.width(), frame.height(), frame.rgba().to_vec())
-        .ok_or_else(|| OcrError::InvalidFrame("RGBA buffer does not match dimensions".into()))?;
-    let rgb = DynamicImage::ImageRgba8(image).to_rgb8();
+    let (width, height) = (frame.width(), frame.height());
+    if frame.rgba().len() != width as usize * height as usize * 4 {
+        return Err(OcrError::InvalidFrame(
+            "RGBA buffer does not match dimensions".into(),
+        ));
+    }
+    let mut rgb = image::RgbImage::new(width, height);
+    for (pixel, rgba) in rgb.pixels_mut().zip(frame.rgba().chunks_exact(4)) {
+        pixel.0 = [rgba[0], rgba[1], rgba[2]];
+    }
     if (upscale - 1.0).abs() < f32::EPSILON {
         return Ok(DynamicImage::ImageRgb8(rgb));
     }
-    let width = ((rgb.width() as f32) * upscale).round().max(1.0) as u32;
-    let height = ((rgb.height() as f32) * upscale).round().max(1.0) as u32;
+    let width = ((width as f32) * upscale).round().max(1.0) as u32;
+    let height = ((height as f32) * upscale).round().max(1.0) as u32;
     Ok(DynamicImage::ImageRgb8(image::imageops::resize(
         &rgb,
         width,
@@ -241,5 +258,32 @@ mod tests {
                 Err(OcrError::Config(_))
             ));
         }
+    }
+
+    #[test]
+    fn detector_input_limit_is_validated() {
+        for limit in [479, 1281] {
+            let config = PpOcrV6Config {
+                det_limit_side_len: limit,
+                ..PpOcrV6Config::default()
+            };
+            assert!(matches!(
+                PpOcrV6Engine::new(&fake_paths(), config),
+                Err(OcrError::Config(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn direct_rgb_conversion_matches_the_old_image_pipeline() {
+        let mut bytes = Vec::new();
+        for i in 0..3u8 {
+            bytes.extend_from_slice(&[i * 10, i * 20, i * 30, 255 - i]);
+        }
+        let frame = Frame::new(1, 1, 3, 1, bytes.clone()).unwrap();
+        let direct = preprocess(&frame, 1.0).unwrap().to_rgb8();
+        let old = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(3, 1, bytes).unwrap())
+            .to_rgb8();
+        assert_eq!(direct, old);
     }
 }

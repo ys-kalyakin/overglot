@@ -361,6 +361,9 @@ pub struct SettingsHandles {
     pub controls_enabled: bool,
     pub runtime_picker: bool,
     pub runtime_status: Arc<Mutex<String>>,
+    /// Set once eframe creates the context. Background pollers wake the UI
+    /// only when they publish a change.
+    pub repaint: Arc<Mutex<Option<egui::Context>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -677,6 +680,10 @@ impl SettingsApp {
         handles: SettingsHandles,
     ) -> Self {
         theme::configure(&cc.egui_ctx);
+        *handles
+            .repaint
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(cc.egui_ctx.clone());
         let (manager, model_error) = match ModelManifest::bundled() {
             Ok(manifest) => (
                 Some(Arc::new(ModelManager::new(
@@ -2065,10 +2072,6 @@ impl eframe::App for SettingsApp {
         }
         if self.capture_events.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.controls_enabled {
-            // The status and grant pollers update shared state from another
-            // thread; keep the window refreshing even without pointer input.
-            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 }

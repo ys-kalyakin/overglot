@@ -34,6 +34,8 @@ pub struct TranslationTag {
 /// OCR regularly drops a label for one or two frames while the game keeps
 /// drawing it. Hiding immediately makes the in-place cards blink.
 const IN_PLACE_HIDE_GRACE_MS: u64 = 500;
+/// A translation that never reports back must not hold a slot forever.
+const TRANSLATION_WATCHDOG_MS: u64 = 6_000;
 
 /// The previous phrase slides into its history slot over this fixed time.
 const IN_PLACE_TRANSITION_MS: u64 = 240;
@@ -144,6 +146,32 @@ fn union_rect(a: PixelRect, b: PixelRect) -> PixelRect {
         a.bottom().max(b.bottom()) - y,
     )
     .expect("union of two valid rectangles is valid")
+}
+
+/// The horizontal band that holds the last recognized subtitle blocks, plus
+/// one line height of margin. A short region or missing blocks compare the
+/// whole region instead.
+fn focus_band_from_blocks(blocks: &[OcrBlock], frame_height: u32) -> Option<(u32, u32)> {
+    let mut top = u32::MAX;
+    let mut bottom = 0;
+    let mut line_height = 0;
+    for block in blocks {
+        let rect = block.rect();
+        top = top.min(rect.y());
+        bottom = bottom.max(rect.bottom());
+        line_height = line_height.max(rect.height());
+    }
+    if top == u32::MAX || frame_height == 0 {
+        return None;
+    }
+    let line_height = line_height.max(1);
+    if frame_height <= line_height.saturating_mul(4) {
+        return None;
+    }
+    let margin = line_height.max(24);
+    let top = top.saturating_sub(margin);
+    let bottom = bottom.saturating_add(margin).min(frame_height);
+    (bottom > top).then_some((top, bottom))
 }
 
 fn in_place_texts_match(a: &InPlaceContent, b: &InPlaceContent) -> bool {
@@ -540,6 +568,26 @@ impl PipelineEvent {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OcrSchedulingMode {
+    #[default]
+    Active,
+    Settling,
+    Locked,
+    NoTextBackoff,
+}
+
+impl OcrSchedulingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Settling => "settling",
+            Self::Locked => "locked",
+            Self::NoTextBackoff => "no-text-backoff",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Diagnostics {
     pub frames_seen: u64,
@@ -547,11 +595,20 @@ pub struct Diagnostics {
     pub frames_skipped_paused: u64,
     pub frames_skipped_ocr_busy: u64,
     pub ocr_runs: u64,
+    pub ocr_dispatched: u64,
+    pub ocr_skipped_stable: u64,
+    pub ocr_skipped_no_text: u64,
+    pub ocr_deferred_busy: u64,
+    pub ocr_mode: OcrSchedulingMode,
+    /// The last 64 intervals between OCR dispatches, for the periodic log.
+    pub ocr_intervals_ms: VecDeque<u64>,
     pub ocr_errors: u64,
     pub last_ocr_ms: Option<u64>,
     pub ocr_total_ms: u64,
     pub translation_requests: u64,
     pub translation_errors: u64,
+    /// Translations abandoned by the in-place stall watchdog.
+    pub translation_timeouts: u64,
     /// Lines dropped because the provider returned only previous-line context.
     pub context_echo_dropped: u64,
     /// How many lines each engine served, including cache hits.
@@ -630,6 +687,24 @@ pub struct Diagnostics {
 impl Diagnostics {
     pub fn average_ocr_ms(&self) -> Option<u64> {
         self.ocr_total_ms.checked_div(self.ocr_runs)
+    }
+
+    pub fn average_ocr_interval_ms(&self) -> Option<u64> {
+        if self.ocr_intervals_ms.is_empty() {
+            return None;
+        }
+        let total: u64 = self.ocr_intervals_ms.iter().sum();
+        total.checked_div(self.ocr_intervals_ms.len() as u64)
+    }
+
+    pub fn ocr_interval_p95_ms(&self) -> Option<u64> {
+        if self.ocr_intervals_ms.is_empty() {
+            return None;
+        }
+        let mut values: Vec<u64> = self.ocr_intervals_ms.iter().copied().collect();
+        values.sort_unstable();
+        let index = ((values.len() - 1) as f64 * 0.95).ceil() as usize;
+        values.get(index).copied()
     }
 
     pub fn average_translation_ms(&self) -> Option<u64> {
@@ -782,6 +857,8 @@ fn in_place_match<'a>(
 
 #[derive(Clone, Debug)]
 struct PendingRequest {
+    /// When the request was handed to the translation service.
+    started_ms: u64,
     keys: Box<[CacheKey]>,
     /// The source line this request translates.
     source_text: String,
@@ -804,7 +881,20 @@ pub struct Pipeline {
     generation: u64,
     ocr_generation: u64,
     ocr_in_flight: bool,
-    queued_frame: Option<Frame>,
+    /// Set when a changed frame arrived while OCR was busy. The next captured
+    /// frame supplies fresh pixels; the old frame is never queued.
+    dispatch_due: bool,
+    /// First changed frame after start/reset dispatches immediately.
+    first_frame_after_reset: bool,
+    /// Horizontal band compared by the change gate, derived from the last
+    /// recognized blocks. `None` compares the whole region.
+    focus_band: Option<(u32, u32)>,
+    /// A NoText result keeps the last band for one immediate retry: a new line
+    /// in the same place must not wait for the no-text backoff.
+    no_text_retry: bool,
+    /// No-text results suppress OCR dispatch until this deadline.
+    no_text_backoff_until_ms: u64,
+    last_ocr_dispatch_ms: Option<u64>,
     /// The frame that produced the in-flight OCR result, kept for the
     /// background plate test.
     ocr_frame: Option<(u64, Frame)>,
@@ -857,7 +947,7 @@ impl Pipeline {
             config,
             filters,
             prompt,
-            gate: FrameGate::new(0.002),
+            gate: FrameGate::new(0.005),
             idle,
             cache,
             state: PipelineState::Idle,
@@ -866,7 +956,12 @@ impl Pipeline {
             generation: 0,
             ocr_generation: 0,
             ocr_in_flight: false,
-            queued_frame: None,
+            dispatch_due: false,
+            first_frame_after_reset: true,
+            focus_band: None,
+            no_text_retry: false,
+            no_text_backoff_until_ms: 0,
+            last_ocr_dispatch_ms: None,
             ocr_frame: None,
             next_seq: 0,
             lines: VecDeque::new(),
@@ -919,11 +1014,10 @@ impl Pipeline {
         &self.config
     }
 
-    /// The interval the capture poll should pace frame forwarding by: the
-    /// active fps period, or the stretched ladder interval while the idle
-    /// mode adapts the cadence.
-    pub fn sampling_interval_ms(&self) -> u64 {
-        self.idle.sampling_interval_ms()
+    /// The interval between OCR probes. Capture forwarding keeps its own
+    /// configured cadence and is not paced by this value.
+    pub fn ocr_probe_interval_ms(&self) -> u64 {
+        self.idle.ocr_probe_interval_ms()
     }
 
     /// True while the pipeline has work that can make progress on a short poll.
@@ -933,7 +1027,7 @@ impl Pipeline {
             return false;
         }
         self.ocr_in_flight
-            || self.queued_frame.is_some()
+            || self.dispatch_due
             || !self.display_queue.is_empty()
             || !self.in_place_queue.is_empty()
     }
@@ -1005,7 +1099,17 @@ impl Pipeline {
         self.started = true;
         self.state = PipelineState::Watching;
         self.gate.reset();
+        self.reset_ocr_schedule();
         Vec::new()
+    }
+
+    fn reset_ocr_schedule(&mut self) {
+        self.dispatch_due = false;
+        self.first_frame_after_reset = true;
+        self.focus_band = None;
+        self.no_text_retry = false;
+        self.no_text_backoff_until_ms = 0;
+        self.last_ocr_dispatch_ms = None;
     }
 
     pub fn handle(&mut self, event: PipelineEvent) -> Vec<PipelineAction> {
@@ -1093,37 +1197,140 @@ impl Pipeline {
         }
         let was_locked = self.idle.is_locked();
         let lock_age_before = self.idle.lock_age_ms(now_ms);
-        let interval_before = self.idle.sampling_interval_ms();
-        let observation = self.gate.observe(&frame);
+        let interval_before = self.idle.ocr_probe_interval_ms();
+        let observation = self.gate.observe_in_band(&frame, self.focus_band);
         let decision = self.idle.observe_frame(now_ms, observation.score);
-        if was_locked && !self.idle.is_locked() {
+        let lock_released = was_locked && !self.idle.is_locked();
+        if lock_released {
             self.record_idle_exit(lock_age_before);
-            // Force the next frame through OCR so the changed content is
-            // recognized even though the gate already stored its signature.
+            // Force the current frame through OCR so the changed content is
+            // recognized without waiting for another capture sample.
             self.gate.reset();
         }
         self.diagnostics.fast_bursts = self.idle.bursts_started();
-        if self.idle.sampling_interval_ms() != interval_before {
+        if self.idle.ocr_probe_interval_ms() != interval_before {
             self.diagnostics.cadence_transitions += 1;
         }
-        if !observation.changed {
-            self.diagnostics.frames_skipped_unchanged += 1;
-            self.diagnostics.last_skip_reason = Some("unchanged");
-            return;
-        }
+
         if decision == FrameDecision::SkipLocked {
             self.diagnostics.frames_skipped_idle += 1;
+            // Background motion outside the focus band is the only signal that
+            // a subtitle may have moved out of the last band. Probe it at the
+            // idle/deep interval instead of OCRing every frame. A static scene
+            // has no whole-region change and probes nothing.
+            let probe_due = self.last_ocr_dispatch_ms.is_none_or(|last| {
+                now_ms.saturating_sub(last) >= self.idle.ocr_probe_interval_ms()
+            });
+            if !self.ocr_in_flight
+                && probe_due
+                && observation.whole_score > self.config.idle.enter_threshold
+            {
+                self.dispatch_due = false;
+                self.try_dispatch_ocr(now_ms, frame, actions);
+                return;
+            }
+            self.diagnostics.ocr_skipped_stable += 1;
             self.diagnostics.last_skip_reason = Some("idle-lock");
-            self.queued_frame = None;
+            self.dispatch_due = false;
+            self.update_ocr_mode(now_ms);
             return;
         }
+
+        if now_ms < self.no_text_backoff_until_ms {
+            // NoText normally waits for the backoff. A new line in the band
+            // that just held text is the common case and must not wait a full
+            // second; allow one immediate retry in that band.
+            let retry_in_band = self.no_text_retry
+                && self.focus_band.is_some()
+                && observation.changed
+                && !self.ocr_in_flight;
+            if !retry_in_band {
+                self.diagnostics.ocr_skipped_no_text += 1;
+                self.diagnostics.last_skip_reason = Some("no-text-backoff");
+                self.dispatch_due = false;
+                self.update_ocr_mode(now_ms);
+                return;
+            }
+            self.no_text_retry = false;
+            self.no_text_backoff_until_ms = 0;
+            // One shot: if this probe is also NoText, do not retry forever.
+            self.focus_band = None;
+        } else if self.no_text_retry {
+            self.no_text_retry = false;
+            self.focus_band = None;
+        }
+
+        // A frame changed while OCR was busy. The next captured frame is
+        // dispatched as-is; the old frame is never queued.
+        if self.dispatch_due && !self.ocr_in_flight {
+            self.dispatch_due = false;
+            self.try_dispatch_ocr(now_ms, frame, actions);
+            return;
+        }
+
         if self.ocr_in_flight {
-            self.queued_frame = Some(frame);
-            self.diagnostics.frames_skipped_ocr_busy += 1;
-            self.diagnostics.last_skip_reason = Some("ocr-busy");
+            if observation.changed || lock_released {
+                self.dispatch_due = true;
+                self.diagnostics.frames_skipped_ocr_busy += 1;
+                self.diagnostics.ocr_deferred_busy += 1;
+                self.diagnostics.last_skip_reason = Some("ocr-busy");
+            } else {
+                self.diagnostics.frames_skipped_unchanged += 1;
+                self.diagnostics.last_skip_reason = Some("unchanged");
+            }
+            self.update_ocr_mode(now_ms);
             return;
         }
+
+        if !observation.changed && !lock_released {
+            self.diagnostics.frames_skipped_unchanged += 1;
+            self.diagnostics.last_skip_reason = Some("unchanged");
+            self.update_ocr_mode(now_ms);
+            return;
+        }
+
+        self.first_frame_after_reset = false;
+        self.try_dispatch_ocr(now_ms, frame, actions);
+    }
+
+    fn try_dispatch_ocr(&mut self, now_ms: u64, frame: Frame, actions: &mut Vec<PipelineAction>) {
+        if self.ocr_in_flight {
+            self.dispatch_due = true;
+            self.diagnostics.frames_skipped_ocr_busy += 1;
+            self.diagnostics.ocr_deferred_busy += 1;
+            self.diagnostics.last_skip_reason = Some("ocr-busy");
+            self.update_ocr_mode(now_ms);
+            return;
+        }
+        if now_ms < self.no_text_backoff_until_ms {
+            self.diagnostics.ocr_skipped_no_text += 1;
+            self.diagnostics.last_skip_reason = Some("no-text-backoff");
+            self.update_ocr_mode(now_ms);
+            return;
+        }
+        if let Some(previous) = self.last_ocr_dispatch_ms {
+            let interval = now_ms.saturating_sub(previous);
+            if interval > 0 {
+                if self.diagnostics.ocr_intervals_ms.len() == 64 {
+                    self.diagnostics.ocr_intervals_ms.pop_front();
+                }
+                self.diagnostics.ocr_intervals_ms.push_back(interval);
+            }
+        }
+        self.last_ocr_dispatch_ms = Some(now_ms);
         self.dispatch_ocr(now_ms, frame, actions);
+    }
+
+    fn update_ocr_mode(&mut self, now_ms: u64) {
+        self.diagnostics.ocr_mode = if self.idle.is_locked() {
+            OcrSchedulingMode::Locked
+        } else if now_ms < self.no_text_backoff_until_ms {
+            OcrSchedulingMode::NoTextBackoff
+        } else if self.dispatch_due {
+            OcrSchedulingMode::Settling
+        } else {
+            OcrSchedulingMode::Active
+        };
     }
 
     fn dispatch_ocr(&mut self, _now_ms: u64, frame: Frame, actions: &mut Vec<PipelineAction>) {
@@ -1131,6 +1338,8 @@ impl Pipeline {
         self.ocr_in_flight = true;
         self.ocr_frame = Some((self.ocr_generation, frame.clone()));
         self.diagnostics.ocr_runs += 1;
+        self.diagnostics.ocr_dispatched += 1;
+        self.diagnostics.ocr_mode = OcrSchedulingMode::Active;
         actions.push(PipelineAction::RunOcr {
             frame,
             generation: self.ocr_generation,
@@ -1166,10 +1375,20 @@ impl Pipeline {
             .map(|(_, frame)| frame);
         self.diagnostics.last_ocr_ms = Some(duration_ms);
         self.diagnostics.ocr_total_ms = self.diagnostics.ocr_total_ms.saturating_add(duration_ms);
+        self.focus_band = match (&outcome, frame.as_ref()) {
+            (Ok(OcrOutcome::Text { blocks, .. }), Some(frame)) if !blocks.is_empty() => {
+                focus_band_from_blocks(blocks, frame.height())
+            }
+            // Keep the last band through NoText so a new line in the same
+            // place can bypass the no-text backoff once.
+            (Ok(OcrOutcome::NoText), _) => self.focus_band,
+            _ => None,
+        };
 
         match outcome {
             Err(error) => {
                 self.diagnostics.ocr_errors += 1;
+                self.no_text_retry = false;
                 self.state = PipelineState::Error {
                     stage: Stage::Ocr,
                     message: error.to_string(),
@@ -1181,6 +1400,8 @@ impl Pipeline {
             }
             Ok(OcrOutcome::NoText) => {
                 self.diagnostics.no_text += 1;
+                self.no_text_retry = true;
+                self.no_text_backoff_until_ms = now_ms.saturating_add(1_000);
                 self.handle_no_text(now_ms, actions);
                 actions.push(PipelineAction::Status(StatusEvent::NoText));
             }
@@ -1190,6 +1411,8 @@ impl Pipeline {
                 language,
                 blocks,
             }) => {
+                self.no_text_retry = false;
+                self.no_text_backoff_until_ms = 0;
                 tracing::debug!(
                     chars = text.chars().count(),
                     confidence,
@@ -1198,6 +1421,7 @@ impl Pipeline {
                     "OCR text"
                 );
                 let chars = if self.config.overlay_mode == OverlayMode::InPlace {
+                    self.idle.note_ocr_text(now_ms, Some(&text));
                     self.handle_in_place(now_ms, blocks, language, frame.as_ref(), actions);
                     self.in_place
                         .iter()
@@ -1218,14 +1442,7 @@ impl Pipeline {
             }
         }
 
-        // While the idle lock holds, no further OCR is dispatched; a queued
-        // frame is dropped and the next frame after the release is forced
-        // through the gate.
-        if !self.idle.is_locked()
-            && let Some(frame) = self.queued_frame.take()
-        {
-            self.dispatch_ocr(now_ms, frame, actions);
-        }
+        self.update_ocr_mode(now_ms);
     }
 
     fn handle_text(
@@ -1639,6 +1856,7 @@ impl Pipeline {
             self.in_place_pending.insert(
                 id,
                 PendingRequest {
+                    started_ms: now_ms,
                     keys,
                     source_text: source_text.clone(),
                     context_pairs: Vec::new(),
@@ -1956,13 +2174,13 @@ impl Pipeline {
     }
 
     fn handle_no_text(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        self.idle.note_ocr_text(now_ms, None);
         if self.config.overlay_mode == OverlayMode::InPlace {
             self.defer_in_place_hide(now_ms, actions);
             self.update_state();
             return;
         }
         self.clear_in_place(actions);
-        self.idle.note_ocr_text(now_ms, None);
         // A line that never survived its settle window is an OCR false
         // positive, not part of the dialogue history.
         let dropped = self.discard_provisional_tail();
@@ -2007,13 +2225,14 @@ impl Pipeline {
 
         let was_locked = self.idle.is_locked();
         let lock_age_before = self.idle.lock_age_ms(now_ms);
-        let interval_before = self.idle.sampling_interval_ms();
+        let interval_before = self.idle.ocr_probe_interval_ms();
         self.idle.tick(now_ms);
         if was_locked && !self.idle.is_locked() {
             self.record_idle_exit(lock_age_before);
             self.gate.reset();
+            self.first_frame_after_reset = true;
         }
-        if self.idle.sampling_interval_ms() != interval_before {
+        if self.idle.ocr_probe_interval_ms() != interval_before {
             self.diagnostics.cadence_transitions += 1;
         }
 
@@ -2045,6 +2264,7 @@ impl Pipeline {
 
         self.pump_display(now_ms, actions);
         self.pump_translations(now_ms, actions);
+        self.expire_stalled_translations(now_ms, actions);
 
         if let Some(deadline) = self.linger_deadline
             && now_ms >= deadline
@@ -2081,6 +2301,58 @@ impl Pipeline {
 
         self.update_state();
         self.refresh_panel(actions);
+    }
+
+    /// Abandons requests that outlived the watchdog, freeing their slots and
+    /// letting the queued lines translate. Late results become late_results.
+    fn expire_stalled_translations(&mut self, now_ms: u64, actions: &mut Vec<PipelineAction>) {
+        let mut timed_out = false;
+        let stalled_in_place: Vec<u64> = self
+            .in_place_pending
+            .iter()
+            .filter(|(_, pending)| {
+                now_ms.saturating_sub(pending.started_ms) >= TRANSLATION_WATCHDOG_MS
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stalled_in_place {
+            if self.in_place_pending.remove(&id).is_none() {
+                continue;
+            }
+            self.diagnostics.translation_errors += 1;
+            self.diagnostics.translation_timeouts += 1;
+            self.in_place.retain(|block| block.id != id);
+            actions.push(PipelineAction::CancelTranslation {
+                seq: id,
+                revision: 0,
+            });
+            timed_out = true;
+        }
+
+        let stalled_panel: Vec<(u64, u64)> = self
+            .pending_requests
+            .iter()
+            .filter(|(_, pending)| {
+                now_ms.saturating_sub(pending.started_ms) >= TRANSLATION_WATCHDOG_MS
+            })
+            .map(|(&(seq, revision), _)| (seq, revision))
+            .collect();
+        for (seq, revision) in stalled_panel {
+            if self.pending_requests.remove(&(seq, revision)).is_none() {
+                continue;
+            }
+            self.diagnostics.translation_errors += 1;
+            self.diagnostics.translation_timeouts += 1;
+            actions.push(PipelineAction::CancelTranslation { seq, revision });
+            self.mark_line_failed(seq, revision, &TranslationError::Timeout, now_ms, actions);
+            timed_out = true;
+        }
+
+        if timed_out {
+            self.pump_in_place(now_ms, actions);
+            self.pump_translations(now_ms, actions);
+            self.refresh_in_place(actions);
+        }
     }
 
     fn enqueue_display(&mut self, seq: u64, now_ms: u64, actions: &mut Vec<PipelineAction>) {
@@ -2374,6 +2646,7 @@ impl Pipeline {
             self.pending_requests.insert(
                 (seq, revision),
                 PendingRequest {
+                    started_ms: now_ms,
                     keys,
                     source_text: source_text.clone(),
                     context_pairs,
@@ -2773,8 +3046,8 @@ impl Pipeline {
         self.generation += 1;
         self.ocr_generation += 1;
         self.ocr_in_flight = false;
-        self.queued_frame = None;
         self.ocr_frame = None;
+        self.reset_ocr_schedule();
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.idle.reset();
@@ -2791,9 +3064,9 @@ impl Pipeline {
         self.paused = false;
         self.state = PipelineState::Watching;
         self.gate.reset();
-        self.queued_frame = None;
         self.ocr_in_flight = false;
         self.ocr_frame = None;
+        self.reset_ocr_schedule();
         self.ocr_generation += 1;
         self.generation += 1;
         self.idle.reset();
@@ -2803,8 +3076,8 @@ impl Pipeline {
         self.generation += 1;
         self.ocr_generation += 1;
         self.ocr_in_flight = false;
-        self.queued_frame = None;
         self.ocr_frame = None;
+        self.reset_ocr_schedule();
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.context.clear();
@@ -2825,8 +3098,8 @@ impl Pipeline {
         self.generation += 1;
         self.ocr_generation += 1;
         self.ocr_in_flight = false;
-        self.queued_frame = None;
         self.ocr_frame = None;
+        self.reset_ocr_schedule();
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.context.clear();
@@ -2858,8 +3131,8 @@ impl Pipeline {
         self.generation += 1;
         self.ocr_generation += 1;
         self.ocr_in_flight = false;
-        self.queued_frame = None;
         self.ocr_frame = None;
+        self.reset_ocr_schedule();
         self.cancel_all(actions);
         self.clear_dialogue(actions);
         self.context.clear();
@@ -3136,6 +3409,35 @@ mod tests {
         let mut pipeline = Pipeline::new(config());
         let _ = pipeline.start();
         pipeline
+    }
+
+    #[test]
+    fn focus_band_covers_one_line_with_margin() {
+        let block = OcrBlock::new("line", 0.9, PixelRect::new(10, 100, 180, 20).unwrap()).unwrap();
+        assert_eq!(focus_band_from_blocks(&[block], 200), Some((76, 144)));
+    }
+
+    #[test]
+    fn focus_band_covers_two_lines() {
+        let first = OcrBlock::new("one", 0.9, PixelRect::new(10, 100, 180, 20).unwrap()).unwrap();
+        let second = OcrBlock::new("two", 0.9, PixelRect::new(10, 130, 180, 20).unwrap()).unwrap();
+        assert_eq!(
+            focus_band_from_blocks(&[first, second], 200),
+            Some((76, 174))
+        );
+    }
+
+    #[test]
+    fn focus_band_is_none_without_blocks_or_in_a_short_region() {
+        assert_eq!(focus_band_from_blocks(&[], 200), None);
+        let block = OcrBlock::new("line", 0.9, PixelRect::new(10, 20, 180, 20).unwrap()).unwrap();
+        assert_eq!(focus_band_from_blocks(&[block], 60), None);
+    }
+
+    #[test]
+    fn focus_band_clamps_at_the_frame_edge() {
+        let block = OcrBlock::new("edge", 0.9, PixelRect::new(10, 180, 180, 20).unwrap()).unwrap();
+        assert_eq!(focus_band_from_blocks(&[block], 200), Some((156, 200)));
     }
 
     fn display_one(pipeline: &mut Pipeline, text: &str, now_ms: u64) -> u64 {

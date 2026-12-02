@@ -86,6 +86,7 @@ impl Runtime {
             confidence_threshold: config.ocr.confidence,
             min_chars: config.ocr.min_chars,
             source_language: config.general.source_language,
+            det_limit_side_len: config.ocr.det_limit_side_len,
             ..PpOcrV6Config::default()
         };
         let commands = self.commands.clone();

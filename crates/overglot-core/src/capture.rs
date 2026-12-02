@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::{Frame, Region, SecretString, Wake};
+use crate::{Frame, PixelRect, Region, SecretString, Wake};
 
 /// A capture request for one monitor stream.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +80,9 @@ impl CaptureRequest {
 pub struct CaptureInfo {
     stream_width: u32,
     stream_height: u32,
+    /// Pixel rectangle the source already cropped to, relative to the stream.
+    /// `None` means frames cover the whole stream.
+    frame_crop: Option<PixelRect>,
     mapping: Option<String>,
     restore_token: Option<SecretString>,
 }
@@ -94,9 +97,29 @@ impl CaptureInfo {
         Self {
             stream_width,
             stream_height,
+            frame_crop: None,
             mapping,
             restore_token,
         }
+    }
+
+    pub fn with_frame_crop(mut self, crop: PixelRect) -> Self {
+        self.frame_crop = Some(crop);
+        self
+    }
+
+    pub fn frame_crop(&self) -> Option<PixelRect> {
+        self.frame_crop
+    }
+
+    pub fn frame_width(&self) -> u32 {
+        self.frame_crop
+            .map_or(self.stream_width, |crop| crop.width())
+    }
+
+    pub fn frame_height(&self) -> u32 {
+        self.frame_crop
+            .map_or(self.stream_height, |crop| crop.height())
     }
 
     pub fn stream_width(&self) -> u32 {

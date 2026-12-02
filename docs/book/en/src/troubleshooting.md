@@ -212,7 +212,9 @@ normal and keep a fallback engine.
 - Lower **Frames per second** to 2 or 1.
 - Keep OCR threads at 2; use 4 only with CPU headroom.
 - Shrink the region and mask HUD elements.
-- Enable **Static-content idle** for dialogue-heavy games.
+- Keep **Adaptive OCR** on for dialogue-heavy games; turning it off restores
+  fixed-cadence OCR and is the high-CPU choice.
+- Lower the **Detector side limit** from 960 if small text still reads correctly.
 - Use a smaller translation model.
 - Check the GStreamer child with `pidstat -p <gst-launch-pid> 1` or
   `top -H -p <pid>`.

@@ -46,13 +46,13 @@ impl Default for IdleParams {
     fn default() -> Self {
         Self {
             enabled: false,
-            enter_threshold: 0.02,
-            unlock_threshold: 0.10,
+            enter_threshold: 0.01,
+            unlock_threshold: 0.02,
             text_similarity: 0.95,
             passes: 3,
-            min_idle_ms: 2000,
+            min_idle_ms: 250,
             idle_sample_ms: 1500,
-            deep_sample_ms: 4000,
+            deep_sample_ms: 6000,
             burst_samples: 8,
             active_sample_ms: 250,
         }
@@ -87,8 +87,10 @@ pub struct IdleController {
     locked: bool,
     locked_since_ms: Option<u64>,
     /// Set when a real change arrives while locked; the lock releases once
-    /// the minimum idle time has also passed.
+    /// the minimum idle time has also passed and the band has gone quiet.
     unlock_pending: bool,
+    /// A quiet frame arrived after the latched change.
+    unlock_quiet: bool,
     similar_passes: u32,
     last_ocr_text: Option<String>,
     quiet_samples: u32,
@@ -103,6 +105,7 @@ impl IdleController {
             locked: false,
             locked_since_ms: None,
             unlock_pending: false,
+            unlock_quiet: false,
             similar_passes: 0,
             last_ocr_text: None,
             quiet_samples: 0,
@@ -132,6 +135,7 @@ impl IdleController {
         self.locked = false;
         self.locked_since_ms = None;
         self.unlock_pending = false;
+        self.unlock_quiet = false;
         self.similar_passes = 0;
         self.last_ocr_text = None;
         self.quiet_samples = 0;
@@ -152,6 +156,7 @@ impl IdleController {
         if self.locked {
             if real_change {
                 self.unlock_pending = true;
+                self.unlock_quiet = false;
                 if self.ladder_level() == LadderLevel::DeepIdle && self.params.burst_samples > 0 {
                     self.burst_remaining = self.params.burst_samples;
                     self.bursts_started += 1;
@@ -159,8 +164,11 @@ impl IdleController {
                 self.quiet_samples = 0;
             } else if quiet {
                 self.quiet_samples += 1;
+                if self.unlock_pending {
+                    self.unlock_quiet = true;
+                }
             }
-            if self.unlock_pending && self.min_idle_elapsed(now_ms) {
+            if self.unlock_pending && self.unlock_quiet && self.min_idle_elapsed(now_ms) {
                 self.release();
                 return FrameDecision::Process;
             }
@@ -182,7 +190,7 @@ impl IdleController {
     /// Runs the release check between frames so a latched change releases as
     /// soon as the minimum idle time has passed.
     pub fn tick(&mut self, now_ms: u64) {
-        if !self.params.enabled || !self.locked || !self.unlock_pending {
+        if !self.params.enabled || !self.locked || !self.unlock_pending || !self.unlock_quiet {
             return;
         }
         if self.min_idle_elapsed(now_ms) {
@@ -218,11 +226,13 @@ impl IdleController {
         self.locked = true;
         self.locked_since_ms = Some(now_ms);
         self.unlock_pending = false;
+        self.unlock_quiet = false;
         true
     }
 
-    /// The interval the capture poll should pace its frame forwarding by.
-    pub fn sampling_interval_ms(&self) -> u64 {
+    /// The interval between OCR probes. Capture forwarding keeps its own
+    /// configured cadence and is not paced by this value.
+    pub fn ocr_probe_interval_ms(&self) -> u64 {
         if !self.params.enabled {
             return self.params.active_sample_ms;
         }
@@ -255,6 +265,7 @@ impl IdleController {
         self.locked = false;
         self.locked_since_ms = None;
         self.unlock_pending = false;
+        self.unlock_quiet = false;
         self.similar_passes = 0;
         self.last_ocr_text = None;
         self.quiet_samples = 0;
@@ -305,7 +316,7 @@ mod tests {
             idle.note_ocr_text(1000, Some("Загруженное меню игры"));
         }
         assert!(!idle.is_locked());
-        assert_eq!(idle.sampling_interval_ms(), active);
+        assert_eq!(idle.ocr_probe_interval_ms(), active);
     }
 
     #[test]
@@ -315,7 +326,7 @@ mod tests {
         idle.note_ocr_text(200, Some("Первая строка длинная"));
         // A genuinely different line restarts the streak.
         idle.note_ocr_text(300, Some("Совсем другой текст здесь"));
-        assert_eq!(idle.sampling_interval_ms(), params().active_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().active_sample_ms);
         idle.note_ocr_text(400, Some("Совсем другой текст здесь"));
         idle.note_ocr_text(500, Some("Совсем другой текст здесь"));
         assert!(idle.is_locked());
@@ -327,10 +338,10 @@ mod tests {
         for sample in 0..DEEP_AFTER_SAMPLES {
             idle.observe_frame(u64::from(sample) * 100, 0.001);
         }
-        assert_eq!(idle.sampling_interval_ms(), params().deep_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().deep_sample_ms);
         idle.note_ocr_text(2000, Some("Первая строка длинная"));
         idle.note_ocr_text(2100, Some("Совсем другой текст здесь"));
-        assert_eq!(idle.sampling_interval_ms(), params().idle_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().idle_sample_ms);
     }
 
     #[test]
@@ -382,11 +393,14 @@ mod tests {
             FrameDecision::SkipLocked
         );
         assert!(idle.is_locked());
-        // A real change after the minimum idle time releases.
+        // A real change after the minimum idle time latches the release; the
+        // band must then settle before the lock opens.
         assert_eq!(
             idle.observe_frame(4000, params().unlock_threshold + 0.01),
-            FrameDecision::Process
+            FrameDecision::SkipLocked
         );
+        assert!(idle.is_locked());
+        assert_eq!(idle.observe_frame(4100, 0.0), FrameDecision::Process);
         assert!(!idle.is_locked());
     }
 
@@ -410,11 +424,12 @@ mod tests {
     fn tick_releases_a_latched_lock() {
         let mut idle = controller();
         assert!(lock_with_similar_passes(&mut idle, 1000));
-        idle.observe_frame(1500, params().unlock_threshold + 0.01);
+        idle.observe_frame(1100, params().unlock_threshold + 0.01);
+        idle.observe_frame(1200, 0.0);
         assert!(idle.is_locked());
-        idle.tick(1800);
+        idle.tick(1240);
         assert!(idle.is_locked());
-        idle.tick(3100);
+        idle.tick(1300);
         assert!(!idle.is_locked());
     }
 
@@ -431,7 +446,7 @@ mod tests {
             );
         }
         assert!(idle.is_locked());
-        assert_eq!(idle.sampling_interval_ms(), params().active_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().active_sample_ms);
     }
 
     #[test]
@@ -440,7 +455,7 @@ mod tests {
         assert!(lock_with_similar_passes(&mut idle, 1000));
         assert_eq!(idle.observe_frame(1100, 0.001), FrameDecision::SkipLocked);
         assert_eq!(idle.observe_frame(1200, 0.5), FrameDecision::SkipLocked);
-        idle.tick(4000);
+        assert_eq!(idle.observe_frame(1300, 0.0), FrameDecision::Process);
         assert!(!idle.is_locked());
     }
 
@@ -451,7 +466,7 @@ mod tests {
         idle.observe_frame(1500, params().unlock_threshold + 0.01);
         idle.reset();
         assert!(!idle.is_locked());
-        assert_eq!(idle.sampling_interval_ms(), params().active_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().active_sample_ms);
         // The pass streak starts over after a reset.
         idle.note_ocr_text(2000, Some("Загруженное меню игры"));
         idle.note_ocr_text(2100, Some("Загруженное меню игры"));
@@ -462,26 +477,26 @@ mod tests {
     fn ladder_stretches_and_bursts_after_deep_stillness() {
         let mut idle = controller();
         let active = params().active_sample_ms;
-        assert_eq!(idle.sampling_interval_ms(), active);
+        assert_eq!(idle.ocr_probe_interval_ms(), active);
         for sample in 1..=IDLE_AFTER_SAMPLES {
             idle.observe_frame(u64::from(sample) * 100, 0.0);
         }
-        assert_eq!(idle.sampling_interval_ms(), params().idle_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().idle_sample_ms);
         for sample in 1..=DEEP_AFTER_SAMPLES {
             idle.observe_frame(1000 + u64::from(sample) * 100, 0.0);
         }
-        assert_eq!(idle.sampling_interval_ms(), params().deep_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().deep_sample_ms);
 
         // A real change after deep stillness starts a fast-detection burst.
         idle.observe_frame(4000, params().unlock_threshold + 0.01);
         assert_eq!(idle.bursts_started(), 1);
-        assert_eq!(idle.sampling_interval_ms(), active);
+        assert_eq!(idle.ocr_probe_interval_ms(), active);
         // The burst lasts the configured number of samples, then the ladder
         // re-stretches.
         for _ in 0..params().burst_samples {
             idle.observe_frame(4100, 0.0);
         }
-        assert_eq!(idle.sampling_interval_ms(), params().idle_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().idle_sample_ms);
     }
 
     #[test]
@@ -490,15 +505,15 @@ mod tests {
         for sample in 1..=IDLE_AFTER_SAMPLES {
             idle.observe_frame(u64::from(sample) * 100, 0.0);
         }
-        assert_eq!(idle.sampling_interval_ms(), params().idle_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().idle_sample_ms);
         let band = (params().enter_threshold + params().unlock_threshold) / 2.0;
         idle.observe_frame(1000, band);
-        assert_eq!(idle.sampling_interval_ms(), params().idle_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().idle_sample_ms);
         // Quiet samples accumulate past the band into the deep-idle level.
         for sample in 2..=DEEP_AFTER_SAMPLES {
             idle.observe_frame(1000 + u64::from(sample) * 100, 0.0);
         }
-        assert_eq!(idle.sampling_interval_ms(), params().deep_sample_ms);
+        assert_eq!(idle.ocr_probe_interval_ms(), params().deep_sample_ms);
     }
 
     #[test]
@@ -512,6 +527,6 @@ mod tests {
         for sample in 1..=50u64 {
             idle.observe_frame(sample * 100, 0.0);
         }
-        assert_eq!(idle.sampling_interval_ms(), active);
+        assert_eq!(idle.ocr_probe_interval_ms(), active);
     }
 }

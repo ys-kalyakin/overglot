@@ -96,20 +96,20 @@ linger_ms = 2500               # 0..=60000
 min_text_chars = 15            # 0..=100
 filter_patterns = []           # до 64 regex, по 512 символов
 
-# лестница простоя при статичном содержимом
-idle_enter_threshold = 0.02
-idle_unlock_threshold = 0.10
+# адаптивное OCR: фокусная полоса
+idle_enter_threshold = 0.01
+idle_unlock_threshold = 0.02
 idle_text_similarity = 0.95
 idle_passes = 3                # 1..=10
-idle_min_ms = 2000
-idle_sample_ms = 1500          # 200..=10000
-idle_deep_sample_ms = 4000     # 500..=30000, >= idle_sample_ms
+idle_min_ms = 250
+idle_sample_ms = 1500          # 200..=10000, интервал OCR-проб
+idle_deep_sample_ms = 6000     # 500..=30000, >= idle_sample_ms
 idle_burst_samples = 8         # 1..=64
 
 [dialogue]
 advance_mode = "auto"          # auto или manual
 text_reveal = "typewriter"     # typewriter или instant
-static_content_idle = false
+static_content_idle = true     # false = высокая нагрузка CPU
 min_visible_ms = 1000          # 0..=10000
 max_pending_lines = 12         # 1..=64
 
@@ -231,6 +231,7 @@ CJK, иначе использует английский.
 | `confidence` | `0.5` | `0..=1` |
 | `min_chars` | `2` | `1..=100` |
 | `threads` | `2` | `1..=16` |
+| `det_limit_side_len` | `960` | `480..=1280`; меньше — ниже CPU, но мелкий текст может потеряться |
 
 Ставьте 4 потока, если у игры остаётся запас CPU: общая нагрузка примерно та
 же, но время японского распознавания снижается примерно на 20%. См.
@@ -247,18 +248,18 @@ CJK, иначе использует английский.
 | `min_text_chars` | `15` | `0..=100` | Минимум символов исходника для панели; 0 отключает; в режиме «Поверх текста» не применяется |
 | `filter_patterns` | `[]` | до 64 × 512 символов | Пользовательские regex OCR |
 
-Лестница простоя при статичном содержимом:
+Адаптивное OCR (лестница простоя):
 
 | Ключ | По умолчанию | Диапазон | Смысл |
 |---|---|---|---|
-| `idle_enter_threshold` | `0.02` | `0..=1` | Порог «тишины» для входа в простой |
-| `idle_unlock_threshold` | `0.10` | `0..=1` | Изменение для выхода; больше порога входа |
+| `idle_enter_threshold` | `0.01` | `0..=1` | Порог «тишины» фокусной полосы субтитров |
+| `idle_unlock_threshold` | `0.02` | `0..=1` | Изменение полосы для выхода; больше порога входа |
 | `idle_text_similarity` | `0.95` | `0..=1` | Сходство текста OCR для входа в простой |
 | `idle_passes` | `3` | `1..=10` | Похожих проходов подряд до простоя |
-| `idle_min_ms` | `2000` | длительность | Минимум простоя до выхода |
-| `idle_sample_ms` | `1500` | `200..=10000` | Интервал выборки в простое |
-| `idle_deep_sample_ms` | `4000` | `500..=30000` | Интервал в глубоком простое; не меньше `idle_sample_ms` |
-| `idle_burst_samples` | `8` | `1..=64` | Частые выборки после выхода из простоя |
+| `idle_min_ms` | `250` | длительность | Минимум простоя до выхода при спокойной полосе |
+| `idle_sample_ms` | `1500` | `200..=10000` | Интервал OCR-проб в простое; FPS захвата не меняется |
+| `idle_deep_sample_ms` | `6000` | `500..=30000` | Интервал OCR-проб в глубоком простое; не меньше `idle_sample_ms` |
+| `idle_burst_samples` | `8` | `1..=64` | Частые пробы после выхода из простоя |
 
 `filter_patterns` принадлежит профилю; глобальный список — значение по
 умолчанию для новых профилей. Шаблоны — регулярные выражения, применяемые к
@@ -273,7 +274,7 @@ CJK, иначе использует английский.
 |---|---|---|
 | `advance_mode` | `auto` | `auto`, `manual` |
 | `text_reveal` | `typewriter` | `typewriter`, `instant` |
-| `static_content_idle` | `false` | boolean |
+| `static_content_idle` | `true` | boolean; `false` отключает адаптивное OCR и даёт высокую нагрузку CPU |
 | `min_visible_ms` | `1000` | `0..=10000` |
 | `max_pending_lines` | `12` | `1..=64` |
 
