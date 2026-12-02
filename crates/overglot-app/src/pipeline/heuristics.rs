@@ -399,6 +399,20 @@ pub(super) fn is_jitter(previous: &str, current: &str, similarity: f32) -> bool 
     text_similarity(&previous, &current) >= similarity
 }
 
+/// Short dialogue lines often differ by one meaningful character (`二番目` vs
+/// `三番目`), so in-place matching only accepts character-level jitter once the
+/// line is long enough for that difference to be OCR noise.
+const MIN_IN_PLACE_JITTER_CHARS: usize = 8;
+
+pub(super) fn is_in_place_variant(previous: &str, current: &str, similarity: f32) -> bool {
+    if phrase_identity(previous, current).is_some() {
+        return true;
+    }
+    flatten_source(previous).chars().count() >= MIN_IN_PLACE_JITTER_CHARS
+        && flatten_source(current).chars().count() >= MIN_IN_PLACE_JITTER_CHARS
+        && is_jitter(previous, current, similarity)
+}
+
 fn edit_distance(left: &[char], right: &[char]) -> usize {
     let mut previous: Vec<usize> = (0..=right.len()).collect();
     let mut current = vec![0usize; right.len() + 1];
@@ -585,6 +599,21 @@ mod tests {
     fn phrase_identity_requires_sentence_punctuation_for_a_suffix() {
         assert!(phrase_identity("Open the door", "Open the door HUD").is_none());
         assert!(phrase_identity("Open the door!", "Open the door! HUD").is_some());
+    }
+
+    #[test]
+    fn in_place_variants_reject_short_character_changes() {
+        assert!(!is_in_place_variant("最初の台詞", "二番目の台詞", 0.85));
+        assert!(is_in_place_variant(
+            "この台詞は長いです",
+            "この台詞は長いでず",
+            0.85
+        ));
+        assert!(is_in_place_variant(
+            "It's not good Sal.",
+            "It's not good Sal",
+            0.85
+        ));
     }
 
     #[test]

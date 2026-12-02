@@ -17,8 +17,9 @@ use crate::translation_service::EngineFailure;
 
 use super::heuristics::{
     FRAGMENT_MERGE_WINDOW_MS, FragmentMerge, ends_sentence, filter_rendered_lines, identity_key,
-    is_growth, is_jitter, is_truncation, line_visible_since, looks_like_dialogue, merge_fragment,
-    phrase_identity, remove_custom_filter_matches, strip_leading_context_echo,
+    is_growth, is_in_place_variant, is_jitter, is_truncation, line_visible_since,
+    looks_like_dialogue, merge_fragment, phrase_identity, remove_custom_filter_matches,
+    strip_leading_context_echo,
 };
 
 /// Identifies one translation request: the session epoch plus the line's
@@ -595,6 +596,8 @@ pub struct Diagnostics {
     /// Recognitions refreshed as the same phrase instead of starting a new
     /// translation.
     pub phrase_variants_suppressed: u64,
+    /// In-place blocks matched to the previous frame after OCR re-read variation.
+    pub in_place_variants_matched: u64,
     /// Recognitions whose normalized text contains more than one physical line.
     pub multiline_blocks: u64,
     /// Candidate stacked pairs kept apart by the background plate test.
@@ -753,6 +756,28 @@ struct InPlaceState {
     language: Language,
     rect: PixelRect,
     translation: Option<String>,
+}
+
+/// Matches an in-place card across frames, tolerating OCR re-read variants.
+/// The bool is true when the match required more than an exact identity.
+fn in_place_match<'a>(
+    old: &'a [InPlaceState],
+    source: &str,
+    rect: PixelRect,
+    similarity: f32,
+) -> Option<(&'a InPlaceState, bool)> {
+    let source_key = identity_key(source);
+    old.iter()
+        .find(|state| rects_overlap(state.rect, rect) && identity_key(&state.source) == source_key)
+        .map(|state| (state, false))
+        .or_else(|| {
+            old.iter()
+                .find(|state| {
+                    rects_overlap(state.rect, rect)
+                        && is_in_place_variant(&state.source, source, similarity)
+                })
+                .map(|state| (state, true))
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -1496,14 +1521,12 @@ impl Pipeline {
                 continue;
             }
             let rect = block.rect();
-            let source_key = identity_key(&source);
-            if let Some(mut existing) = old
-                .iter()
-                .find(|state| {
-                    identity_key(&state.source) == source_key && rects_overlap(state.rect, rect)
-                })
-                .cloned()
-            {
+            let matched = in_place_match(&old, &source, rect, self.config.similarity)
+                .map(|(state, variant)| (state.clone(), variant));
+            if let Some((mut existing, variant)) = matched {
+                if variant {
+                    self.diagnostics.in_place_variants_matched += 1;
+                }
                 existing.rect = rect;
                 existing.language = language;
                 next.push(existing);

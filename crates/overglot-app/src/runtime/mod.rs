@@ -885,6 +885,7 @@ impl Runtime {
                 transient = diagnostics.transient_lines_dropped,
                 truncated = diagnostics.truncated_variants_suppressed,
                 phrase = diagnostics.phrase_variants_suppressed,
+                in_place_variants = diagnostics.in_place_variants_matched,
                 multiline_blocks = diagnostics.multiline_blocks,
                 fragments_merged = diagnostics.line_fragments_merged,
                 fragments_unmatched = diagnostics.line_fragments_unmatched,

@@ -3993,6 +3993,137 @@ fn in_place_grouped_lines_reconcile_without_a_second_request() {
 }
 
 #[test]
+fn in_place_ocr_variant_reuses_the_completed_card() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        linger_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    let rect = PixelRect::new(10, 100, 180, 40).unwrap();
+    let first = OcrOutcome::from_text("同じ台詞", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("同じ台詞", 0.9, rect).unwrap()]);
+    h.ocr(Ok(first));
+    let first_actions = h.translation_ok(h.tags[0], "Первый перевод");
+    let first_text = first_actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content.blocks()[0].text().to_owned()),
+            _ => None,
+        })
+        .expect("first card");
+    assert_eq!(first_text, "Первый перевод");
+
+    let variant = OcrOutcome::from_text("同じ台詞。", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("同じ台詞。", 0.9, rect).unwrap()]);
+    let actions = h.ocr(Ok(variant));
+
+    assert_eq!(h.tags.len(), 1, "the variant reuses the existing request");
+    assert_eq!(h.pipeline.diagnostics().in_place_variants_matched, 1);
+    assert!(
+        !actions.iter().any(|action| matches!(
+            action,
+            PipelineAction::ShowInPlace(content) if content.previous().is_some()
+        )),
+        "the variant must not become a previous phrase"
+    );
+    let card_text = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content.blocks()[0].text().to_owned()),
+            _ => None,
+        })
+        .unwrap_or_else(|| first_text.clone());
+    assert_eq!(card_text, "Первый перевод");
+}
+
+#[test]
+fn in_place_ocr_variant_keeps_the_pending_request_alive() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        ..config()
+    });
+    h.frame(0);
+    let rect = PixelRect::new(10, 100, 180, 40).unwrap();
+    let first = OcrOutcome::from_text("この台詞は長いです", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("この台詞は長いです", 0.9, rect).unwrap(),
+        ]);
+    h.ocr(Ok(first));
+    assert_eq!(h.tags.len(), 1);
+
+    let variant = OcrOutcome::from_text("この台詞は長いでず", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![
+            OcrBlock::new("この台詞は長いでず", 0.9, rect).unwrap(),
+        ]);
+    let actions = h.ocr(Ok(variant));
+
+    assert_eq!(
+        h.tags.len(),
+        1,
+        "the variant must not start a second request"
+    );
+    assert_eq!(translate_actions(&actions), 0);
+    let actions = h.translation_ok(h.tags[0], "Единственный перевод");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("the pending request still shows its card");
+    assert_eq!(content.blocks()[0].text(), "Единственный перевод");
+    assert!(content.previous().is_none());
+}
+
+#[test]
+fn in_place_distinct_line_still_requests_a_second_translation() {
+    let mut h = Harness::with_config(PipelineConfig {
+        overlay_mode: OverlayMode::InPlace,
+        settle_ms: 0,
+        linger_ms: 1000,
+        ..config()
+    });
+    h.frame(0);
+    let rect = PixelRect::new(10, 100, 180, 40).unwrap();
+    let first = OcrOutcome::from_text("最初の台詞", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("最初の台詞", 0.9, rect).unwrap()]);
+    h.ocr(Ok(first));
+    h.translation_ok(h.tags[0], "Первая реплика");
+
+    let second = OcrOutcome::from_text("二番目の台詞", 0.9, Language::Ja)
+        .unwrap()
+        .with_blocks(vec![OcrBlock::new("二番目の台詞", 0.9, rect).unwrap()]);
+    h.ocr(Ok(second));
+
+    assert_eq!(h.tags.len(), 2, "a different line starts a new request");
+    let actions = h.translation_ok(h.tags[1], "Вторая реплика");
+    let content = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            PipelineAction::ShowInPlace(content) => Some(content),
+            _ => None,
+        })
+        .expect("second card");
+    assert_eq!(content.blocks()[0].text(), "Вторая реплика");
+    assert_eq!(
+        content.previous().expect("previous phrase").text(),
+        "Первая реплика"
+    );
+}
+
+#[test]
 fn in_place_background_grouping_matches_a_persona_style_dialogue() {
     fn persona_config(grouping: InPlaceGrouping) -> PipelineConfig {
         PipelineConfig {
