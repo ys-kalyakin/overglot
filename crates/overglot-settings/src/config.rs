@@ -119,6 +119,9 @@ pub struct OcrConfig {
     /// Long-side limit for the detector input. Lower values cut OCR CPU but
     /// can lose small text.
     pub det_limit_side_len: u32,
+    /// Grayscale contrast normalization before detection. Profile-owned; the
+    /// global value is the default for new profiles.
+    pub enhance_contrast: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -494,6 +497,7 @@ impl Default for OcrConfig {
             min_chars: 2,
             threads: 2,
             det_limit_side_len: 960,
+            enhance_contrast: false,
         }
     }
 }
@@ -1271,6 +1275,7 @@ impl Config {
                 min_chars,
                 threads,
                 det_limit_side_len,
+                enhance_contrast: raw.ocr.enhance_contrast,
             },
             pipeline: PipelineConfig {
                 settle_ms,
@@ -1928,6 +1933,7 @@ struct RawOcr {
     min_chars: usize,
     threads: usize,
     det_limit_side_len: u32,
+    enhance_contrast: bool,
 }
 
 impl Default for RawOcr {
@@ -1938,6 +1944,7 @@ impl Default for RawOcr {
             min_chars: 2,
             threads: 2,
             det_limit_side_len: 960,
+            enhance_contrast: false,
         }
     }
 }

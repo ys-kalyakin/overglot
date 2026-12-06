@@ -188,6 +188,44 @@ fn normalize_detection_box(
     (x / scale, y / scale, width / scale, height / scale)
 }
 
+/// Converts an RGBA frame to grayscale and stretches its luminance range to
+/// `0..=255`. Preserves dimensions, generation, and sequence so detection
+/// rectangles still refer to the original frame.
+pub fn enhance_contrast(frame: &Frame) -> Result<Frame, OcrError> {
+    let (width, height) = (frame.width(), frame.height());
+    let expected = width as usize * height as usize * 4;
+    if frame.rgba().len() != expected {
+        return Err(OcrError::InvalidFrame(
+            "RGBA buffer does not match dimensions".into(),
+        ));
+    }
+    let mut luma = Vec::with_capacity(width as usize * height as usize);
+    let (mut min, mut max) = (u8::MAX, u8::MIN);
+    for pixel in frame.rgba().chunks_exact(4) {
+        // BT.601 luma with integer weights.
+        let value = ((77 * u32::from(pixel[0])
+            + 150 * u32::from(pixel[1])
+            + 29 * u32::from(pixel[2])
+            + 128)
+            >> 8) as u8;
+        min = min.min(value);
+        max = max.max(value);
+        luma.push(value);
+    }
+    let range = max.saturating_sub(min);
+    let mut rgba = Vec::with_capacity(expected);
+    for value in luma {
+        let stretched = if range == 0 {
+            value
+        } else {
+            ((u16::from(value) - u16::from(min)) * 255 / u16::from(range)) as u8
+        };
+        rgba.extend_from_slice(&[stretched, stretched, stretched, 255]);
+    }
+    Frame::new(frame.generation(), frame.seq(), width, height, rgba)
+        .map_err(|error| OcrError::InvalidFrame(error.to_string()))
+}
+
 /// Converts an RGBA frame to RGB and optionally upscales it for small crops.
 pub fn preprocess(frame: &Frame, upscale: f32) -> Result<DynamicImage, OcrError> {
     let (width, height) = (frame.width(), frame.height());
@@ -285,5 +323,24 @@ mod tests {
         let old = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(3, 1, bytes).unwrap())
             .to_rgb8();
         assert_eq!(direct, old);
+    }
+
+    #[test]
+    fn contrast_enhancement_stretches_luma_and_preserves_identity() {
+        let frame = Frame::new(7, 9, 2, 1, vec![100, 100, 100, 255, 150, 150, 150, 255]).unwrap();
+        let enhanced = enhance_contrast(&frame).unwrap();
+        assert_eq!(enhanced.generation(), 7);
+        assert_eq!(enhanced.seq(), 9);
+        assert_eq!((enhanced.width(), enhanced.height()), (2, 1));
+        assert_eq!(&enhanced.rgba()[..4], &[0, 0, 0, 255]);
+        assert_eq!(&enhanced.rgba()[4..], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn contrast_enhancement_keeps_a_flat_frame() {
+        let frame = Frame::new(1, 1, 2, 1, [120, 120, 120, 255].repeat(2)).unwrap();
+        let enhanced = enhance_contrast(&frame).unwrap();
+        assert_eq!(&enhanced.rgba()[..4], &[120, 120, 120, 255]);
+        assert_eq!(&enhanced.rgba()[4..], &[120, 120, 120, 255]);
     }
 }

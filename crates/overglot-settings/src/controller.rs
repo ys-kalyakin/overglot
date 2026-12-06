@@ -147,6 +147,7 @@ impl SettingsController {
             position,
             overlay_mode: candidate.overlay.mode,
             in_place_grouping: Some(candidate.overlay.in_place_grouping),
+            ocr_enhance_contrast: candidate.ocr.enhance_contrast,
         };
         profile_candidate.validate()?;
 
@@ -163,6 +164,7 @@ impl SettingsController {
         global_candidate.overlay.position = self.global.overlay.position;
         global_candidate.overlay.mode = self.global.overlay.mode;
         global_candidate.overlay.in_place_grouping = self.global.overlay.in_place_grouping;
+        global_candidate.ocr.enhance_contrast = self.global.ocr.enhance_contrast;
         global_candidate.validate()?;
 
         self.profiles
@@ -728,6 +730,65 @@ mod tests {
 
         let reloaded = SettingsController::load(controller.path());
         assert!(!reloaded.config().dialogue.static_content_idle);
+    }
+
+    #[test]
+    fn ocr_contrast_is_saved_in_the_active_profile_not_the_global_default() {
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.ocr.enhance_contrast = true)
+            .unwrap();
+
+        let store = ProfileStore::new(controller.profiles_dir());
+        let (profile, warnings) = store.load(DEFAULT_PROFILE_SLUG).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(profile.ocr_enhance_contrast);
+
+        let global = Config::load(controller.path()).config;
+        assert!(!global.ocr.enhance_contrast);
+
+        let reloaded = SettingsController::load(controller.path());
+        assert!(reloaded.config().ocr.enhance_contrast);
+    }
+
+    #[test]
+    fn duplicate_profile_copies_ocr_contrast() {
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.ocr.enhance_contrast = true)
+            .unwrap();
+        let slug = controller
+            .duplicate_profile(DEFAULT_PROFILE_SLUG, "Contrast copy")
+            .unwrap();
+        let (profile, _) = controller.profiles.load(&slug).unwrap();
+        assert!(profile.ocr_enhance_contrast);
+    }
+
+    #[test]
+    fn new_profile_uses_the_global_ocr_contrast_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overglot").join("config.toml");
+        let mut global = Config::default();
+        global.ocr.enhance_contrast = true;
+        global.save(&path).unwrap();
+
+        let mut controller = SettingsController::load(&path);
+        let slug = controller.create_profile("New game").unwrap();
+        let (profile, _) = controller.profiles.load(&slug).unwrap();
+        assert!(profile.ocr_enhance_contrast);
+    }
+
+    #[test]
+    fn selecting_a_profile_restores_its_ocr_contrast() {
+        let (_dir, mut controller) = controller();
+        controller
+            .update(|config| config.ocr.enhance_contrast = true)
+            .unwrap();
+        let other = controller.create_profile("Plain").unwrap();
+        controller.select_profile(DEFAULT_PROFILE_SLUG).unwrap();
+        assert!(controller.config().ocr.enhance_contrast);
+        controller.select_profile(&other).unwrap();
+        assert!(!controller.config().ocr.enhance_contrast);
     }
 
     #[test]

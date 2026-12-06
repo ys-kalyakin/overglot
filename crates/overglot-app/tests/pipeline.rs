@@ -23,6 +23,7 @@ fn config() -> PipelineConfig {
         linger_ms: 2500,
         previous_alpha: 0.5,
         min_text_chars: 0,
+        ocr_enhance_contrast: false,
         filter_patterns: Vec::new(),
         context_lines: 3,
         min_context_chars: 20,

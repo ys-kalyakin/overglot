@@ -646,6 +646,7 @@ impl Runtime {
             linger_ms: config.pipeline.linger_ms,
             previous_alpha: config.overlay.style.previous_alpha,
             min_text_chars: config.pipeline.min_text_chars,
+            ocr_enhance_contrast: config.ocr.enhance_contrast,
             filter_patterns: config.pipeline.filter_patterns.clone(),
             context_lines: config.translation.openai.context_lines,
             min_context_chars: config.translation.openai.min_context_chars,
@@ -1390,6 +1391,17 @@ mod tests {
         assert_eq!(runtime.language, Language::English);
         assert_eq!(runtime.status.code(), code);
         assert_eq!(runtime.status.label(runtime.language), "Capturing");
+    }
+
+    #[test]
+    fn pipeline_config_reads_the_ocr_contrast_setting() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        assert!(!runtime.pipeline_config().ocr_enhance_contrast);
+        runtime
+            .controller
+            .update(|config| config.ocr.enhance_contrast = true)
+            .unwrap();
+        assert!(runtime.pipeline_config().ocr_enhance_contrast);
     }
 
     #[test]

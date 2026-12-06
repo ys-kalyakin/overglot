@@ -137,6 +137,16 @@ The detection box score threshold is stricter internally than the model config,
 which rejects weak false detections. `ocr.confidence` is the user-facing
 threshold.
 
+### OCR contrast
+
+Profiles → **OCR contrast** enables grayscale contrast normalization for the
+active game profile. It helps light pixel text over bright or patterned
+backgrounds that raw detection misses. The setting is off by default and
+profile-owned; it affects only the OCR input, while change detection, background
+plate grouping, and overlay geometry keep using the original frame. Enable it
+for a specific game when one subtitle line is consistently missing, and disable
+it if false detections appear.
+
 Measured PP-OCRv6 small, 1× upscale, after warmup, on the reference machine:
 
 | Fixture | 2 threads p95 | 4 threads p95 |

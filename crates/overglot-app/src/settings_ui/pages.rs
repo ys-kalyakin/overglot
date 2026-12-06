@@ -2441,6 +2441,24 @@ impl SettingsApp {
         });
         self.inline_error(ui, "dialogue.static_content_idle");
 
+        ui.add_space(12.0);
+        theme::card(ui, |ui| {
+            theme::section_title(
+                ui,
+                Key::ProfilesContrastTitle.text(self.language),
+                Some(Key::ProfilesGlobalHelp.text(self.language)),
+            );
+            self.draft.edit_if_changed(|config| {
+                theme::toggle_row(
+                    ui,
+                    Key::ProfilesContrastToggle.text(self.language),
+                    Some(Key::ProfilesContrastHelp.text(self.language)),
+                    &mut config.ocr.enhance_contrast,
+                )
+            });
+        });
+        self.inline_error(ui, "ocr.enhance_contrast");
+
         if let Some(slug) = select {
             self.select_profile_from_ui(&slug);
         }

@@ -6,6 +6,7 @@ use overglot_core::{
     PanelContent, PanelEntry, PixelRect, PlaceholderMode, Region, Stage, StatusEvent,
     TranslationContext, TranslationError, TranslationRequest, TranslationStyle,
 };
+use overglot_ocr::engine::enhance_contrast;
 use overglot_translation::cache::{CacheKey, TranslationCache, cache_key, plain_cache_key};
 use overglot_translation::hygiene::{decode_html_entities, visible_partial_translation};
 use overglot_translation::prompt::PromptBuilder;
@@ -85,6 +86,8 @@ pub struct PipelineConfig {
     pub linger_ms: u64,
     pub previous_alpha: f32,
     pub min_text_chars: usize,
+    /// Grayscale contrast normalization before OCR detection for this profile.
+    pub ocr_enhance_contrast: bool,
     /// Regular expressions whose matching fragments are removed from
     /// recognized text before line creation and translation.
     pub filter_patterns: Vec<String>,
@@ -119,6 +122,7 @@ impl Default for PipelineConfig {
             linger_ms: 2500,
             previous_alpha: 0.5,
             min_text_chars: 15,
+            ocr_enhance_contrast: false,
             filter_patterns: Vec::new(),
             context_lines: 3,
             min_context_chars: 20,
@@ -1578,9 +1582,24 @@ impl Pipeline {
         self.diagnostics.ocr_last_roi_height = frame.height();
         self.diagnostics.ocr_mode = OcrSchedulingMode::Active;
         actions.push(PipelineAction::RunOcr {
-            frame,
+            frame: self.ocr_input(frame),
             generation: self.ocr_generation,
         });
+    }
+
+    /// Applies the active profile's optional contrast normalization to the
+    /// frame sent for recognition. The stored `ocr_frame` stays raw.
+    fn ocr_input(&self, frame: Frame) -> Frame {
+        if !self.config.ocr_enhance_contrast {
+            return frame;
+        }
+        match enhance_contrast(&frame) {
+            Ok(enhanced) => enhanced,
+            Err(error) => {
+                tracing::warn!(%error, "OCR contrast normalization failed; using the raw frame");
+                frame
+            }
+        }
     }
 
     fn dispatch_cropped_ocr(
@@ -1607,7 +1626,7 @@ impl Pipeline {
         self.diagnostics.ocr_last_roi_height = roi.height();
         self.diagnostics.ocr_mode = OcrSchedulingMode::Active;
         actions.push(PipelineAction::RunOcr {
-            frame: cropped,
+            frame: self.ocr_input(cropped),
             generation: self.ocr_generation,
         });
     }
@@ -3657,6 +3676,20 @@ mod tests {
             linger_ms: 0,
             ..PipelineConfig::default()
         }
+    }
+
+    #[test]
+    fn ocr_input_contrast_is_opt_in() {
+        let mut pipeline = Pipeline::new(config());
+        let frame = Frame::new(1, 1, 2, 1, vec![100, 100, 100, 255, 150, 150, 150, 255]).unwrap();
+
+        let raw = pipeline.ocr_input(frame.clone());
+        assert_eq!(raw.rgba(), frame.rgba());
+
+        pipeline.config.ocr_enhance_contrast = true;
+        let enhanced = pipeline.ocr_input(frame);
+        assert_eq!(&enhanced.rgba()[..4], &[0, 0, 0, 255]);
+        assert_eq!(&enhanced.rgba()[4..], &[255, 255, 255, 255]);
     }
 
     #[test]

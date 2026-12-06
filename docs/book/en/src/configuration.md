@@ -86,6 +86,8 @@ engine = "ppocr-v6"
 confidence = 0.5               # 0..=1
 min_chars = 2                  # 1..=100
 threads = 2                    # 1..=16
+det_limit_side_len = 960       # 480..=1280
+enhance_contrast = false       # profile-owned; grayscale contrast before OCR
 
 [pipeline]
 settle_ms = 500                # 0..=10000
@@ -234,6 +236,14 @@ that profile.
 | `min_chars` | `2` | `1..=100` |
 | `threads` | `2` | `1..=16` |
 | `det_limit_side_len` | `960` | `480..=1280`; lower values cut CPU but may lose small text |
+| `enhance_contrast` | `false` | boolean; profile-owned grayscale contrast normalization |
+
+`enhance_contrast` is profile-owned; the global value is the default for new
+profiles. When enabled, Overglot converts the OCR input to grayscale and
+stretches its contrast before detection. It helps light text on busy backgrounds
+but can add false detections; leave it off for games that already recognize
+well. The original captured frame still drives change detection and overlay
+placement.
 
 Use 4 threads when the game leaves CPU headroom; the total CPU cost is similar,
 but Japanese wall time drops by roughly 20%. See [OCR](ocr.md).

@@ -46,6 +46,8 @@ pub struct Profile {
     pub overlay_mode: OverlayMode,
     /// In-place line grouping override. `None` follows the global setting.
     pub in_place_grouping: Option<InPlaceGrouping>,
+    /// Grayscale contrast normalization before OCR for this game.
+    pub ocr_enhance_contrast: bool,
 }
 
 impl Default for Profile {
@@ -62,6 +64,7 @@ impl Default for Profile {
             position: None,
             overlay_mode: OverlayMode::Panel,
             in_place_grouping: None,
+            ocr_enhance_contrast: false,
         }
     }
 }
@@ -97,6 +100,7 @@ impl Profile {
             }),
             overlay_mode: config.overlay.mode,
             in_place_grouping: Some(config.overlay.in_place_grouping),
+            ocr_enhance_contrast: config.ocr.enhance_contrast,
         }
     }
 
@@ -115,6 +119,7 @@ impl Profile {
         if let Some(grouping) = self.in_place_grouping {
             config.overlay.in_place_grouping = grouping;
         }
+        config.ocr.enhance_contrast = self.ocr_enhance_contrast;
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -312,6 +317,7 @@ impl Profile {
                 &mut warnings,
             )
         });
+        let ocr_enhance_contrast = raw.ocr.is_some_and(|ocr| ocr.enhance_contrast);
 
         Ok((
             Self {
@@ -334,6 +340,7 @@ impl Profile {
                 position,
                 overlay_mode,
                 in_place_grouping,
+                ocr_enhance_contrast,
             },
             warnings,
         ))
@@ -359,6 +366,9 @@ impl Profile {
                 self.overlay_mode,
                 self.in_place_grouping,
             ),
+            ocr: self.ocr_enhance_contrast.then_some(ProfileOcrDoc {
+                enhance_contrast: true,
+            }),
             setup: self.setup.clone(),
         };
         toml::to_string_pretty(&doc).map_err(|error| ConfigError::Serialize(error.to_string()))
@@ -698,7 +708,14 @@ struct ProfileDoc<'a> {
     pipeline: Option<ProfilePipelineDoc<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     overlay: Option<ProfileOverlayDoc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ocr: Option<ProfileOcrDoc>,
     setup: SetupConfig,
+}
+
+#[derive(Serialize)]
+struct ProfileOcrDoc {
+    enhance_contrast: bool,
 }
 
 #[derive(Serialize)]
@@ -758,6 +775,7 @@ struct RawProfile {
     dialogue: RawProfileDialogue,
     pipeline: Option<RawProfilePipeline>,
     overlay: Option<RawProfileOverlay>,
+    ocr: Option<RawProfileOcr>,
     setup: RawProfileSetup,
 }
 
@@ -771,9 +789,16 @@ impl Default for RawProfile {
             dialogue: RawProfileDialogue::default(),
             pipeline: None,
             overlay: None,
+            ocr: None,
             setup: RawProfileSetup::default(),
         }
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawProfileOcr {
+    enhance_contrast: bool,
 }
 
 #[derive(Deserialize)]
@@ -919,6 +944,7 @@ mod tests {
         });
         profile.overlay_mode = OverlayMode::InPlace;
         profile.in_place_grouping = Some(InPlaceGrouping::Nearby);
+        profile.ocr_enhance_contrast = true;
         profile.setup.region_confirmed = true;
         let text = profile.to_toml_string().unwrap();
         assert!(text.contains("translation_style = \"neutral\""), "{text}");
@@ -929,10 +955,54 @@ mod tests {
         assert!(text.contains("[overlay]"), "{text}");
         assert!(text.contains("mode = \"in_place\""), "{text}");
         assert!(text.contains("in_place_grouping = \"nearby\""), "{text}");
+        assert!(text.contains("[ocr]"), "{text}");
+        assert!(text.contains("enhance_contrast = true"), "{text}");
         assert!(text.contains("manual_x = 320"), "{text}");
         let (parsed, warnings) = Profile::parse_str(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(parsed, profile);
+    }
+
+    #[test]
+    fn missing_ocr_contrast_defaults_to_off() {
+        let (profile, warnings) = Profile::parse_str(
+            r#"
+version = 1
+name = "Legacy"
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!profile.ocr_enhance_contrast);
+
+        let (profile, warnings) = Profile::parse_str(
+            r#"
+version = 1
+name = "Contrast"
+[ocr]
+enhance_contrast = true
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(profile.ocr_enhance_contrast);
+    }
+
+    #[test]
+    fn ocr_contrast_overrides_the_global_value() {
+        let (profile, _) = Profile::parse_str(
+            r#"
+version = 1
+name = "Contrast"
+[ocr]
+enhance_contrast = true
+"#,
+        )
+        .unwrap();
+        let mut config = crate::config::Config::default();
+        assert!(!config.ocr.enhance_contrast);
+        profile.apply_to(&mut config);
+        assert!(config.ocr.enhance_contrast);
     }
 
     #[test]

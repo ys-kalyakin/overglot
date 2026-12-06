@@ -269,6 +269,9 @@ catalog! {
     ProfilesIdleTitle => "Адаптивное OCR", "Adaptive OCR";
     ProfilesIdleHelp => "Распознавание запускается только при изменении полосы субтитров, а не на каждом кадре. Включено по умолчанию и удерживает простой около 2% CPU. Выключение — выбор с высокой нагрузкой: OCR снова пойдёт на каждом изменённом кадре с заданным FPS.", "Recognition runs only when the subtitle band changes, not on every frame. It is on by default and keeps idle near 2% CPU. Turning it off is the high-CPU choice: OCR runs again on every changed frame at the configured fps.";
     ProfilesIdleToggle => "Адаптивное OCR (выкл. = высокая нагрузка)", "Adaptive OCR (off = high CPU)";
+    ProfilesContrastTitle => "Контраст OCR", "OCR contrast";
+    ProfilesContrastToggle => "Усиливать контраст перед OCR", "Enhance contrast before OCR";
+    ProfilesContrastHelp => "Переводит кадр в оттенки серого и растягивает контраст перед распознаванием. Помогает белому тексту на светлом пёстром фоне, но может добавить ложные срабатывания. По умолчанию выключено.", "Converts the frame to grayscale and stretches contrast before recognition. Helps white text on light, busy backgrounds but may add false detections. Off by default.";
     ProfilesGlobalHelp => "Настройка сохраняется в активном профиле.", "The setting belongs to the active profile.";
     ProfilesAllTitle => "Все профили", "All profiles";
     ProfilesAllHelp => "Новый профиль начинает с глобальных значений и требует подтверждения.", "A new profile starts from the global defaults and requires confirmation.";
