@@ -145,6 +145,7 @@ fn background_motion_outside_the_focus_band_is_ignored() {
     assert!(!observation.changed);
     assert_eq!(observation.score, 0.0);
     assert!(observation.whole_score > 0.0);
+    assert_eq!(observation.changed_rows, vec![(10, 20)]);
 }
 
 #[test]

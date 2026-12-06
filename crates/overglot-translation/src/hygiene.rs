@@ -196,11 +196,15 @@ fn hide_partial_suffix<'a>(text: &'a str, tag: &str) -> &'a str {
 /// answer. Only the outer wrapper is removed; tags inside the text stay.
 fn strip_subtitle_tags(text: &str) -> String {
     let mut text = text.trim();
-    if let Some(rest) = text.strip_prefix("<subtitle>") {
-        text = rest.trim_start();
-    }
-    if let Some(rest) = text.strip_suffix("</subtitle>") {
-        text = rest.trim_end();
+    for tag in ["subtitle", "translation"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        if let Some(rest) = text.strip_prefix(&open) {
+            text = rest.trim_start();
+        }
+        if let Some(rest) = text.strip_suffix(&close) {
+            text = rest.trim_end();
+        }
     }
     text.to_owned()
 }
@@ -248,6 +252,14 @@ mod tests {
         assert_eq!(
             clean_output("<subtitle>Эй, чё ты тут делаешь? Убирайся!</subtitle>").unwrap(),
             "Эй, чё ты тут делаешь? Убирайся!"
+        );
+    }
+
+    #[test]
+    fn a_translation_wrapper_is_stripped() {
+        assert_eq!(
+            clean_output("<translation>Будь осторожен внизу.</translation>").unwrap(),
+            "Будь осторожен внизу."
         );
     }
 

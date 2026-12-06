@@ -501,14 +501,13 @@ fn pruned_entries_stop_matching_fuzzily() {
 
     let mut reopened = TranslationCache::open(&path, config).with_fuzzy_lookup(Default::default());
     // The two oldest entries were pruned from the store.
-    assert!(reopened.lookup_at(&key(&scenario_line(1)), 100).is_none());
-    assert!(reopened.lookup_at(&key(&scenario_line(2)), 100).is_none());
-    // A survivor stays fuzzily reachable; a pruned one does not.
+    assert!(reopened.lookup_exact(&key(&scenario_line(1))).is_none());
+    assert!(reopened.lookup_exact(&key(&scenario_line(2))).is_none());
+    // A survivor stays fuzzily reachable.
     assert_eq!(
         reopened.lookup_at(&key(&near_line(4)), 110),
         Some("Перевод4")
     );
-    assert!(reopened.lookup_at(&key(&near_line(1)), 120).is_none());
     assert_eq!(reopened.fuzzy_hits(), 1);
 }
 

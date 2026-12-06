@@ -32,7 +32,7 @@ pub use geometry::{
     Region,
 };
 pub use history::{HistoryEntry, HistoryState};
-pub use language::{Language, SourceLanguage, SourceLanguageError};
+pub use language::{Language, SourceLanguage, SourceLanguageError, text_matches_target_language};
 pub use ocr::{OcrBlock, OcrEngine, OcrError, OcrOutcome};
 pub use overlay::{
     AdvanceMode, InPlaceBlock, InPlaceContent, InPlaceGrouping, ManualPosition, OutputInfo,

@@ -133,6 +133,85 @@ fn pp_ocr_v6_recognizes_the_fixtures_with_confidence() {
     }
 }
 
+fn crop_rows(frame: &Frame, top: u32, bottom: u32) -> Frame {
+    let width = frame.width();
+    let row_bytes = width as usize * 4;
+    let start = top as usize * row_bytes;
+    let end = bottom as usize * row_bytes;
+    Frame::new(
+        frame.generation(),
+        frame.seq(),
+        width,
+        bottom - top,
+        frame.rgba()[start..end].to_vec(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_text_band_crop_preserves_fixture_recall() {
+    let manager = ModelManager::new(default_models_root(), ModelManifest::bundled().unwrap());
+    if manager.status() == ModelStatus::Missing {
+        eprintln!("PP-OCRv6 models are absent; skipping the text-band crop recall test");
+        return;
+    }
+    let paths = manager.paths().expect("models are installed");
+    let engine = PpOcrV6Engine::new(
+        &paths,
+        PpOcrV6Config {
+            inference_threads: 4,
+            ..PpOcrV6Config::default()
+        },
+    )
+    .unwrap();
+    let manifest: Manifest =
+        toml::from_str(&fs::read_to_string(fixtures_dir().join("manifest.toml")).unwrap()).unwrap();
+
+    for fixture in manifest
+        .fixtures
+        .iter()
+        .filter(|fixture| fixture.language != "none")
+    {
+        let path = fixtures_dir().join(&fixture.image);
+        let image = image::open(&path).unwrap().to_rgba8();
+        let (width, height) = image.dimensions();
+        let frame = Frame::new(1, 1, width, height, image.into_raw()).unwrap();
+        engine.warmup(width, height).unwrap();
+        let full = engine.recognize(&frame).unwrap();
+        let full_text = full
+            .text()
+            .unwrap_or_else(|| panic!("{}: no text", fixture.id))
+            .to_owned();
+        let full_blocks = full.blocks().expect("text has blocks");
+        assert!(!full_blocks.is_empty(), "{}: no blocks", fixture.id);
+
+        let top = full_blocks
+            .iter()
+            .map(|block| block.rect().y())
+            .min()
+            .unwrap()
+            .saturating_sub(24);
+        let bottom = full_blocks
+            .iter()
+            .map(|block| block.rect().bottom())
+            .max()
+            .unwrap()
+            .saturating_add(24)
+            .min(height);
+        let crop = crop_rows(&frame, top, bottom);
+        engine.warmup(width, crop.height()).unwrap();
+        let cropped = engine.recognize(&crop).unwrap();
+
+        assert_eq!(cropped.text(), Some(full_text.as_str()), "{}", fixture.id);
+        assert_eq!(
+            cropped.blocks().map(|blocks| blocks.len()),
+            Some(full_blocks.len()),
+            "{}",
+            fixture.id
+        );
+    }
+}
+
 #[test]
 fn two_line_fixture_preserves_a_physical_line_break() {
     let manager = ModelManager::new(default_models_root(), ModelManifest::bundled().unwrap());

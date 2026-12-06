@@ -2,7 +2,7 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration, time::Instant};
 
 use overglot_core::{
     EngineKind, LanguagePair, TranslationDeltaSink, TranslationError, TranslationRequest,
-    Translator,
+    Translator, text_matches_target_language,
 };
 
 pub use overglot_core::infer_source_language;
@@ -126,6 +126,15 @@ pub async fn translate_chain(
         };
         match result {
             Ok(text) => {
+                if !text_matches_target_language(&text, request.context().target_language()) {
+                    let reason = "the response is not written in the target language's script";
+                    failures.push(ChainFailure {
+                        engine: engine.kind(),
+                        reason: reason.to_owned(),
+                    });
+                    last_error = TranslationError::Provider(reason.to_owned());
+                    continue;
+                }
                 return Ok(ChainResult {
                     text,
                     engine: engine.kind(),

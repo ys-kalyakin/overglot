@@ -136,7 +136,7 @@ background = "#000000B0"
 [translation]
 max_in_flight = 3              # 1..=5
 # Упорядоченная цепочка резервных движков. Первый — основной.
-engines = ["openai"]           # openai, ollama, deepl, google, bergamot
+engines = ["openai"]           # openai, gigachat, ollama, deepl, google, bergamot
 
 [translation.openai]
 preset = "deepseek"            # deepseek или generic
@@ -149,6 +149,10 @@ stream = true
 api_key_required = true
 # extra_body = '{"thinking": {"type": "disabled"}}'
 # api_key = "sk-..."           # лучше использовать переменную окружения
+
+[translation.gigachat]
+model = "GigaChat-2-Max"
+# auth_key = "..."             # лучше использовать GIGACHAT_AUTH_KEY
 
 [translation.ollama]
 host = "http://127.0.0.1:11434"
@@ -323,10 +327,10 @@ CJK, иначе использует английский.
 | `max_in_flight` | `3` | `1..=5` |
 | `engines` | `["openai"]` | упорядоченные уникальные имена движков |
 
-Имена движков: `openai`, `ollama`, `deepl`, `google`, `bergamot`. Первый в
-списке — основной; для одной строки движки перебираются по порядку и делят общий
-таймаут. Неизвестные и повторяющиеся имена отбрасываются. Пустой список
-откатывается к `["openai"]`; нужен хотя бы один движок.
+Имена движков: `openai`, `gigachat`, `ollama`, `deepl`, `google`, `bergamot`.
+Первый в списке — основной; для одной строки движки перебираются по порядку и
+делят общий таймаут. Неизвестные и повторяющиеся имена отбрасываются. Пустой
+список откатывается к `["openai"]`; нужен хотя бы один движок.
 
 ### `[translation.openai]`
 
@@ -346,6 +350,17 @@ CJK, иначе использует английский.
 Пресет `deepseek` сохраняет исторический идентификатор кеша для
 `https://api.deepseek.com`. Пресет `generic` подходит для любой
 OpenAI-совместимой chat-конечной точки.
+
+### `[translation.gigachat]`
+
+| Ключ | По умолчанию | Диапазон / значения |
+|---|---|---|
+| `model` | `GigaChat-2-Max` | имя модели GigaChat |
+| `auth_key` | не задан | секретный ключ авторизации |
+
+Конечная точка фиксирована: `https://api.giga.chat/v1`. Ключ обменивается на
+короткоживущий OAuth-токен в памяти. `GIGACHAT_AUTH_KEY` и
+`GIGACHAT_CREDENTIALS` важнее сохранённого ключа.
 
 ### `[translation.ollama]`
 
@@ -376,8 +391,10 @@ OpenAI-совместимой chat-конечной точки.
 3. `translation.openai.api_key` в конфигурации.
 
 Переменная окружения важнее. Пустое значение переменной игнорируется. Ключ
-DeepL хранится только в `translation.deepl.api_key`. Ключи вымарываются из
-журналов и маскируются в окне настроек.
+DeepL хранится только в `translation.deepl.api_key`. GigaChat использует
+`GIGACHAT_AUTH_KEY`, затем `GIGACHAT_CREDENTIALS`, затем
+`translation.gigachat.auth_key`. Ключи вымарываются из журналов и маскируются в
+окне настроек.
 
 ## Применение изменений
 

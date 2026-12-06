@@ -42,6 +42,13 @@ use crate::tray::TrayStatus;
 
 /// Retry delay when a sampling deadline passes before the frame arrives.
 const FRAME_RETRY_MS: u64 = 20;
+/// Bounded attempts to recreate a lost stream with the saved portal token.
+const CAPTURE_RECONNECT_ATTEMPTS: u8 = 3;
+const CAPTURE_RECONNECT_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+];
 
 pub(super) struct StartedCapture {
     // The backend owns the weak handle used by `stop`. Dropping it would stop
@@ -185,6 +192,7 @@ impl Runtime {
     /// request always resolves to a new attempt, an authoritative already
     /// active result, or a specific error.
     pub(super) fn request_capture(&mut self) -> CaptureReply {
+        self.cancel_capture_reconnect();
         self.capture_failed = false;
         let snapshot = self.capture_snapshot();
         let plan = capture_plan(&snapshot);
@@ -385,6 +393,7 @@ impl Runtime {
         self.capture_attempt_started_at = None;
         match result {
             Ok(started) => {
+                self.cancel_capture_reconnect();
                 self.capture_granted.store(true, Ordering::SeqCst);
                 self.capture_failed = false;
                 if let Some(token) = started.info.restore_token() {
@@ -411,6 +420,10 @@ impl Runtime {
                 self.capture_last_frame_at = None;
                 if let Some(error) = &self.calibration_error {
                     self.set_error(format!("overlay calibration failed: {error}"));
+                } else if self.paused.load(Ordering::SeqCst) {
+                    // A reconnect must not hide the paused state: no pipeline
+                    // is rebuilt until the user resumes.
+                    self.status = TrayStatus::Paused;
                 } else {
                     self.status = TrayStatus::Capturing;
                 }
@@ -424,6 +437,12 @@ impl Runtime {
                 self.capture_last_frame_at = None;
                 self.capture_output = None;
                 self.capture_requested_output = None;
+                let reconnecting = self.capture_reconnect_attempts > 0;
+                if reconnecting && Self::retryable_capture_error(&error) {
+                    self.schedule_capture_reconnect(error.to_string());
+                    return;
+                }
+                self.cancel_capture_reconnect();
                 match error {
                     CaptureError::RestoreTokenRejected => self.clear_capture_grant(
                         "The stored capture permission was rejected; grant capture again",
@@ -471,6 +490,8 @@ impl Runtime {
             });
         }
         self.pipeline_active = false;
+        // Release the persistent cache before the next pipeline opens it.
+        self.pipeline = None;
         self.destroy_overlay();
     }
 
@@ -501,8 +522,12 @@ impl Runtime {
         self.set_error(message);
     }
 
-    /// The next moment capture liveness or its watchdog needs servicing.
+    /// The next moment capture liveness, its watchdog, or a reconnect needs
+    /// servicing.
     pub(super) fn capture_wait_deadline(&self) -> Option<Instant> {
+        if let Some(due) = self.capture_reconnect_due {
+            return Some(due);
+        }
         if self.capture_starting {
             return self.capture_attempt_started_at.map(|started| {
                 started + start_deadline(self.capture_used_token) + START_WATCHDOG_GRACE
@@ -531,9 +556,15 @@ impl Runtime {
                 .is_some_and(|started| started.elapsed() >= deadline)
             {
                 warn!("capture start exceeded the watchdog deadline");
+                let reconnecting = self.capture_reconnect_attempts > 0;
+                let used_token = self.capture_used_token;
                 self.stop_capture_session();
-                self.capture_failed = true;
-                self.clear_capture_grant("Capture start did not finish; grant capture again");
+                if reconnecting && used_token {
+                    self.schedule_capture_reconnect("Capture start did not finish");
+                } else {
+                    self.capture_failed = true;
+                    self.clear_capture_grant("Capture start did not finish; grant capture again");
+                }
             }
             return;
         }
@@ -557,14 +588,76 @@ impl Runtime {
                 .unwrap_or_else(|| "the selected monitor".into());
             warn!(%output, "capture session stopped delivering frames");
             self.stop_capture_session();
-            self.capture_failed = true;
-            self.clear_capture_grant(format!(
-                "Capture stream from {output} stopped delivering frames; grant capture again"
+            self.schedule_capture_reconnect(format!(
+                "Capture stream from {output} stopped delivering frames"
             ));
         }
     }
 
+    pub(super) fn cancel_capture_reconnect(&mut self) {
+        self.capture_reconnect_attempts = 0;
+        self.capture_reconnect_due = None;
+    }
+
+    fn retryable_capture_error(error: &CaptureError) -> bool {
+        matches!(
+            error,
+            CaptureError::Unavailable(_) | CaptureError::Ended(_) | CaptureError::Backend(_)
+        )
+    }
+
+    /// Schedules a bounded restart with the saved portal token. A missing token
+    /// means the user must grant capture again, so no dialog is opened here.
+    fn schedule_capture_reconnect(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.capture_failed = true;
+        if self.controller.config().capture.restore_token.is_none() {
+            self.cancel_capture_reconnect();
+            self.set_error(reason);
+            return;
+        }
+        if self.capture_reconnect_attempts >= CAPTURE_RECONNECT_ATTEMPTS {
+            self.cancel_capture_reconnect();
+            self.clear_capture_grant(format!(
+                "{reason}; capture did not recover after {CAPTURE_RECONNECT_ATTEMPTS} attempts, grant capture again"
+            ));
+            return;
+        }
+        self.capture_reconnect_attempts += 1;
+        let attempt = self.capture_reconnect_attempts;
+        let delay = CAPTURE_RECONNECT_BACKOFF
+            [(usize::from(attempt) - 1).min(CAPTURE_RECONNECT_BACKOFF.len() - 1)];
+        self.capture_reconnect_due = Some(Instant::now() + delay);
+        self.set_error(format!(
+            "{reason}; reconnecting ({attempt}/{CAPTURE_RECONNECT_ATTEMPTS})"
+        ));
+    }
+
+    pub(super) fn poll_capture_reconnect(&mut self) {
+        let Some(due) = self.capture_reconnect_due else {
+            return;
+        };
+        if Instant::now() < due {
+            return;
+        }
+        if self.capture.is_some() || self.capture_starting {
+            self.capture_reconnect_due = None;
+            return;
+        }
+        if self.controller.config().capture.restore_token.is_none() {
+            self.cancel_capture_reconnect();
+            self.set_error("Capture reconnect needs a new grant; request capture again");
+            return;
+        }
+        self.capture_reconnect_due = None;
+        self.capture_failed = false;
+        if let Err(error) = self.begin_capture(true) {
+            self.schedule_capture_reconnect(error);
+        }
+    }
+
     pub(super) fn reset_capture_for_target_change(&mut self) {
+        self.cancel_capture_reconnect();
         self.stop_capture_session();
         self.clear_capture_grant("Game monitor changed: grant capture again");
     }
@@ -719,35 +812,8 @@ impl Runtime {
             }
         }
         if let Some(reason) = ended {
-            self.capture_backend = None;
-            self.capture = None;
-            self.capture_info = None;
-            self.capture_output = None;
-            self.capture_requested_output = None;
-            self.mapping = None;
-            self.capture_failed = true;
-            self.capture_connected_at = None;
-            self.capture_last_frame_at = None;
-            if self.pipeline_active {
-                self.handle_pipeline(PipelineEvent::SourceEnded {
-                    now_ms: self.now_ms(),
-                });
-            }
-            self.pipeline_active = false;
-            self.destroy_overlay();
-            if self.capture_used_token && self.capture_frames_seen == 0 {
-                // KWin can accept a restore token but fail to recreate the
-                // PipeWire stream. Drop the dead token so the next attempt
-                // opens a fresh permission dialog instead of hanging on it.
-                self.discard_capture_grant();
-                self.set_error(format!(
-                    "{reason}; the stored capture permission did not restore the stream, grant capture again"
-                ));
-            } else {
-                self.set_error(reason);
-            }
-            self.capture_used_token = false;
-            self.capture_frames_seen = 0;
+            self.stop_capture_session();
+            self.schedule_capture_reconnect(reason);
         }
     }
 
@@ -1218,7 +1284,7 @@ mod tests {
 
     use super::*;
     use crate::pipeline::state::Pipeline;
-    use crate::runtime::test_support::{frame, set_capture, set_grant};
+    use crate::runtime::test_support::{frame, set_capture, set_grant, test_mapping};
 
     /// A frame source that hands out pre-queued frames on demand so tests can
     /// drive `poll_capture` deterministically.
@@ -1238,6 +1304,29 @@ mod tests {
 
         fn is_ended(&self) -> bool {
             false
+        }
+    }
+
+    struct EndedCapture {
+        info: CaptureInfo,
+        reason: String,
+    }
+
+    impl overglot_core::FrameSource for EndedCapture {
+        fn info(&self) -> &CaptureInfo {
+            &self.info
+        }
+
+        fn latest(&mut self) -> Option<Frame> {
+            None
+        }
+
+        fn is_ended(&self) -> bool {
+            true
+        }
+
+        fn ended_reason(&self) -> Option<String> {
+            Some(self.reason.clone())
         }
     }
 
@@ -1579,30 +1668,7 @@ mod tests {
     }
 
     #[test]
-    fn a_first_frame_timeout_stops_the_session_and_clears_the_grant() {
-        let (mut runtime, _shown, hides) = crate::runtime::test_support::test_runtime();
-        set_capture(&mut runtime, "DP-1");
-        set_grant(&mut runtime, "old-token");
-        runtime.capture_connected_at =
-            Some(Instant::now() - FIRST_FRAME_DEADLINE - Duration::from_secs(1));
-
-        runtime.check_capture_liveness();
-
-        assert!(runtime.capture.is_none());
-        assert!(runtime.capture_info.is_none());
-        assert!(runtime.controller.config().capture.restore_token.is_none());
-        assert!(!runtime.capture_granted.load(Ordering::SeqCst));
-        assert!(
-            runtime
-                .status
-                .label(runtime.language)
-                .contains("stopped delivering frames")
-        );
-        assert!(*hides.lock().unwrap() >= 1);
-    }
-
-    #[test]
-    fn a_stalled_session_is_stopped_and_requires_a_new_grant() {
+    fn a_stalled_session_with_a_token_schedules_a_reconnect() {
         let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
         set_capture(&mut runtime, "DP-1");
         set_grant(&mut runtime, "old-token");
@@ -1613,8 +1679,257 @@ mod tests {
         runtime.check_capture_liveness();
 
         assert!(runtime.capture.is_none());
+        assert_eq!(
+            runtime
+                .controller
+                .config()
+                .capture
+                .restore_token
+                .as_ref()
+                .map(SecretString::expose),
+            Some("old-token")
+        );
+        assert_eq!(runtime.capture_reconnect_attempts, 1);
+        assert!(runtime.capture_reconnect_due.is_some());
+        assert!(runtime.capture_failed);
+        assert!(
+            runtime
+                .status
+                .label(runtime.language)
+                .contains("reconnecting")
+        );
+    }
+
+    #[test]
+    fn a_due_reconnect_starts_a_session_with_the_saved_token() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_reconnect_attempts = 1;
+        runtime.capture_reconnect_due = Some(Instant::now() - Duration::from_millis(1));
+        runtime.capture_failed = true;
+        let starts = Arc::new(AtomicUsize::new(0));
+        runtime.capture_starter = Some(recording_starter(starts.clone()));
+
+        runtime.poll_capture_reconnect();
+
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(runtime.capture_starting);
+        assert!(runtime.capture_used_token);
+        assert!(runtime.capture_reconnect_due.is_none());
+        assert_eq!(runtime.capture_reconnect_attempts, 1);
+        runtime.stop_capture_session();
+    }
+
+    struct FakeCaptureBackend;
+
+    impl CaptureBackend for FakeCaptureBackend {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn start(
+            &mut self,
+            _request: CaptureRequest,
+        ) -> Result<Box<dyn FrameSource>, CaptureError> {
+            Ok(Box::new(QueuedCapture {
+                info: CaptureInfo::new(2560, 1440, Some("DP-1".into()), None),
+                frames: VecDeque::new(),
+            }))
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn a_reconnect_while_paused_keeps_the_paused_status() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        runtime.paused.store(true, Ordering::SeqCst);
+        runtime.status = TrayStatus::Paused;
+        runtime.capture_starting = true;
+        let generation = runtime.capture_generation;
+        runtime.on_capture_started(
+            generation,
+            Ok(StartedCapture {
+                backend: Box::new(FakeCaptureBackend),
+                info: CaptureInfo::new(2560, 1440, Some("DP-1".into()), None),
+                source: Box::new(QueuedCapture {
+                    info: CaptureInfo::new(2560, 1440, Some("DP-1".into()), None),
+                    frames: VecDeque::new(),
+                }),
+                mapping: Some(test_mapping()),
+                calibration: None,
+                requested_output: None,
+            }),
+        );
+
+        assert_eq!(runtime.status, TrayStatus::Paused);
+        assert!(runtime.pipeline.is_none());
+    }
+
+    #[test]
+    fn a_reconnect_gives_up_and_clears_the_grant_after_the_limit() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_reconnect_attempts = CAPTURE_RECONNECT_ATTEMPTS;
+        runtime.capture_reconnect_due = Some(Instant::now() - Duration::from_millis(1));
+
+        runtime.schedule_capture_reconnect("capture stream ended");
+
         assert!(runtime.controller.config().capture.restore_token.is_none());
         assert!(!runtime.capture_granted.load(Ordering::SeqCst));
+        assert_eq!(runtime.capture_reconnect_attempts, 0);
+        assert!(runtime.capture_reconnect_due.is_none());
+        assert!(
+            runtime
+                .status
+                .label(runtime.language)
+                .contains("grant capture again")
+        );
+    }
+
+    #[test]
+    fn a_rejected_token_during_a_reconnect_stops_retrying() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_reconnect_attempts = 1;
+        runtime.capture_starting = true;
+        let generation = runtime.capture_generation;
+
+        runtime.on_capture_started(generation, Err(CaptureError::RestoreTokenRejected));
+
+        assert!(runtime.controller.config().capture.restore_token.is_none());
+        assert_eq!(runtime.capture_reconnect_attempts, 0);
+        assert!(runtime.capture_reconnect_due.is_none());
+        assert!(runtime.status.label(runtime.language).contains("rejected"));
+    }
+
+    #[test]
+    fn a_retryable_reconnect_error_schedules_another_attempt() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_reconnect_attempts = 1;
+        runtime.capture_starting = true;
+        let generation = runtime.capture_generation;
+
+        runtime.on_capture_started(generation, Err(CaptureError::Backend("pipewire".into())));
+
+        assert_eq!(runtime.capture_reconnect_attempts, 2);
+        assert!(runtime.capture_reconnect_due.is_some());
+        assert_eq!(
+            runtime
+                .controller
+                .config()
+                .capture
+                .restore_token
+                .as_ref()
+                .map(SecretString::expose),
+            Some("old-token")
+        );
+        assert!(
+            runtime
+                .status
+                .label(runtime.language)
+                .contains("reconnecting")
+        );
+    }
+
+    #[test]
+    fn a_manual_request_cancels_a_pending_reconnect() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_reconnect_attempts = 1;
+        runtime.capture_reconnect_due = Some(Instant::now() + Duration::from_secs(5));
+        runtime.capture_failed = true;
+        let starts = Arc::new(AtomicUsize::new(0));
+        runtime.capture_starter = Some(recording_starter(starts.clone()));
+
+        let reply = runtime.request_capture();
+
+        assert_eq!(reply, CaptureReply::StartedWithToken);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.capture_reconnect_attempts, 0);
+        assert!(runtime.capture_reconnect_due.is_none());
+        runtime.stop_capture_session();
+    }
+
+    #[test]
+    fn an_ended_stream_with_a_token_schedules_a_reconnect() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_grant(&mut runtime, "old-token");
+        runtime.capture = Some(Box::new(EndedCapture {
+            info: CaptureInfo::new(2560, 1440, Some("DP-1".into()), None),
+            reason: "capture stream ended".into(),
+        }));
+
+        runtime.poll_capture();
+
+        assert!(runtime.capture.is_none());
+        assert_eq!(
+            runtime
+                .controller
+                .config()
+                .capture
+                .restore_token
+                .as_ref()
+                .map(SecretString::expose),
+            Some("old-token")
+        );
+        assert_eq!(runtime.capture_reconnect_attempts, 1);
+        assert!(runtime.capture_reconnect_due.is_some());
+        assert!(
+            runtime
+                .status
+                .label(runtime.language)
+                .contains("reconnecting")
+        );
+    }
+
+    #[test]
+    fn a_first_frame_timeout_with_a_token_schedules_a_reconnect() {
+        let (mut runtime, _shown, hides) = crate::runtime::test_support::test_runtime();
+        set_capture(&mut runtime, "DP-1");
+        set_grant(&mut runtime, "old-token");
+        runtime.capture_connected_at =
+            Some(Instant::now() - FIRST_FRAME_DEADLINE - Duration::from_secs(1));
+
+        runtime.check_capture_liveness();
+
+        assert!(runtime.capture.is_none());
+        assert!(runtime.capture_info.is_none());
+        assert_eq!(
+            runtime
+                .controller
+                .config()
+                .capture
+                .restore_token
+                .as_ref()
+                .map(SecretString::expose),
+            Some("old-token")
+        );
+        assert_eq!(runtime.capture_reconnect_attempts, 1);
+        assert!(runtime.capture_reconnect_due.is_some());
+        assert!(
+            runtime
+                .status
+                .label(runtime.language)
+                .contains("reconnecting")
+        );
+        assert!(*hides.lock().unwrap() >= 1);
+    }
+
+    #[test]
+    fn a_stalled_session_without_a_token_reports_without_scheduling() {
+        let (mut runtime, _shown, _hides) = crate::runtime::test_support::test_runtime();
+        set_capture(&mut runtime, "DP-1");
+        runtime.capture_connected_at = Some(Instant::now() - Duration::from_secs(30));
+        runtime.capture_last_frame_at =
+            Some(Instant::now() - STALL_DEADLINE - Duration::from_secs(1));
+
+        runtime.check_capture_liveness();
+
+        assert!(runtime.capture.is_none());
+        assert_eq!(runtime.capture_reconnect_attempts, 0);
+        assert!(runtime.capture_reconnect_due.is_none());
         assert!(
             runtime
                 .status

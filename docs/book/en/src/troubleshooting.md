@@ -1,6 +1,10 @@
 # Troubleshooting
 
-Start with the **Overview** page: its status card and warnings name the failing
+Run `overglot doctor` first. It prints one status line per environment, setup,
+and backend check with a fix for failures, and it does not open a portal dialog
+or change state. Include the failing check identifiers in a bug report.
+
+Then check the **Overview** page: its status card and warnings name the failing
 stage. The tray status and `RUST_LOG=debug` logs add detail.
 
 ## Setup and capture

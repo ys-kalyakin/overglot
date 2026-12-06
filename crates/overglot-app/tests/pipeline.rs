@@ -4323,6 +4323,45 @@ fn in_place_distinct_line_still_requests_a_second_translation() {
 }
 
 #[test]
+fn a_near_duplicate_long_in_place_line_reuses_the_cached_translation() {
+    let mut h = Harness::with_cache(
+        PipelineConfig {
+            overlay_mode: OverlayMode::InPlace,
+            in_place_grouping: InPlaceGrouping::Background,
+            max_in_flight: 5,
+            ..instant_config()
+        },
+        TranslationCache::new(64).with_fuzzy_lookup(FuzzyLookupConfig::default()),
+    );
+    h.frame_rgba(plate_frame(400, 400, [20, 20, 20], &[]));
+    let rect = PixelRect::new(10, 20, 380, 100).unwrap();
+    let first = "Alyth Thank you... but before you go. please take these coins -- in payment for all you've done sofar. And as promised, here's the key to the sewer gate. Be careful down there - there's bound to be worse things than sewer rats in those tunnels.";
+    let second = "Alyth Thank you... but before you go, please take these coins -- in payment for all you've done so far. And as promised, here's the key to the sewer gate. Be careful down there - there's bound to be worse things than sewer rats in those tunnels. Please.";
+    let outcome = |text: &str| {
+        OcrOutcome::from_text(text, 0.9, Language::En)
+            .unwrap()
+            .with_blocks(vec![OcrBlock::new(text, 0.9, rect).unwrap()])
+    };
+
+    h.ocr(Ok(outcome(first)));
+    assert_eq!(h.tags.len(), 1, "the first line starts one translation");
+    h.translation_ok(h.tags[0], "Первый перевод");
+
+    let actions = h.ocr(Ok(outcome(second)));
+    assert_eq!(
+        h.tags.len(),
+        1,
+        "a near-duplicate must not start another translation"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PipelineAction::Translate { .. })),
+        "the fuzzy cache serves the variant without a new request"
+    );
+}
+
+#[test]
 fn in_place_background_grouping_matches_a_persona_style_dialogue() {
     fn persona_config(grouping: InPlaceGrouping) -> PipelineConfig {
         PipelineConfig {

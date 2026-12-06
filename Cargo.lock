@@ -3318,7 +3318,7 @@ dependencies = [
 
 [[package]]
 name = "overglot-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "eframe",
@@ -3347,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "overglot-bergamot"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "flate2",
@@ -3366,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "overglot-capture"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ashpd",
  "overglot-core",
@@ -3377,7 +3377,7 @@ dependencies = [
 
 [[package]]
 name = "overglot-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -3388,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "overglot-i18n"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3396,7 +3396,7 @@ dependencies = [
 
 [[package]]
 name = "overglot-ocr"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "overglot-core",
@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "overglot-overlay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -3426,11 +3426,12 @@ dependencies = [
  "tiny-skia 0.12.0",
  "tracing",
  "wayland-client",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
 name = "overglot-settings"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "overglot-core",
  "overglot-i18n",
@@ -3444,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "overglot-translation"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures-util",

@@ -20,8 +20,8 @@ use overglot_overlay::backend::LayerShellOverlayBackend;
 #[cfg(test)]
 use overglot_overlay::history::HistoryRequest;
 use overglot_settings::{
-    ControlCommand, ControlReply, ControlServer, SettingsController, SetupFacts,
-    default_translation_cache_path, resolve_credential,
+    Config, ControlCommand, ControlReply, ControlServer, SettingsController, SetupFacts,
+    default_translation_cache_path, resolve_credential, resolve_gigachat_credential,
 };
 use overglot_translation::cache::{
     DEFAULT_HOT_CAPACITY, FuzzyLookupConfig, PersistentCacheConfig, TranslationCache,
@@ -55,6 +55,19 @@ use capture::capture_target_changed;
 use commands::{CommandSender, RuntimeCommand};
 
 pub use commands::control_socket_path;
+
+/// Whether the translation service must be rebuilt. Concurrency is applied
+/// in place and intentionally excluded.
+fn translation_engines_changed(old: &Config, new: &Config) -> bool {
+    old.general.translation_style != new.general.translation_style
+        || old.translation.engines != new.translation.engines
+        || old.translation.openai != new.translation.openai
+        || old.translation.gigachat != new.translation.gigachat
+        || old.translation.ollama != new.translation.ollama
+        || old.translation.deepl != new.translation.deepl
+        || old.translation.google != new.translation.google
+        || old.translation.bergamot != new.translation.bergamot
+}
 
 pub struct Runtime {
     commands: CommandSender,
@@ -107,6 +120,8 @@ pub struct Runtime {
     capture_last_frame_at: Option<Instant>,
     capture_generation: u64,
     capture_failed: bool,
+    capture_reconnect_attempts: u8,
+    capture_reconnect_due: Option<Instant>,
     capture_used_token: bool,
     capture_frames_seen: u64,
     #[cfg(test)]
@@ -235,6 +250,8 @@ impl Runtime {
             capture_last_frame_at: None,
             capture_generation: 0,
             capture_failed: false,
+            capture_reconnect_attempts: 0,
+            capture_reconnect_due: None,
             capture_used_token: false,
             capture_frames_seen: 0,
             #[cfg(test)]
@@ -299,6 +316,7 @@ impl Runtime {
             }
             self.poll_services();
             self.poll_capture();
+            self.poll_capture_reconnect();
             self.poll_capture_gate();
             self.check_capture_liveness();
             self.poll_picker();
@@ -567,6 +585,8 @@ impl Runtime {
             });
         }
         self.pipeline_active = false;
+        // Drop the old cache handle before a reload opens the same file.
+        self.pipeline = None;
         self.destroy_overlay();
     }
 
@@ -720,6 +740,11 @@ impl Runtime {
         if let Some(key) = new.translation.deepl.api_key.as_ref() {
             self.redactions.add_secret(key);
         }
+        if let Some(credential) =
+            resolve_gigachat_credential(new.translation.gigachat.auth_key.as_ref())
+        {
+            self.redactions.add_secret(credential.secret());
+        }
         if let Some(token) = &new.capture.restore_token {
             self.redactions.add_secret(token);
         }
@@ -739,20 +764,7 @@ impl Runtime {
             || old.ocr.min_chars != new.ocr.min_chars
             || old.ocr.threads != new.ocr.threads
             || old.ocr.det_limit_side_len != new.ocr.det_limit_side_len;
-        let translation_changed = old.general.translation_style != new.general.translation_style
-            || old.translation.engines != new.translation.engines
-            || old.translation.openai.base_url != new.translation.openai.base_url
-            || old.translation.openai.preset != new.translation.openai.preset
-            || old.translation.openai.model != new.translation.openai.model
-            || old.translation.openai.timeout_ms != new.translation.openai.timeout_ms
-            || old.translation.openai.context_lines != new.translation.openai.context_lines
-            || old.translation.openai.min_context_chars != new.translation.openai.min_context_chars
-            || old.translation.openai.stream != new.translation.openai.stream
-            || old.translation.openai.extra_body != new.translation.openai.extra_body
-            || old.translation.openai.api_key_required != new.translation.openai.api_key_required
-            || old.translation.openai.api_key != new.translation.openai.api_key
-            || old.translation.ollama != new.translation.ollama
-            || old.translation.deepl != new.translation.deepl;
+        let translation_changed = translation_engines_changed(&old, &new);
         if old.translation.max_in_flight != new.translation.max_in_flight
             && let Some(translation) = &mut self.translation
         {
@@ -763,6 +775,7 @@ impl Runtime {
             old.capture.fps != new.capture.fps || old.capture.backend != new.capture.backend;
         if (capture_changed || region_changed) && (self.capture.is_some() || self.capture_starting)
         {
+            self.cancel_capture_reconnect();
             self.stop_capture_session();
             self.capture_failed = false;
             if region_changed {
@@ -916,11 +929,19 @@ impl Runtime {
                 ocr_skipped_stable = diagnostics.ocr_skipped_stable,
                 ocr_skipped_no_text = diagnostics.ocr_skipped_no_text,
                 ocr_deferred_busy = diagnostics.ocr_deferred_busy,
+                ocr_cropped_runs = diagnostics.ocr_cropped_runs,
+                ocr_full_runs = diagnostics.ocr_full_runs,
+                ocr_crop_edge_retries = diagnostics.ocr_crop_edge_retries,
+                ocr_roi_height = diagnostics.ocr_last_roi_height,
                 ocr_mode = diagnostics.ocr_mode.as_str(),
                 ocr_interval_avg_ms = diagnostics.average_ocr_interval_ms(),
                 ocr_interval_p95_ms = diagnostics.ocr_interval_p95_ms(),
                 translation_total_ms = diagnostics.translation_total_ms,
                 translation_requests = diagnostics.translation_requests,
+                cache_hits = diagnostics.cache_hits,
+                fuzzy_cache_hits = diagnostics.fuzzy_cache_hits,
+                fuzzy_cache_misses = diagnostics.fuzzy_cache_misses,
+                last_fuzzy_similarity = diagnostics.last_fuzzy_similarity,
                 translation_timeouts = diagnostics.translation_timeouts,
                 translation_avg_ms = diagnostics.average_translation_ms(),
                 translation_ttft_total_ms = diagnostics.translation_ttft_total_ms,
@@ -1050,7 +1071,7 @@ mod tests {
         CaptureReply, ControlCommand, ControlReply, DEFAULT_PROFILE_SLUG, SettingsController,
     };
 
-    use super::MAX_WAIT;
+    use super::{MAX_WAIT, translation_engines_changed};
     use crate::pipeline::state::{Pipeline, PipelineConfig, PipelineEvent};
     use crate::runtime::Runtime;
     use crate::runtime::RuntimeCommand;
@@ -1096,6 +1117,24 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(1),
             "the runtime waited for the full timeout"
         );
+    }
+
+    #[test]
+    fn a_gigachat_setting_change_rebuilds_translation_engines() {
+        let old = overglot_settings::Config::default();
+        let mut new = old.clone();
+        new.translation.gigachat.model = "GigaChat-3-Lightning".into();
+
+        assert!(translation_engines_changed(&old, &new));
+    }
+
+    #[test]
+    fn a_concurrency_change_does_not_rebuild_translation_engines() {
+        let old = overglot_settings::Config::default();
+        let mut new = old.clone();
+        new.translation.max_in_flight = 5;
+
+        assert!(!translation_engines_changed(&old, &new));
     }
 
     #[test]
@@ -1725,6 +1764,37 @@ mod tests {
         });
         runtime.pipeline = Some(pipeline);
         assert_wait_between(&runtime, 400, 600);
+    }
+
+    #[test]
+    fn stopping_the_idle_pipeline_releases_the_previous_pipeline() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        runtime.pipeline = Some(Pipeline::new(PipelineConfig::default()));
+        runtime.pipeline_active = true;
+
+        runtime.stop_idle_pipeline();
+
+        assert!(!runtime.pipeline_active);
+        assert!(
+            runtime.pipeline.is_none(),
+            "the stopped pipeline would keep the translation cache locked"
+        );
+    }
+
+    #[test]
+    fn stopping_capture_releases_the_previous_pipeline() {
+        let (mut runtime, _shown, _hides) = test_runtime();
+        set_capture(&mut runtime, "DP-1");
+        runtime.pipeline = Some(Pipeline::new(PipelineConfig::default()));
+        runtime.pipeline_active = true;
+
+        runtime.stop_capture_session();
+
+        assert!(!runtime.pipeline_active);
+        assert!(
+            runtime.pipeline.is_none(),
+            "the stopped pipeline would keep the translation cache locked"
+        );
     }
 
     #[test]

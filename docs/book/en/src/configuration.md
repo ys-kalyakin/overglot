@@ -135,7 +135,7 @@ background = "#000000B0"
 [translation]
 max_in_flight = 3              # 1..=5
 # Ordered fallback chain. The first entry is primary.
-engines = ["openai"]           # openai, ollama, deepl, google, bergamot
+engines = ["openai"]           # openai, gigachat, ollama, deepl, google, bergamot
 
 [translation.openai]
 preset = "deepseek"            # deepseek or generic
@@ -148,6 +148,10 @@ stream = true
 api_key_required = true
 # extra_body = '{"thinking": {"type": "disabled"}}'
 # api_key = "sk-..."           # prefer the environment variable
+
+[translation.gigachat]
+model = "GigaChat-2-Max"
+# auth_key = "..."             # prefer GIGACHAT_AUTH_KEY
 
 [translation.ollama]
 host = "http://127.0.0.1:11434"
@@ -318,10 +322,10 @@ follows the global value.
 | `max_in_flight` | `3` | `1..=5` |
 | `engines` | `["openai"]` | ordered, unique engine names |
 
-Engine names: `openai`, `ollama`, `deepl`, `google`, `bergamot`. The first entry
-is the primary engine; all engines are tried in order for one line and share the
-overall timeout. Unknown or duplicate names are dropped. An empty list falls
-back to `["openai"]`; at least one engine is required.
+Engine names: `openai`, `gigachat`, `ollama`, `deepl`, `google`, `bergamot`.
+The first entry is the primary engine; all engines are tried in order for one
+line and share the overall timeout. Unknown or duplicate names are dropped. An
+empty list falls back to `["openai"]`; at least one engine is required.
 
 ### `[translation.openai]`
 
@@ -341,6 +345,17 @@ back to `["openai"]`; at least one engine is required.
 The `deepseek` preset keeps the historical cache identity for
 `https://api.deepseek.com`. The `generic` preset adapts to any OpenAI-compatible
 chat endpoint.
+
+### `[translation.gigachat]`
+
+| Key | Default | Range / values |
+|---|---|---|
+| `model` | `GigaChat-2-Max` | GigaChat model name |
+| `auth_key` | unset | secret authorization key |
+
+The endpoint is fixed at `https://api.giga.chat/v1`. The key is exchanged for a
+short-lived OAuth token in memory. `GIGACHAT_AUTH_KEY` and
+`GIGACHAT_CREDENTIALS` override the stored key.
 
 ### `[translation.ollama]`
 
@@ -371,8 +386,9 @@ The API key is resolved in this order:
 3. `translation.openai.api_key` in the configuration.
 
 The environment wins. A blank environment value is ignored. The DeepL key is
-stored only in `translation.deepl.api_key`. Keys are redacted from logs and
-masked in the settings window.
+stored only in `translation.deepl.api_key`. GigaChat uses `GIGACHAT_AUTH_KEY`,
+then `GIGACHAT_CREDENTIALS`, then `translation.gigachat.auth_key`. Keys are
+redacted from logs and masked in the settings window.
 
 ## Applying changes
 

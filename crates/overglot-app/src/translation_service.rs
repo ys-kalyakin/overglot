@@ -348,7 +348,7 @@ mod tests {
                 10
             };
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            Ok(format!("  translated: {}  ", request.source_text()))
+            Ok(format!("  переведено: {}  ", request.source_text()))
         }
     }
 
@@ -453,7 +453,7 @@ mod tests {
         ) -> Result<String, TranslationError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(5)).await;
-            Ok(format!("plain: {}", request.source_text()))
+            Ok(format!("просто: {}", request.source_text()))
         }
     }
 
@@ -546,7 +546,7 @@ mod tests {
         service.start(request("こんにちは"), tag(7));
         let (event_tag, result, deltas) = wait_finished(&mut service);
         assert_eq!(event_tag, tag(7));
-        assert_eq!(result.unwrap(), "translated: こんにちは");
+        assert_eq!(result.unwrap(), "переведено: こんにちは");
         assert!(deltas.is_empty(), "non-streaming translator emitted deltas");
     }
 
@@ -732,7 +732,7 @@ mod tests {
         service.start(request("first line"), tag(1));
         let (event_tag, result, deltas, meta) = wait_full(&mut service).unwrap();
         assert_eq!(event_tag, tag(1));
-        assert_eq!(result.unwrap(), "plain: first line");
+        assert_eq!(result.unwrap(), "просто: first line");
         assert!(deltas.is_empty(), "the fallback is plain-text: no deltas");
         assert_eq!(meta.engine, Some(EngineKind::Google));
         assert_eq!(meta.fallbacks, 1);
@@ -748,7 +748,7 @@ mod tests {
         // attempted once more before the fallback serves it.
         service.start(request("second line"), tag(2));
         let (_, result, _, meta) = wait_full(&mut service).unwrap();
-        assert_eq!(result.unwrap(), "plain: second line");
+        assert_eq!(result.unwrap(), "просто: second line");
         assert_eq!(meta.engine, Some(EngineKind::Google));
         assert_eq!(
             primary_calls.load(Ordering::SeqCst),
@@ -777,7 +777,7 @@ mod tests {
         .unwrap();
         service.start(request("こんにちは"), tag(1));
         let (_, result, deltas, meta) = wait_full(&mut service).unwrap();
-        assert_eq!(result.unwrap(), "plain: こんにちは");
+        assert_eq!(result.unwrap(), "просто: こんにちは");
         assert!(deltas.is_empty(), "a plain-text primary never streams");
         assert_eq!(meta.engine, Some(EngineKind::Google));
 
@@ -795,7 +795,7 @@ mod tests {
         .unwrap();
         service.start(request("こんにちは"), tag(2));
         let (_, result, deltas, meta) = wait_full(&mut service).unwrap();
-        assert_eq!(result.unwrap(), "plain: こんにちは");
+        assert_eq!(result.unwrap(), "просто: こんにちは");
         assert_eq!(
             deltas,
             vec!["part"],

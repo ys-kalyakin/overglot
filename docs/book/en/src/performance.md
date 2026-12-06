@@ -156,6 +156,31 @@ scheduler changes that in four ways:
 - The idle/deep intervals control only OCR probes. Capture keeps the configured
   fps, so subtitle onset is still observed on every forwarded frame.
 
+### Adaptive OCR region
+
+The scheduler decides when OCR runs; the adaptive region decides how much of
+the captured strip it reads.
+
+- The frame signature also reports which sampled rows changed since the
+  previous frame, merged into vertical ranges.
+- Before dispatch, the union of the last recognized subtitle band and the
+  changed rows is padded by 24 px, clamped to the captured frame, and grown to
+  at least 48 px around its center.
+- OCR uses the full frame when there is no previous band, when the region would
+  cover more than 60% of the frame height, on the first pass after a reset or
+  idle-lock release, and at least once per second during dialogue.
+- If a block returned by a cropped pass touches the top or bottom of the region
+  within 2 px, the result is discarded and the same frame is recognized again
+  on the full frame. A full pass never retries, so the fallback cannot loop.
+- Block rectangles are translated back to captured-frame coordinates, so
+  focus-band tracking and in-place placement use the same positions as a
+  full-frame pass.
+
+The periodic diagnostics log adds `ocr_cropped_runs`, `ocr_full_runs`,
+`ocr_crop_edge_retries`, and `ocr_roi_height` to the existing OCR counters. The
+fixture corpus keeps the accepted text and block count unchanged when a
+text-band crop is recognized instead of the full fixture image.
+
 The source-side `videocrop` before `videoconvert` reduces the capture pipe from
 a full 2560×1440 RGBA frame (about 14.7 MB) to the subtitle strip (about 2.4 MB
 for the reporting profile). Cutouts are still masked before OCR, and overlay

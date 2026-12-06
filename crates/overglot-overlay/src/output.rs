@@ -1,10 +1,18 @@
 use overglot_core::{OutputInfo, OverlayError};
 use smithay_client_toolkit::{
+    compositor::CompositorState,
+    globals::GlobalData,
     output::{OutputHandler, OutputInfo as SctkOutputInfo, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
+    shell::wlr_layer::{LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
 };
-use wayland_client::{Connection, QueueHandle, globals::registry_queue_init, protocol::wl_output};
+use wayland_client::{
+    Connection, Dispatch, QueueHandle,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_compositor, wl_output, wl_registry},
+};
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1;
 
 /// Reads all outputs from a temporary Wayland connection.
 ///
@@ -39,6 +47,74 @@ pub fn query_outputs() -> Result<Vec<OutputInfo>, OverlayError> {
         ));
     }
     Ok(outputs)
+}
+
+/// Binds `wl_compositor` and `zwlr_layer_shell_v1` on a temporary connection
+/// without creating a surface. The doctor uses this to prove layer-shell is
+/// available without starting capture or drawing anything.
+pub fn probe_layer_shell() -> Result<(), OverlayError> {
+    let connection = Connection::connect_to_env()
+        .map_err(|error| OverlayError::Unavailable(format!("Wayland connection: {error}")))?;
+    let (globals, queue) = registry_queue_init::<LayerShellProbe>(&connection)
+        .map_err(|error| OverlayError::Unavailable(format!("Wayland registry: {error}")))?;
+    let qh = queue.handle();
+    CompositorState::bind(&globals, &qh)
+        .map_err(|error| OverlayError::Unavailable(format!("wl_compositor: {error}")))?;
+    LayerShell::bind(&globals, &qh)
+        .map_err(|error| OverlayError::Unavailable(format!("zwlr_layer_shell_v1: {error}")))?;
+    Ok(())
+}
+
+struct LayerShellProbe;
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LayerShellProbe {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_compositor::WlCompositor, GlobalData> for LayerShellProbe {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_compositor::WlCompositor,
+        _event: wl_compositor::Event,
+        _data: &GlobalData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwlr_layer_shell_v1::ZwlrLayerShellV1, GlobalData> for LayerShellProbe {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zwlr_layer_shell_v1::ZwlrLayerShellV1,
+        _event: zwlr_layer_shell_v1::Event,
+        _data: &GlobalData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl LayerShellHandler for LayerShellProbe {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {}
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _layer: &LayerSurface,
+        _configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+    }
 }
 
 fn output_info(info: &SctkOutputInfo) -> Result<OutputInfo, OverlayError> {

@@ -58,13 +58,15 @@ impl FuzzyLookupConfig {
     }
 }
 
-/// One 256-bit sketch of the n-grams of a text, with its distinct n-gram
+/// One 2048-bit sketch of the n-grams of a text, with its distinct n-gram
 /// count. Hash collisions make the sketch containment only approximate, so
 /// scans use it as a pre-filter with a safety margin (`SKETCH_MARGIN`) and
-/// let the exact containment decide.
+/// let the exact containment decide. The sketch must stay wide enough for a
+/// full subtitle line: 256 bits undercounted long lines badly enough to
+/// reject near-duplicates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NGramSketch {
-    bits: [u64; 4],
+    bits: [u64; 32],
     pub(crate) len: usize,
 }
 
@@ -80,11 +82,11 @@ impl NGramSketch {
             set.insert(hash_ngram(ngram.as_bytes()));
         }
         let mut sketch = Self {
-            bits: [0; 4],
+            bits: [0; 32],
             len: set.len(),
         };
         for hash in &set {
-            let index = (hash % 256) as usize;
+            let index = (hash % 2048) as usize;
             sketch.bits[index / 64] |= 1 << (index % 64);
         }
         sketch
@@ -144,7 +146,7 @@ pub(crate) fn containment(query: &str, entry: &str, ngram_size: usize) -> f32 {
 
 /// FNV-1a 64-bit followed by a splitmix64 finalizer. FNV alone is not enough:
 /// its low bits only ever mix low input bits, so for CJK text — whose UTF-8
-/// trigrams share constant high bytes — `hash % 256` collapses and the sketch
+/// trigrams share constant high bytes — `hash % 2048` collapses and the sketch
 /// stops tracking the exact containment. The finalizer avalanches every bit.
 /// The index is rebuilt per process, so a stable hash across runs is not
 /// needed — only speed and simplicity.
@@ -337,6 +339,17 @@ mod tests {
             sketch(query).containment_in(&sketch(entry)) > 0.9,
             "identical texts stay close in the sketch"
         );
+    }
+
+    #[test]
+    fn long_near_duplicate_english_lines_stay_above_threshold() {
+        let first = "Alyth Thank you... but before you go. please take these coins -- in payment for all you've done sofar. And as promised, here's the key to the sewer gate. Be careful down there - there's bound to be worse things than sewer rats in those tunnels.";
+        let second = "Alyth Thank you... but before you go, please take these coins -- in payment for all you've done so far. And as promised, here's the key to the sewer gate. Be careful down there - there's bound to be worse things than sewer rats in those tunnels.";
+        let query = sketch(second);
+        let entry = sketch(first);
+        let exact = containment(second, first, 3);
+        assert!(exact >= 0.85);
+        assert!(query.containment_in(&entry) + SKETCH_MARGIN >= 0.85);
     }
 
     #[test]

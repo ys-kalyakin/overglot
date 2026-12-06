@@ -114,14 +114,17 @@ portal session. Changing the region resets the pipeline immediately.
 stream. Overglot hides the overlay, stops OCR and translation, and reports a
 capture error naming the output when known.
 
-There is no automatic reconnect loop. Start capture again from the settings
-window or `overglot capture`:
+Overglot then tries a bounded automatic reconnect with the saved portal token:
+up to three attempts, after 1, 3, and 5 seconds. Automatic reconnects never open
+a permission dialog. If the token is rejected, times out, targets the wrong
+monitor, or all attempts fail, Overglot clears the grant and asks for capture
+again from the settings window or `overglot capture`.
 
 - a reconnect creates a new portal session;
 - the stored token usually suppresses the dialog;
 - the portal may ask again after a revocation or identity change;
-- after a monitor change the token was already cleared, so the reconnect asks for
-  the new monitor.
+- after a monitor change the token was already cleared, so the next request asks
+  for the new monitor.
 
 ## Troubleshooting
 

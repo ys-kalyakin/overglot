@@ -12,6 +12,7 @@ bytemuck = "1"
 cosmic-text = "0.19"
 tiny-skia = "0.12"
 wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 smithay-client-toolkit = "0.21.1"
 thiserror = "2"
 tracing = "0.1"

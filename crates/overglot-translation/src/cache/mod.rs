@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use overglot_core::{EngineKind, Language, TranslationRequest};
+use overglot_core::{EngineKind, Language, TranslationRequest, text_matches_target_language};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -358,6 +358,12 @@ impl TranslationCache {
         self.lookup_at(key, epoch_ms())
     }
 
+    /// Exact-only lookup: no similarity scan. Used by tests that need to
+    /// distinguish a pruned entry from a fuzzy match to a survivor.
+    pub fn lookup_exact(&mut self, key: &CacheKey) -> Option<&str> {
+        self.lookup_exact_at(key, epoch_ms())
+    }
+
     /// Lookup with an explicit recency timestamp. The timestamp is persisted
     /// with the entry so eviction order survives a reload.
     pub fn lookup_at(&mut self, key: &CacheKey, last_used_ms: u64) -> Option<&str> {
@@ -381,7 +387,12 @@ impl TranslationCache {
         last_used_ms: u64,
     ) -> Option<(usize, String)> {
         for (index, key) in keys.iter().enumerate() {
-            if self.lookup_exact_at(key, last_used_ms).is_some() {
+            if self
+                .lookup_exact_at(key, last_used_ms)
+                .is_some_and(|translation| {
+                    text_matches_target_language(translation, &key.target_language)
+                })
+            {
                 return self
                     .hot
                     .peek(key)
@@ -389,7 +400,9 @@ impl TranslationCache {
             }
         }
         for (index, key) in keys.iter().enumerate() {
-            if let Some(translation) = self.fuzzy_lookup_at(key, last_used_ms) {
+            if let Some(translation) = self.fuzzy_lookup_at(key, last_used_ms)
+                && text_matches_target_language(translation, &key.target_language)
+            {
                 return Some((index, translation.to_owned()));
             }
         }

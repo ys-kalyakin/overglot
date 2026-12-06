@@ -2,6 +2,7 @@
 
 pub mod backends;
 pub mod bergamot_ui;
+pub mod doctor;
 pub mod history;
 pub mod kwin;
 pub mod logging;

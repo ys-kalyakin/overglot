@@ -151,6 +151,36 @@ fn deepl_key(
 }
 
 #[tokio::test]
+async fn a_wrong_script_response_falls_through_to_the_next_engine() {
+    let mut engine = TranslationEngine::new(
+        vec![
+            Arc::new(DelayedTranslator::with_kind(
+                "Heed the vermin, then?",
+                EngineKind::OpenAi,
+            )),
+            Arc::new(DelayedTranslator::with_kind(
+                "Прислушайся к крысам.",
+                EngineKind::Deepl,
+            )),
+        ],
+        8,
+    );
+    let req = request("Take care of those rats yet?");
+    let keys = [
+        openai_key(&req, Language::En),
+        deepl_key(&req, Language::En),
+    ];
+
+    assert_eq!(
+        engine.translate(&req, &keys).await.unwrap(),
+        TranslationOutcome::Translated {
+            text: "Прислушайся к крысам.".into(),
+            engine: EngineKind::Deepl,
+        }
+    );
+}
+
+#[tokio::test]
 async fn a_cache_hit_does_not_call_the_translator_again() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut translator = DelayedTranslator::instant("Привет");

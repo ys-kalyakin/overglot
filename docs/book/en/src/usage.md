@@ -79,6 +79,7 @@ The installed binary has one entry point; the first argument selects a command:
 | Command | What it does |
 |---|---|
 | `overglot` | Starts the pipeline, overlay, and tray. Opens Setup if needed. |
+| `overglot doctor` | Runs read-only environment and setup checks. |
 | `overglot settings` | Opens the settings window. Works without a running pipeline. |
 | `overglot capture` | Asks a running instance to start capture and prints the outcome. |
 | `overglot pick-region` | Opens the fullscreen region picker. |
@@ -95,6 +96,29 @@ kept in memory.
 The first instance owns capture and the overlay. A second process cannot start a
 second capture session; it can only send the supported commands to the first
 one.
+
+### Diagnosing the environment
+
+`overglot doctor` runs read-only checks and prints one line per check. It never
+opens a portal dialog, starts capture, downloads models, writes configuration,
+or contacts a translation provider.
+
+```text
+[ok]       session       KDE Plasma Wayland
+[failure]  gstreamer     missing plugin fdsink
+           fix           install the GStreamer base plugins
+doctor: 12 check(s), 11 ok, 0 warning(s), 1 failure(s)
+```
+
+Each check has a stable identifier: `session`, `portal`, `gstreamer`, `config`,
+`ocr-models`, `lexicon`, `fonts`, `translation`, `capture-grant`, `outputs`,
+`layer-shell`, and `overlay`. The status is `ok`, `warning`, or `failure`.
+Warnings mean Overglot can still run with a caveat; failures mean a required
+piece is missing.
+
+Exit codes are `0` when no required check fails (warnings are allowed), `1` when
+at least one required check fails, and `2` for an unsupported doctor option.
+Include the failing identifiers and their messages in a bug report.
 
 ### Launching a game with a profile
 

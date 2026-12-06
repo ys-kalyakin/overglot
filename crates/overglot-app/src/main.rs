@@ -23,8 +23,7 @@ use overglot_app::{
     settings_ui::{CommandSink, SettingsHandles, run_settings},
     tray::TrayStatus,
 };
-use overglot_capture::{crop::crop_region, mapping::calibrate, portal::PortalBackend};
-use overglot_core::{CaptureBackend, CaptureRequest, Frame, RedactionRegistry};
+use overglot_core::RedactionRegistry;
 use overglot_overlay::{
     output::query_outputs,
     picker::{PickerOutcome, PickerSession},
@@ -39,6 +38,14 @@ fn main() {
     match arguments.first().map(String::as_str) {
         Some("--help" | "-h") => print_help(),
         Some("--version" | "-V") => println!("overglot {}", overglot_core::VERSION),
+        Some("doctor") => match overglot_app::doctor::run(&arguments[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("overglot: {error}");
+                eprintln!("usage: overglot doctor");
+                std::process::exit(2);
+            }
+        },
         Some("settings") => {
             let (client, config_path) = match settings_options(&arguments[1..]) {
                 Ok(options) => options,
@@ -54,12 +61,6 @@ fn main() {
         }
         Some("capture") => {
             if let Err(error) = capture_command() {
-                eprintln!("overglot: {error}");
-                std::process::exit(1);
-            }
-        }
-        Some("capture-once") => {
-            if let Err(error) = capture_once_command() {
                 eprintln!("overglot: {error}");
                 std::process::exit(1);
             }
@@ -121,9 +122,9 @@ fn print_help() {
         "overglot {}\n\n\
          Usage:\n  \
          overglot              run the subtitle pipeline and tray\n  \
+         overglot doctor       check the environment, setup, and backends without side effects\n  \
          overglot settings     open the settings window\n  \
          overglot capture      ask the running instance to start capture\n  \
-         overglot capture-once grant capture, save a 10 s sample, and store the token\n  \
          overglot pick-region  choose the subtitle area directly on the game screen\n  \
          overglot history      show or close the translation-history reader\n  \
          overglot profiles     list game profiles and mark the active one\n  \
@@ -541,94 +542,6 @@ fn spawn_status_poller(
         });
 }
 
-fn capture_once_command() -> Result<(), Box<dyn Error>> {
-    use std::time::{Duration, Instant};
-
-    let mut controller = load_controller();
-    let _redactions = init_logging(&controller);
-    let config = controller.config();
-    let mut request = CaptureRequest::new(config.capture.fps, config.region.clone())?;
-    if let Some(token) = &config.capture.restore_token {
-        request = request.with_restore_token(token.expose());
-    }
-
-    println!(
-        "KDE dialog: choose \"Share this screen\" / \"Поделиться этим экраном\" \
-         and pick the LEFT monitor with GTA (DP-1). Do not choose \"Share region\" \
-         and do not drag a rectangle."
-    );
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
-    let mut backend = PortalBackend::new();
-    let mut source = backend.start(request)?;
-    let info = source.info().clone();
-    println!(
-        "stream {}x{} mapping={:?} token={}",
-        info.stream_width(),
-        info.stream_height(),
-        info.mapping(),
-        if info.restore_token().is_some() {
-            "returned"
-        } else {
-            "none"
-        }
-    );
-
-    match query_outputs() {
-        Ok(outputs) => match calibrate(&info, &outputs, None, None) {
-            Ok(mapping) => {
-                let output = mapping.output();
-                println!(
-                    "calibrated output={} logical={}x{} scale={:.4}",
-                    output.name(),
-                    output.logical_width(),
-                    output.logical_height(),
-                    output.scale_factor()
-                );
-            }
-            Err(error) => println!("calibration error: {error}"),
-        },
-        Err(error) => println!("output query error: {error}"),
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut frames = 0u64;
-    let mut last: Option<Frame> = None;
-    while Instant::now() < deadline && !source.is_ended() {
-        if let Some(frame) = source.latest() {
-            frames += 1;
-            last = Some(frame);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    if let Some(frame) = &last {
-        write_ppm("/tmp/overglot-capture-full.ppm", frame)?;
-        let cropped = crop_region(frame, config.region.clone())?;
-        write_ppm("/tmp/overglot-capture-crop.ppm", &cropped)?;
-        println!(
-            "frames={frames} full={}x{} crop={}x{} samples=/tmp/overglot-capture-full.ppm,/tmp/overglot-capture-crop.ppm",
-            frame.width(),
-            frame.height(),
-            cropped.width(),
-            cropped.height()
-        );
-    } else {
-        return Err(format!("no frames arrived (reason: {:?})", source.ended_reason()).into());
-    }
-
-    if let Some(token) = info.restore_token() {
-        let token = token.clone();
-        if let Err(error) = controller.set_restore_token(Some(token)) {
-            eprintln!("overglot: could not store the capture token: {error}");
-        } else {
-            println!("restore token stored in the config");
-        }
-    }
-    drop(source);
-    backend.stop();
-    Ok(())
-}
-
 fn pick_region_command() -> Result<(), Box<dyn Error>> {
     use std::io::ErrorKind;
 
@@ -674,15 +587,6 @@ fn pick_region_command() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
-}
-
-fn write_ppm(path: &str, frame: &Frame) -> std::io::Result<()> {
-    let mut bytes = format!("P6\n{} {}\n255\n", frame.width(), frame.height()).into_bytes();
-    let (pixels, _) = frame.rgba().as_chunks::<4>();
-    for pixel in pixels {
-        bytes.extend_from_slice(&pixel[..3]);
-    }
-    std::fs::write(path, bytes)
 }
 
 #[cfg(test)]

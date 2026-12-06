@@ -50,6 +50,56 @@ fn cache_hits_and_misses() {
 }
 
 #[test]
+fn near_duplicate_long_sources_hit_the_fuzzy_cache() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = TranslationCache::new(16).with_fuzzy_lookup(FuzzyLookupConfig::default());
+    let first = "Alyth Thank you... but before you go. please take these coins -- in payment for all you've done sofar. And as promised, here's the key to the sewer gate. Be careful down there - there's bound to be worse things than sewer rats in those tunnels.";
+    let second = "Alyth Thank you... but before you go, please take these coins -- in payment for all you've done so far. And as promised, here's the key to the sewer gate. Be careful down there - there's bound to be worse things than sewer rats in those tunnels.";
+    let first_key = cache_key(
+        &request(first, vec![], "", "ru"),
+        Language::En,
+        EngineKind::OpenAi,
+        "gigachat",
+        "GigaChat-3-Lightning",
+        &prompt,
+    );
+    let second_key = cache_key(
+        &request(second, vec![], "", "ru"),
+        Language::En,
+        EngineKind::OpenAi,
+        "gigachat",
+        "GigaChat-3-Lightning",
+        &prompt,
+    );
+    assert_eq!(
+        first_key.context_fingerprint(),
+        second_key.context_fingerprint()
+    );
+    assert_eq!(first_key.prompt_identity, second_key.prompt_identity);
+    cache.store(first_key, "перевод".into());
+    assert!(
+        cache.lookup_chain(&[second_key]).is_some(),
+        "a near-duplicate line must reuse the cached translation"
+    );
+}
+
+#[test]
+fn cache_skips_a_translation_in_the_wrong_script() {
+    let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
+    let mut cache = TranslationCache::new(16);
+    let req = request("Take care of those rats yet?", vec![], "", "ru");
+    let cache_key_value = key(&req, &prompt);
+    cache.store(cache_key_value.clone(), "Heed the vermin, then?".into());
+    assert!(cache.lookup_chain(&[cache_key_value.clone()]).is_none());
+
+    cache.store(cache_key_value.clone(), "Прислушайся к крысам.".into());
+    assert_eq!(
+        cache.lookup_chain(&[cache_key_value]),
+        Some((0, "Прислушайся к крысам.".to_owned()))
+    );
+}
+
+#[test]
 fn cache_handles_a_two_line_source_key() {
     let prompt = PromptBuilder::new(3, 20, TranslationStyle::Neutral);
     let mut cache = TranslationCache::new(16);

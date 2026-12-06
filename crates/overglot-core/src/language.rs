@@ -26,6 +26,40 @@ impl fmt::Display for Language {
     }
 }
 
+/// Whether `text` is written in a script compatible with `target`.
+///
+/// This is a coarse guard against a provider answering or paraphrasing in the
+/// source language. Targets whose script cannot be identified cheaply accept
+/// any text.
+pub fn text_matches_target_language(text: &str, target: &str) -> bool {
+    let any = |predicate: fn(char) -> bool| text.chars().any(predicate);
+    match target {
+        "ru" => {
+            any(|character| matches!(character, '\u{0400}'..='\u{04FF}' | '\u{0500}'..='\u{052F}'))
+        }
+        "ja" => any(|character| {
+            matches!(
+                character,
+                '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+            )
+        }),
+        "zh" => any(|character| {
+            matches!(
+                character,
+                '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+            )
+        }),
+        "ko" => any(|character| {
+            matches!(
+                character,
+                '\u{1100}'..='\u{11FF}' | '\u{AC00}'..='\u{D7AF}'
+            )
+        }),
+        "en" => any(|character| character.is_ascii_alphabetic()),
+        _ => true,
+    }
+}
+
 /// The configured source-language mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,5 +100,27 @@ impl FromStr for SourceLanguage {
             "en" => Ok(Self::En),
             other => Err(SourceLanguageError(other.to_owned())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::text_matches_target_language;
+
+    #[test]
+    fn target_script_guard_rejects_a_source_language_answer() {
+        assert!(!text_matches_target_language(
+            "Heed the vermin, then?",
+            "ru"
+        ));
+        assert!(text_matches_target_language("Прислушайся к крысам.", "ru"));
+        assert!(text_matches_target_language("Heed the vermin.", "en"));
+        assert!(text_matches_target_language("こんにちは", "ja"));
+        assert!(!text_matches_target_language("こんにちは", "zh"));
+        assert!(text_matches_target_language("안녕하세요", "ko"));
+        assert!(
+            text_matches_target_language("Привет", "de"),
+            "unknown targets accept any script"
+        );
     }
 }

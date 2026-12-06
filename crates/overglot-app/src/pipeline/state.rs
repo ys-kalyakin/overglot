@@ -1,10 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use overglot_core::{
-    AdvanceMode, ContextLine, EngineKind, Frame, HistoryEntry, InPlaceBlock, InPlaceContent,
-    InPlaceGrouping, Language, OcrBlock, OcrError, OcrOutcome, OverlayMode, PanelContent,
-    PanelEntry, PixelRect, PlaceholderMode, Region, Stage, StatusEvent, TranslationContext,
-    TranslationError, TranslationRequest, TranslationStyle,
+    AdvanceMode, ContextLine, EngineKind, Frame, FrameError, HistoryEntry, InPlaceBlock,
+    InPlaceContent, InPlaceGrouping, Language, OcrBlock, OcrError, OcrOutcome, OverlayMode,
+    PanelContent, PanelEntry, PixelRect, PlaceholderMode, Region, Stage, StatusEvent,
+    TranslationContext, TranslationError, TranslationRequest, TranslationStyle,
 };
 use overglot_translation::cache::{CacheKey, TranslationCache, cache_key, plain_cache_key};
 use overglot_translation::hygiene::{decode_html_entities, visible_partial_translation};
@@ -36,6 +36,17 @@ pub struct TranslationTag {
 const IN_PLACE_HIDE_GRACE_MS: u64 = 500;
 /// A translation that never reports back must not hold a slot forever.
 const TRANSLATION_WATCHDOG_MS: u64 = 6_000;
+
+/// Padding around changed rows in the adaptive OCR region.
+const OCR_ROI_PADDING_PX: u32 = 24;
+/// Short crops grow to this height so ascenders and descenders survive.
+const OCR_ROI_MIN_HEIGHT_PX: u32 = 48;
+/// Above this share of the frame height the full frame is scanned instead.
+const OCR_ROI_MAX_FRACTION: f32 = 0.60;
+/// A cropped pass repeats on the full frame when a block touches an edge.
+const OCR_CROP_EDGE_MARGIN_PX: u32 = 2;
+/// While dialogue is active, force a full-frame pass at this interval.
+const OCR_FULL_SCAN_INTERVAL_MS: u64 = 1_000;
 
 /// The previous phrase slides into its history slot over this fixed time.
 const IN_PLACE_TRANSITION_MS: u64 = 240;
@@ -174,6 +185,109 @@ fn focus_band_from_blocks(blocks: &[OcrBlock], frame_height: u32) -> Option<(u32
     (bottom > top).then_some((top, bottom))
 }
 
+/// Builds the vertical OCR region from the last recognized band and the rows
+/// that changed, padded and expanded to a usable height. `None` means the
+/// full frame is the safer input.
+fn ocr_roi(
+    frame: &Frame,
+    focus_band: Option<(u32, u32)>,
+    changed_rows: &[(u32, u32)],
+) -> Option<PixelRect> {
+    if focus_band.is_none() && changed_rows.is_empty() {
+        return None;
+    }
+    let height = frame.height();
+    let mut top = u32::MAX;
+    let mut bottom = 0;
+    let mut include = |start: u32, end: u32| {
+        top = top.min(start.min(height));
+        bottom = bottom.max(end.min(height));
+    };
+    if let Some((band_top, band_bottom)) = focus_band {
+        include(band_top, band_bottom);
+    }
+    for &(start, end) in changed_rows {
+        include(
+            start.saturating_sub(OCR_ROI_PADDING_PX),
+            end.saturating_add(OCR_ROI_PADDING_PX),
+        );
+    }
+    if top == u32::MAX || bottom <= top {
+        return None;
+    }
+    if bottom - top < OCR_ROI_MIN_HEIGHT_PX {
+        let missing = OCR_ROI_MIN_HEIGHT_PX - (bottom - top);
+        top = top.saturating_sub(missing / 2);
+        bottom = bottom.saturating_add(missing - missing / 2).min(height);
+        // A region clamped at one edge grows back through the other.
+        let missing = OCR_ROI_MIN_HEIGHT_PX.saturating_sub(bottom - top);
+        if top == 0 {
+            bottom = bottom.saturating_add(missing).min(height);
+        } else {
+            top = top.saturating_sub(missing);
+        }
+    }
+    if (bottom - top) as f32 > height as f32 * OCR_ROI_MAX_FRACTION {
+        return None;
+    }
+    PixelRect::new(0, top, frame.width(), bottom - top).ok()
+}
+
+/// Copies the selected rows into a frame with the same identity. The OCR
+/// region is always full width, so only vertical offsets are relevant.
+fn crop_frame(frame: &Frame, roi: PixelRect) -> Result<Frame, FrameError> {
+    let row_bytes = frame.width() as usize * 4;
+    let start = (roi.y() as usize).saturating_mul(row_bytes);
+    let end = start
+        .saturating_add((roi.height() as usize).saturating_mul(row_bytes))
+        .min(frame.rgba().len());
+    let rgba = frame.rgba().get(start..end).unwrap_or_default();
+    Frame::new(
+        frame.generation(),
+        frame.seq(),
+        frame.width(),
+        roi.height(),
+        rgba.to_vec(),
+    )
+}
+
+/// Translates crop-local block rectangles back to captured-frame coordinates.
+fn offset_ocr_outcome(outcome: OcrOutcome, roi: PixelRect) -> OcrOutcome {
+    match outcome {
+        OcrOutcome::Text {
+            text,
+            confidence,
+            language,
+            blocks,
+        } => OcrOutcome::Text {
+            text,
+            confidence,
+            language,
+            blocks: blocks
+                .into_iter()
+                .filter_map(|block| {
+                    let rect = block.rect();
+                    let rect = PixelRect::new(
+                        rect.x().saturating_add(roi.x()),
+                        rect.y().saturating_add(roi.y()),
+                        rect.width(),
+                        rect.height(),
+                    )
+                    .ok()?;
+                    OcrBlock::new(block.text(), block.confidence(), rect).ok()
+                })
+                .collect(),
+        },
+        OcrOutcome::NoText => OcrOutcome::NoText,
+    }
+}
+
+/// A block this close to the crop edge may have been clipped by the crop.
+fn touches_crop_edge(rect: PixelRect, roi: PixelRect) -> bool {
+    rect.y() <= OCR_CROP_EDGE_MARGIN_PX
+        || rect.bottom().saturating_add(OCR_CROP_EDGE_MARGIN_PX) >= roi.height()
+}
+
 fn in_place_texts_match(a: &InPlaceContent, b: &InPlaceContent) -> bool {
     a.blocks().len() == b.blocks().len()
         && a.blocks()
@@ -237,6 +351,57 @@ fn menu_rows(items: &[InPlaceState]) -> Vec<Vec<&InPlaceState>> {
 /// must be translated once, otherwise the two passes produce near-duplicates
 /// that cannot be matched reliably after translation. Background grouping
 /// additionally requires the gap to look like the plate behind both lines.
+/// Leading controller-button and menu glyphs that OCR often reads as text.
+const UI_GLYPHS: &[char] = &[
+    '×', '✕', '✖', '✗', '□', '☐', '☑', '△', '▲', '▽', '▼', '○', '●', '◯', '▪', '▫', '·', '•', '▶',
+    '◀', '▸', '◂',
+];
+
+/// Removes a leading UI glyph from each line. A lone ASCII `X` is removed only
+/// when the rest of the line starts with a capital letter, so dialogue like
+/// "X marks the spot" survives.
+fn clean_ocr_text(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let line = line.trim();
+            let Some(first) = line.chars().next() else {
+                return String::new();
+            };
+            if UI_GLYPHS.contains(&first) {
+                return line[first.len_utf8()..].trim_start().to_owned();
+            }
+            if matches!(first, 'X' | 'x') {
+                let rest = line[first.len_utf8()..].trim_start();
+                if rest.chars().next().is_some_and(char::is_uppercase) {
+                    return rest.to_owned();
+                }
+            }
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn clean_ocr_block(block: OcrBlock) -> OcrBlock {
+    let text = clean_ocr_text(block.text());
+    if text == block.text() {
+        return block;
+    }
+    OcrBlock::new(text, block.confidence(), block.rect()).unwrap_or(block)
+}
+
+/// A line that starts with a capital after a finished sentence begins a new
+/// speaker turn or sentence, not a wrapped continuation.
+fn lines_belong_together(upper: &str, lower: &str) -> bool {
+    if !ends_sentence(upper.trim_end()) {
+        return true;
+    }
+    !lower
+        .chars()
+        .find(|character| character.is_alphabetic())
+        .is_some_and(char::is_uppercase)
+}
+
 fn merge_stacked_ocr_blocks(
     blocks: Vec<OcrBlock>,
     grouping: InPlaceGrouping,
@@ -245,6 +410,7 @@ fn merge_stacked_ocr_blocks(
     let mut merged: Vec<OcrBlock> = Vec::new();
     let mut splits = 0;
     for block in blocks {
+        let block = clean_ocr_block(block);
         let stacked = merged
             .iter()
             .rposition(|previous| rects_stack(previous.rect(), block.rect()));
@@ -254,11 +420,16 @@ fn merge_stacked_ocr_blocks(
         };
         if grouping == InPlaceGrouping::Background
             && let Some(frame) = frame
-            && classify_plate(frame, merged[index].rect(), block.rect()) == PlateMatch::Different
         {
-            splits += 1;
-            merged.push(block);
-            continue;
+            if classify_plate(frame, merged[index].rect(), block.rect()) == PlateMatch::Different {
+                splits += 1;
+                merged.push(block);
+                continue;
+            }
+            if !lines_belong_together(merged[index].text(), block.text()) {
+                merged.push(block);
+                continue;
+            }
         }
         let previous = merged[index].rect();
         let text = format!("{}\n{}", merged[index].text(), block.text());
@@ -402,6 +573,33 @@ fn classify_plate(frame: &Frame, a: PixelRect, b: PixelRect) -> PlateMatch {
 
 /// Same cards in the same places, within OCR jitter. A real merge or move
 /// changes at least one dimension beyond this tolerance.
+/// Source boxes from adjacent lines can overlap by a few pixels, and a split
+/// at a sentence boundary can leave two translated cards on top of each other.
+/// Merge cards whose vertical overlap is a meaningful share of the smaller
+/// card, so the overlay never paints two regions over one another.
+fn merge_overlapping_in_place_blocks(blocks: Vec<InPlaceBlock>) -> Vec<InPlaceBlock> {
+    let mut merged: Vec<InPlaceBlock> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let mut block = block;
+        while let Some(index) = merged
+            .iter()
+            .position(|existing| in_place_blocks_overlap(existing.rect(), block.rect()))
+        {
+            let existing = merged.remove(index);
+            let text = format!("{}\n{}", existing.text(), block.text());
+            let rect = union_rect(existing.rect(), block.rect());
+            block = InPlaceBlock::new(text, rect).expect("merged in-place text is non-empty");
+        }
+        merged.push(block);
+    }
+    merged.sort_by_key(|block| (block.rect().y(), block.rect().x()));
+    merged
+}
+
+fn in_place_blocks_overlap(a: PixelRect, b: PixelRect) -> bool {
+    rects_overlap(a, b)
+}
+
 fn in_place_content_settled(a: &InPlaceContent, b: &InPlaceContent) -> bool {
     a.blocks().len() == b.blocks().len()
         && a.blocks().iter().zip(b.blocks()).all(|(a, b)| {
@@ -599,6 +797,14 @@ pub struct Diagnostics {
     pub ocr_skipped_stable: u64,
     pub ocr_skipped_no_text: u64,
     pub ocr_deferred_busy: u64,
+    /// OCR passes that used a text-local crop.
+    pub ocr_cropped_runs: u64,
+    /// OCR passes that used the full captured frame.
+    pub ocr_full_runs: u64,
+    /// Cropped passes repeated on the full frame at a block/crop edge.
+    pub ocr_crop_edge_retries: u64,
+    /// Height of the region applied to the most recent OCR pass.
+    pub ocr_last_roi_height: u32,
     pub ocr_mode: OcrSchedulingMode,
     /// The last 64 intervals between OCR dispatches, for the periodic log.
     pub ocr_intervals_ms: VecDeque<u64>,
@@ -889,15 +1095,21 @@ pub struct Pipeline {
     /// Horizontal band compared by the change gate, derived from the last
     /// recognized blocks. `None` compares the whole region.
     focus_band: Option<(u32, u32)>,
+    /// Merged changed rows from the most recent gate observation.
+    changed_rows: Vec<(u32, u32)>,
     /// A NoText result keeps the last band for one immediate retry: a new line
     /// in the same place must not wait for the no-text backoff.
     no_text_retry: bool,
     /// No-text results suppress OCR dispatch until this deadline.
     no_text_backoff_until_ms: u64,
     last_ocr_dispatch_ms: Option<u64>,
-    /// The frame that produced the in-flight OCR result, kept for the
-    /// background plate test.
+    /// The full frame that produced the in-flight OCR result, kept for the
+    /// background plate test and the boundary retry.
     ocr_frame: Option<(u64, Frame)>,
+    /// The crop applied to the in-flight OCR pass; `None` for a full pass.
+    ocr_roi: Option<PixelRect>,
+    /// When the last full-frame OCR pass was dispatched.
+    last_full_scan_ms: Option<u64>,
     next_seq: u64,
     lines: VecDeque<Line>,
     visible: VecDeque<u64>,
@@ -959,10 +1171,13 @@ impl Pipeline {
             dispatch_due: false,
             first_frame_after_reset: true,
             focus_band: None,
+            changed_rows: Vec::new(),
             no_text_retry: false,
             no_text_backoff_until_ms: 0,
             last_ocr_dispatch_ms: None,
             ocr_frame: None,
+            ocr_roi: None,
+            last_full_scan_ms: None,
             next_seq: 0,
             lines: VecDeque::new(),
             visible: VecDeque::new(),
@@ -1107,9 +1322,12 @@ impl Pipeline {
         self.dispatch_due = false;
         self.first_frame_after_reset = true;
         self.focus_band = None;
+        self.changed_rows.clear();
         self.no_text_retry = false;
         self.no_text_backoff_until_ms = 0;
         self.last_ocr_dispatch_ms = None;
+        self.ocr_roi = None;
+        self.last_full_scan_ms = None;
     }
 
     pub fn handle(&mut self, event: PipelineEvent) -> Vec<PipelineAction> {
@@ -1199,6 +1417,7 @@ impl Pipeline {
         let lock_age_before = self.idle.lock_age_ms(now_ms);
         let interval_before = self.idle.ocr_probe_interval_ms();
         let observation = self.gate.observe_in_band(&frame, self.focus_band);
+        self.changed_rows = observation.changed_rows.clone();
         let decision = self.idle.observe_frame(now_ms, observation.score);
         let lock_released = was_locked && !self.idle.is_locked();
         if lock_released {
@@ -1289,7 +1508,6 @@ impl Pipeline {
             return;
         }
 
-        self.first_frame_after_reset = false;
         self.try_dispatch_ocr(now_ms, frame, actions);
     }
 
@@ -1333,15 +1551,63 @@ impl Pipeline {
         };
     }
 
-    fn dispatch_ocr(&mut self, _now_ms: u64, frame: Frame, actions: &mut Vec<PipelineAction>) {
+    fn dispatch_ocr(&mut self, now_ms: u64, frame: Frame, actions: &mut Vec<PipelineAction>) {
+        let full_scan_due = self
+            .last_full_scan_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= OCR_FULL_SCAN_INTERVAL_MS);
+        let force_full = self.first_frame_after_reset || self.focus_band.is_none() || full_scan_due;
+        self.first_frame_after_reset = false;
+        let roi = (!force_full)
+            .then(|| ocr_roi(&frame, self.focus_band, &self.changed_rows))
+            .flatten();
+        match roi {
+            Some(roi) => self.dispatch_cropped_ocr(now_ms, frame, roi, actions),
+            None => self.dispatch_full_ocr(now_ms, frame, actions),
+        }
+    }
+
+    fn dispatch_full_ocr(&mut self, now_ms: u64, frame: Frame, actions: &mut Vec<PipelineAction>) {
         self.ocr_generation += 1;
         self.ocr_in_flight = true;
         self.ocr_frame = Some((self.ocr_generation, frame.clone()));
+        self.ocr_roi = None;
+        self.last_full_scan_ms = Some(now_ms);
         self.diagnostics.ocr_runs += 1;
         self.diagnostics.ocr_dispatched += 1;
+        self.diagnostics.ocr_full_runs += 1;
+        self.diagnostics.ocr_last_roi_height = frame.height();
         self.diagnostics.ocr_mode = OcrSchedulingMode::Active;
         actions.push(PipelineAction::RunOcr {
             frame,
+            generation: self.ocr_generation,
+        });
+    }
+
+    fn dispatch_cropped_ocr(
+        &mut self,
+        now_ms: u64,
+        frame: Frame,
+        roi: PixelRect,
+        actions: &mut Vec<PipelineAction>,
+    ) {
+        let cropped = match crop_frame(&frame, roi) {
+            Ok(cropped) => cropped,
+            Err(_) => {
+                self.dispatch_full_ocr(now_ms, frame, actions);
+                return;
+            }
+        };
+        self.ocr_generation += 1;
+        self.ocr_in_flight = true;
+        self.ocr_frame = Some((self.ocr_generation, frame));
+        self.ocr_roi = Some(roi);
+        self.diagnostics.ocr_runs += 1;
+        self.diagnostics.ocr_dispatched += 1;
+        self.diagnostics.ocr_cropped_runs += 1;
+        self.diagnostics.ocr_last_roi_height = roi.height();
+        self.diagnostics.ocr_mode = OcrSchedulingMode::Active;
+        actions.push(PipelineAction::RunOcr {
+            frame: cropped,
             generation: self.ocr_generation,
         });
     }
@@ -1368,6 +1634,7 @@ impl Pipeline {
             return;
         }
         self.ocr_in_flight = false;
+        let applied_roi = self.ocr_roi.take();
         let frame = self
             .ocr_frame
             .take()
@@ -1375,6 +1642,24 @@ impl Pipeline {
             .map(|(_, frame)| frame);
         self.diagnostics.last_ocr_ms = Some(duration_ms);
         self.diagnostics.ocr_total_ms = self.diagnostics.ocr_total_ms.saturating_add(duration_ms);
+        let clipped = match (&outcome, applied_roi) {
+            (Ok(OcrOutcome::Text { blocks, .. }), Some(roi)) => blocks
+                .iter()
+                .any(|block| touches_crop_edge(block.rect(), roi)),
+            _ => false,
+        };
+        if clipped && let Some(full_frame) = frame.as_ref() {
+            self.diagnostics.ocr_crop_edge_retries += 1;
+            self.dispatch_full_ocr(now_ms, full_frame.clone(), actions);
+            return;
+        }
+        let outcome = match applied_roi {
+            Some(roi) => match outcome {
+                Ok(outcome) => Ok(offset_ocr_outcome(outcome, roi)),
+                Err(error) => Err(error),
+            },
+            None => outcome,
+        };
         self.focus_band = match (&outcome, frame.as_ref()) {
             (Ok(OcrOutcome::Text { blocks, .. }), Some(frame)) if !blocks.is_empty() => {
                 focus_band_from_blocks(blocks, frame.height())
@@ -1453,6 +1738,7 @@ impl Pipeline {
         language: Language,
         actions: &mut Vec<PipelineAction>,
     ) {
+        let text = clean_ocr_text(&text);
         let text = text.trim().to_owned();
         if text.is_empty() {
             self.handle_no_text(now_ms, actions);
@@ -2031,7 +2317,8 @@ impl Pipeline {
                 let text = state.translation.as_ref()?;
                 InPlaceBlock::new(text.clone(), state.rect).ok()
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let blocks = merge_overlapping_in_place_blocks(blocks);
         let content = if blocks.is_empty() {
             None
         } else {
@@ -3440,6 +3727,220 @@ mod tests {
         assert_eq!(focus_band_from_blocks(&[block], 200), Some((156, 200)));
     }
 
+    fn roi_frame(width: u32, height: u32) -> Frame {
+        Frame::new(1, 1, width, height, vec![0; (width * height * 4) as usize]).unwrap()
+    }
+
+    #[test]
+    fn ocr_roi_grows_upward_from_changed_rows() {
+        let frame = roi_frame(100, 300);
+        let roi = ocr_roi(&frame, Some((100, 140)), &[(60, 80)]).unwrap();
+        assert_eq!(roi, PixelRect::new(0, 36, 100, 104).unwrap());
+    }
+
+    #[test]
+    fn ocr_roi_grows_downward_from_changed_rows() {
+        let frame = roi_frame(100, 300);
+        let roi = ocr_roi(&frame, Some((100, 140)), &[(160, 180)]).unwrap();
+        assert_eq!(roi, PixelRect::new(0, 100, 100, 104).unwrap());
+    }
+
+    #[test]
+    fn ocr_roi_covers_both_bands_when_text_moves() {
+        let frame = roi_frame(100, 300);
+        let roi = ocr_roi(&frame, Some((100, 140)), &[(200, 220)]).unwrap();
+        assert_eq!(roi, PixelRect::new(0, 100, 100, 144).unwrap());
+    }
+
+    #[test]
+    fn ocr_roi_expands_short_regions_to_the_minimum_height() {
+        let frame = roi_frame(100, 300);
+        let roi = ocr_roi(&frame, Some((100, 110)), &[]).unwrap();
+        assert_eq!(roi, PixelRect::new(0, 81, 100, 48).unwrap());
+    }
+
+    #[test]
+    fn ocr_roi_clamps_to_the_frame_edge() {
+        let frame = roi_frame(100, 300);
+        let top = ocr_roi(&frame, None, &[(10, 20)]).unwrap();
+        assert_eq!(top, PixelRect::new(0, 0, 100, 48).unwrap());
+        let bottom = ocr_roi(&frame, None, &[(290, 300)]).unwrap();
+        assert_eq!(bottom, PixelRect::new(0, 252, 100, 48).unwrap());
+    }
+
+    #[test]
+    fn ocr_roi_rejects_regions_over_the_height_cap() {
+        let frame = roi_frame(100, 100);
+        assert_eq!(ocr_roi(&frame, None, &[(0, 40)]), None);
+        assert_eq!(ocr_roi(&frame, Some((10, 30)), &[(60, 80)]), None);
+    }
+
+    #[test]
+    fn ocr_roi_requires_evidence() {
+        let frame = roi_frame(100, 300);
+        assert_eq!(ocr_roi(&frame, None, &[]), None);
+    }
+
+    fn pipeline_with_band() -> Pipeline {
+        let mut pipeline = started();
+        pipeline.first_frame_after_reset = false;
+        pipeline.last_full_scan_ms = Some(0);
+        pipeline.focus_band = Some((100, 140));
+        pipeline.changed_rows.clear();
+        pipeline
+    }
+
+    fn run_ocr_frame(actions: &[PipelineAction]) -> &Frame {
+        actions
+            .iter()
+            .rev()
+            .find_map(|action| match action {
+                PipelineAction::RunOcr { frame, .. } => Some(frame),
+                _ => None,
+            })
+            .expect("an OCR dispatch")
+    }
+
+    fn text_outcome(blocks: Vec<OcrBlock>) -> OcrOutcome {
+        OcrOutcome::Text {
+            text: "Hello there".to_owned(),
+            confidence: 0.9,
+            language: Language::En,
+            blocks,
+        }
+    }
+
+    #[test]
+    fn first_ocr_pass_uses_the_full_frame() {
+        let mut pipeline = started();
+        let mut actions = Vec::new();
+        pipeline.dispatch_ocr(0, roi_frame(100, 300), &mut actions);
+
+        assert_eq!(run_ocr_frame(&actions).height(), 300);
+        assert_eq!(pipeline.diagnostics.ocr_full_runs, 1);
+        assert_eq!(pipeline.diagnostics.ocr_cropped_runs, 0);
+        assert_eq!(pipeline.diagnostics.ocr_last_roi_height, 300);
+    }
+
+    #[test]
+    fn no_band_forces_a_full_frame_pass() {
+        let mut pipeline = started();
+        pipeline.first_frame_after_reset = false;
+        pipeline.last_full_scan_ms = Some(0);
+        pipeline.changed_rows = vec![(100, 140)];
+        let mut actions = Vec::new();
+        pipeline.dispatch_ocr(500, roi_frame(100, 300), &mut actions);
+
+        assert_eq!(run_ocr_frame(&actions).height(), 300);
+        assert_eq!(pipeline.diagnostics.ocr_full_runs, 1);
+    }
+
+    #[test]
+    fn a_full_frame_pass_is_forced_every_second() {
+        let mut pipeline = pipeline_with_band();
+        let mut actions = Vec::new();
+        pipeline.dispatch_ocr(999, roi_frame(100, 300), &mut actions);
+        assert_eq!(run_ocr_frame(&actions).height(), 48);
+        assert_eq!(pipeline.diagnostics.ocr_cropped_runs, 1);
+        assert_eq!(pipeline.diagnostics.ocr_last_roi_height, 48);
+
+        pipeline.ocr_in_flight = false;
+        actions.clear();
+        pipeline.dispatch_ocr(1_000, roi_frame(100, 300), &mut actions);
+        assert_eq!(run_ocr_frame(&actions).height(), 300);
+        assert_eq!(pipeline.diagnostics.ocr_full_runs, 1);
+        assert_eq!(pipeline.diagnostics.ocr_last_roi_height, 300);
+    }
+
+    #[test]
+    fn a_block_at_the_crop_edge_retries_once_on_the_full_frame() {
+        let mut pipeline = pipeline_with_band();
+        pipeline.last_full_scan_ms = Some(500);
+        let mut actions = Vec::new();
+        pipeline.dispatch_ocr(600, roi_frame(100, 300), &mut actions);
+        assert_eq!(pipeline.diagnostics.ocr_cropped_runs, 1);
+        let generation = pipeline.ocr_generation;
+        let clipped =
+            OcrBlock::new("Hello there", 0.9, PixelRect::new(0, 46, 80, 2).unwrap()).unwrap();
+        pipeline.on_ocr_result(
+            600,
+            generation,
+            Ok(text_outcome(vec![clipped])),
+            10,
+            &mut actions,
+        );
+
+        assert_eq!(pipeline.diagnostics.ocr_crop_edge_retries, 1);
+        assert_eq!(pipeline.diagnostics.ocr_full_runs, 1);
+        assert_eq!(run_ocr_frame(&actions).height(), 300);
+
+        // The repeated full pass accepts a block touching the frame edge.
+        let generation = pipeline.ocr_generation;
+        let edge =
+            OcrBlock::new("Hello there", 0.9, PixelRect::new(0, 290, 80, 10).unwrap()).unwrap();
+        pipeline.on_ocr_result(
+            600,
+            generation,
+            Ok(text_outcome(vec![edge])),
+            10,
+            &mut actions,
+        );
+        assert_eq!(pipeline.diagnostics.ocr_crop_edge_retries, 1);
+        assert_eq!(pipeline.focus_band, Some((266, 300)));
+    }
+
+    #[test]
+    fn a_cropped_pass_keeps_blocks_in_full_frame_coordinates() {
+        let mut config = config();
+        config.overlay_mode = OverlayMode::InPlace;
+        let mut pipeline = Pipeline::new(config);
+        let _ = pipeline.start();
+        pipeline.first_frame_after_reset = false;
+        pipeline.last_full_scan_ms = Some(500);
+        pipeline.focus_band = Some((100, 140));
+        pipeline.changed_rows.clear();
+        let mut actions = Vec::new();
+        pipeline.dispatch_ocr(600, roi_frame(100, 300), &mut actions);
+        let generation = pipeline.ocr_generation;
+        let local =
+            OcrBlock::new("Hello there", 0.9, PixelRect::new(0, 20, 80, 20).unwrap()).unwrap();
+        pipeline.on_ocr_result(
+            600,
+            generation,
+            Ok(text_outcome(vec![local])),
+            10,
+            &mut actions,
+        );
+
+        let full = PixelRect::new(0, 116, 80, 20).unwrap();
+        assert_eq!(pipeline.in_place[0].rect, full);
+        let full_block = OcrBlock::new("Hello there", 0.9, full).unwrap();
+        assert_eq!(
+            pipeline.focus_band,
+            focus_band_from_blocks(&[full_block], 300)
+        );
+    }
+
+    #[test]
+    fn crop_frame_copies_only_the_selected_rows() {
+        let mut bytes = vec![0; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let index = ((y * 4 + x) * 4) as usize;
+                bytes[index..index + 4].copy_from_slice(&[y as u8, x as u8, 9, 255]);
+            }
+        }
+        let frame = Frame::new(7, 9, 4, 4, bytes).unwrap();
+        let cropped = crop_frame(&frame, PixelRect::new(0, 1, 4, 2).unwrap()).unwrap();
+
+        assert_eq!(cropped.generation(), 7);
+        assert_eq!(cropped.seq(), 9);
+        assert_eq!((cropped.width(), cropped.height()), (4, 2));
+        assert_eq!(&cropped.rgba()[..16], &frame.rgba()[16..32]);
+        assert_eq!(&cropped.rgba()[16..], &frame.rgba()[32..48]);
+        assert_eq!(frame.height(), 4);
+    }
+
     fn display_one(pipeline: &mut Pipeline, text: &str, now_ms: u64) -> u64 {
         let mut actions = Vec::new();
         pipeline.handle_text(now_ms, text.to_owned(), 0.9, Language::Ja, &mut actions);
@@ -4357,6 +4858,69 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text(), "上\n下");
         assert_eq!(splits, 0);
+    }
+
+    #[test]
+    fn sentence_boundaries_split_stacked_dialogue_lines() {
+        let blocks = vec![
+            plate_block("Take care of those rats yet?", 135, 0, 1026, 60),
+            plate_block(
+                "× Not yet. Can you tell me anything about this new thieves",
+                75,
+                222,
+                2241,
+                75,
+            ),
+            plate_block("guild?", 217, 289, 269, 58),
+            plate_block("I'm still workina on lit.", 217, 340, 809, 54),
+        ];
+
+        let frame = plate_frame(2600, 400, [60, 45, 35], &[]);
+        let (merged, splits) =
+            merge_stacked_ocr_blocks(blocks, InPlaceGrouping::Background, Some(&frame));
+
+        assert_eq!(splits, 0);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].text(), "Take care of those rats yet?");
+        assert_eq!(
+            merged[1].text(),
+            "Not yet. Can you tell me anything about this new thieves\nguild?"
+        );
+        assert_eq!(merged[2].text(), "I'm still workina on lit.");
+    }
+
+    #[test]
+    fn ocr_text_cleanup_strips_leading_button_glyphs() {
+        assert_eq!(clean_ocr_text("× Not yet."), "Not yet.");
+        assert_eq!(clean_ocr_text("X Not yet."), "Not yet.");
+        assert_eq!(clean_ocr_text("x Not yet."), "Not yet.");
+        assert_eq!(clean_ocr_text("X marks the spot"), "X marks the spot");
+        assert_eq!(clean_ocr_text("line\n□ Open chest"), "line\nOpen chest");
+    }
+
+    #[test]
+    fn overlapping_in_place_cards_merge_into_one() {
+        let first =
+            InPlaceBlock::new("Первый", PixelRect::new(0, 151, 2538, 130).unwrap()).unwrap();
+        let second =
+            InPlaceBlock::new("Второй", PixelRect::new(70, 210, 2364, 179).unwrap()).unwrap();
+
+        let merged = merge_overlapping_in_place_blocks(vec![first, second]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text(), "Первый\nВторой");
+        assert_eq!(merged[0].rect(), PixelRect::new(0, 151, 2538, 238).unwrap());
+    }
+
+    #[test]
+    fn a_tiny_box_overlap_still_merges_to_avoid_paint_overlap() {
+        let first = InPlaceBlock::new("Первый", PixelRect::new(0, 100, 500, 60).unwrap()).unwrap();
+        let second = InPlaceBlock::new("Второй", PixelRect::new(0, 154, 500, 60).unwrap()).unwrap();
+
+        let merged = merge_overlapping_in_place_blocks(vec![first, second]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text(), "Первый\nВторой");
     }
 
     #[test]
